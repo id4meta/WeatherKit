@@ -460,10 +460,20 @@ export default class ColorfulClouds {
         };
         this.#inflight.minutely = (async () => {
             try {
+                const fetchMinutelyOnce = () => this.#FetchWithTimeout(request, FETCH_TIMEOUT_MS.LIGHT).then(response => JSON.parse(response?.body ?? "{}"));
+                // 轻量单次重试：吸收瞬时抖动/限流，避免首次逐分钟缺失。
+                const fetchMinutelyWithRetry = async () => {
+                    try {
+                        const first = await fetchMinutelyOnce();
+                        if (first?.status === "ok" && first?.result?.minutely?.status === "ok") return first;
+                    } catch {}
+                    await new Promise(resolve => setTimeout(resolve, 150));
+                    return fetchMinutelyOnce();
+                };
                 const body = await this.#FetchJsonWithEdgeCache(
                     this.#BuildCacheKey("minutely", "", 2),
                     CACHE_TTL.MINUTELY_HARD,
-                    () => this.#FetchWithTimeout(request, FETCH_TIMEOUT_MS.LIGHT).then(response => JSON.parse(response?.body ?? "{}")),
+                    fetchMinutelyWithRetry,
                     "minutely",
                     CACHE_TTL.MINUTELY_SOFT,
                     "minutely",
@@ -739,6 +749,10 @@ export default class ColorfulClouds {
                 case "ok":
                     switch (body?.result?.minutely?.status) {
                         case "ok": {
+                            if (!Array.isArray(body?.result?.minutely?.precipitation_2h) || body.result.minutely.precipitation_2h.length === 0) {
+                                Console.warn("Minutely", "Empty or missing precipitation_2h");
+                                break;
+                            }
                             const timeStamp = Math.trunc(Date.now() / 1000);
                             const metadata = {
                                 attributionUrl: "https://developer.apple.com/weatherkit/data-source-attribution/",
@@ -829,6 +843,7 @@ export default class ColorfulClouds {
                     throw Error(JSON.stringify(body ?? {}));
             }
         } catch (error) {
+            forecastNextHour = undefined;
             Console.error(`Minutely: ${error}`);
         } finally {
             //Console.debug(`forecastNextHour: ${JSON.stringify(forecastNextHour, null, 2)}`);

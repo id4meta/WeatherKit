@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { isInMainlandChina } from "../src/function/mainlandChinaFence.mjs";
+import { resolveCountryForResponse } from "../src/process/Response.mjs";
 
 test("isInMainlandChina matches Mainland cities, border cities, and coastal islands", () => {
     const insidePoints = [
@@ -49,5 +50,30 @@ test("isInMainlandChina excludes HK/MO/TW, open seas, and neighboring countries"
     ];
     for (const [name, lat, lon] of outsidePoints) {
         assert.equal(isInMainlandChina(lat, lon), false, `expected ${name} to be outside Mainland China`);
+    }
+});
+
+test("resolveCountryForResponse 深港珠澳边界端到端判定", () => {
+    const borderCases = [
+        ["深圳蛇口", 22.4888, 113.9146, "CN"],
+        ["深圳湾口岸", 22.5039, 113.9447, "CN"],
+        ["深圳大梅沙", 22.6, 114.31, "CN"],
+        ["香港流浮山", 22.4685, 113.9845, "HK"],
+        ["香港屯门", 22.3908, 113.9725, "HK"],
+        ["香港国际机场", 22.308, 113.9185, "HK"],
+        ["香港中环", 22.2819, 114.1585, "HK"],
+        ["珠海横琴中心", 22.1445, 113.5364, "CN"],
+        ["珠海横琴口岸", 22.138, 113.5425, "CN"],
+        ["珠海湾仔", 22.192, 113.524, "CN"],
+        ["珠海拱北", 22.2233, 113.5535, "CN"],
+        ["澳门关闸", 22.2155, 113.5495, "MO"],
+        ["澳门半岛", 22.1987, 113.5439, "MO"],
+        ["澳门氹仔", 22.1566, 113.5588, "MO"],
+        ["澳门路环", 22.118, 113.562, "MO"],
+        ["澳门国际机场", 22.1496, 113.5915, "MO"],
+    ];
+    for (const [name, lat, lon, expected] of borderCases) {
+        const url = new URL(`https://weatherkit.apple.com/api/v3/weather/zh-CN/${lat}/${lon}?country=CN`);
+        assert.equal(resolveCountryForResponse(url, { latitude: lat, longitude: lon, country: "CN" }), expected, name);
     }
 });

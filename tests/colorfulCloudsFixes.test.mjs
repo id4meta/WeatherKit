@@ -178,10 +178,29 @@ function minutelyBody(minutely) {
     };
 }
 
-test("Minutely precipitation_2h 非数组时按空分钟处理不抛错", async () => {
-    const result = await withFetch(minutelyBody({ precipitation_2h: "not-an-array", probability: [0.8, 0.8, 0.8, 0.8] }), () => makeColorfulClouds().Minutely());
-    assert.deepEqual(result.minutes, []);
-    assert.deepEqual(result.summary, []);
+test("Minutely precipitation_2h 非数组或为空时返回 undefined 不锁空数据", async () => {
+    const bad = await withFetch(minutelyBody({ precipitation_2h: "not-an-array", probability: [0.8, 0.8, 0.8, 0.8] }), () => makeColorfulClouds().Minutely());
+    assert.equal(bad, undefined);
+    ColorfulClouds.clearL1Cache();
+    const empty = await withFetch(minutelyBody({ precipitation_2h: [], probability: [0.8, 0.8, 0.8, 0.8] }), () => makeColorfulClouds().Minutely());
+    assert.equal(empty, undefined);
+});
+
+test("Minutely 首次失败后轻量重试一次成功", async () => {
+    const originalFetch = globalThis.fetch;
+    let calls = 0;
+    globalThis.fetch = async () => {
+        calls += 1;
+        if (calls === 1) throw new Error("transient");
+        return new Response(JSON.stringify(minutelyBody({ precipitation_2h: Array.from({ length: 120 }, () => 0.5), probability: [80, 80, 80, 80] })));
+    };
+    try {
+        const result = await makeColorfulClouds().Minutely();
+        assert.equal(calls, 2);
+        assert.ok(result.minutes.length > 0);
+    } finally {
+        globalThis.fetch = originalFetch;
+    }
 });
 
 test("Minutely 短 rawProbability 概率兜底 0，Summary 不产出 NaN", async () => {

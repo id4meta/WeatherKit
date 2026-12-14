@@ -101,6 +101,8 @@ export async function Request($request) {
                         case "/api/v1/weatherAlerts": {
                             delete $request?.headers?.["If-None-Match"];
                             delete $request?.headers?.["if-none-match"];
+                            delete $request?.headers?.["If-Modified-Since"];
+                            delete $request?.headers?.["if-modified-since"];
                             $response = await GetWeatherAlerts(url.searchParams.get("ids")?.trim(), parameters, Settings, $request.headers, $request._waitUntil);
                             break;
                         }
@@ -109,11 +111,15 @@ export async function Request($request) {
                                 case url.pathname.startsWith("/api/v1/availability/"): {
                                     delete $request?.headers?.["If-None-Match"];
                                     delete $request?.headers?.["if-none-match"];
+                                    delete $request?.headers?.["If-Modified-Since"];
+                                    delete $request?.headers?.["if-modified-since"];
                                     break;
                                 }
                                 case url.pathname.startsWith("/api/v1/airQualityScale/"): {
                                     delete $request?.headers?.["If-None-Match"];
                                     delete $request?.headers?.["if-none-match"];
+                                    delete $request?.headers?.["If-Modified-Since"];
+                                    delete $request?.headers?.["if-modified-since"];
                                     const { version, language } = parameters;
                                     const scaleName = parameters.scale?.replace(/\.\d+$/, "");
                                     if (version && language && scaleName) {
@@ -148,6 +154,8 @@ export async function Request($request) {
                                     if (resolvedCountry === "CN") {
                                         delete $request?.headers?.["If-None-Match"];
                                         delete $request?.headers?.["if-none-match"];
+                                        delete $request?.headers?.["If-Modified-Since"];
+                                        delete $request?.headers?.["if-modified-since"];
                                     }
                                     const currentCountry = url.searchParams.get("country")?.toUpperCase();
                                     if (resolvedCountry === "HK" || resolvedCountry === "MO" || resolvedCountry === "TW") {

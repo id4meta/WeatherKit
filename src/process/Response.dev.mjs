@@ -200,6 +200,8 @@ export async function Response($request, $response) {
                             } else if (url.pathname.startsWith("/api/v1/availability/")) {
                                 if (Console.logLevel === "DEBUG" || Console.logLevel === "ALL") Console.debug(`body: ${JSON.stringify(body)}`);
                                 body = mergeWeatherKitAvailability(body, Configs?.Availability?.v2);
+                                tightenCacheHeaders($response);
+                                $response.bodyBytes = undefined;
                             }
                             break;
                     }
@@ -826,8 +828,9 @@ export function resolveCountryForResponse(url, parameters) {
     const lat = Number(parameters?.latitude);
     const lon = Number(parameters?.longitude);
     if (Number.isFinite(lat) && Number.isFinite(lon)) {
-        if (lat >= 22.15 && lat <= 22.50 && lon >= 113.83 && lon <= 114.44) return "HK";
-        if (lat >= 22.09 && lat <= 22.21 && lon >= 113.52 && lon <= 113.60) return "MO";
+        // 香港扣除西北角（深圳蛇口/深圳湾口岸）；澳门拆半岛与氹仔/路环双子矩形（释放横琴/湾仔）。
+        if (lat >= 22.15 && lat <= 22.50 && lon >= 113.83 && lon <= 114.44 && !(lat >= 22.47 && lon <= 113.96)) return "HK";
+        if ((lat >= 22.18 && lat <= 22.216 && lon >= 113.53 && lon <= 113.575) || (lat >= 22.105 && lat < 22.18 && lon >= 113.548 && lon <= 113.60)) return "MO";
         if (lat >= 21.85 && lat <= 25.35 && lon >= 119.95 && lon <= 122.05) return "TW";
         if (isInMainlandChina(lat, lon)) return "CN";
         if (parameters?.country === "CN") return undefined;
@@ -1048,8 +1051,9 @@ async function InjectForecastHourly(forecastHourly, Settings, enviroments) {
 async function InjectForecastNextHour(forecastNextHour, Settings, enviroments) {
     Console.info("☑️ InjectForecastNextHour");
 
-    if (forecastNextHour) {
-        // 苹果原版下发非空 forecastNextHour 时静默保留原版、跳过彩云；
+    const hasValidNextHour = Boolean(forecastNextHour && forecastNextHour.metadata?.temporarilyUnavailable !== true && Array.isArray(forecastNextHour.minutes) && forecastNextHour.minutes.length > 0);
+    if (hasValidNextHour) {
+        // 苹果原版下发有效 forecastNextHour 时静默保留原版、跳过彩云；
         // 打一行 WARN 留痕（不含 Token），区分苹果原版保留与彩云快照振荡。
         Console.warn(
             "InjectForecastNextHour",
