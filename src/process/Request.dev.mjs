@@ -244,6 +244,11 @@ async function GetWeatherAlerts(identifier, parameters, Settings, headers, waitU
                 break;
             }
             case /^-?[0-9]+(?:\.[0-9]+)?,-?[0-9]+(?:\.[0-9]+)?$/.test(identifier): {
+                // 坐标范围校验（与 parseWeatherKitURL 口径一致）：超界时 parameters 经纬度为
+                // undefined，不得带着 undefined,undefined 发往上游，直接返回空预警。
+                const latitude = Number(parameters.latitude);
+                const longitude = Number(parameters.longitude);
+                if (!Number.isFinite(latitude) || latitude < -90 || latitude > 90 || !Number.isFinite(longitude) || longitude < -180 || longitude > 180) break;
                 switch (Settings?.WeatherAlerts?.Provider) {
                     case "ColorfulClouds": {
                         Console.info("☑️ ColorfulClouds.WeatherAlert", `ids: ${identifier}`);

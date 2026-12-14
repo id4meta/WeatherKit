@@ -1,5 +1,8 @@
 import { Console } from "@nsnanocat/util";
 
+// 通用 phenomenon 不作事件证据（评分时只读，模块级复用免逐对分配）。
+const GENERIC_PHENOMENA = new Set(["met", "other", "unknown", "weather"]);
+
 /**
  * 从来源页面提取的预警记录。
  * Alert record extracted from a source page.
@@ -103,11 +106,15 @@ export default class WeatherAlerts {
         if (!Array.isArray(to) || !Array.isArray(from)) return to;
         if (!to.length || !from.length) return to;
         WeatherAlerts.#LogMergeAlertsStart(to, from);
+        // PERF-8：来源侧匹配文本只预规范化一次，Apple 侧每条只规范化一次，
+        // 评分语义（字段、权重、eventScore 门槛）与逐对规范化完全一致。
+        const normalizedSourceAlerts = from.map(sourceAlert => WeatherAlerts.#NormalizeAlertMatchFields(sourceAlert));
         const usedSourceAlertIndexes = new Set();
         for (let appleAlertIndex = 0; appleAlertIndex < to.length; appleAlertIndex++) {
             const appleAlert = to[appleAlertIndex];
-            const sourceAlertIndex = WeatherAlerts.#FindSourceAlert(appleAlert, from, usedSourceAlertIndexes);
-            WeatherAlerts.#LogMergeAlertMatch(appleAlert, from, usedSourceAlertIndexes, appleAlertIndex, sourceAlertIndex);
+            const normalizedAppleAlert = WeatherAlerts.#NormalizeAlertMatchFields(appleAlert);
+            const sourceAlertIndex = WeatherAlerts.#FindSourceAlert(normalizedAppleAlert, normalizedSourceAlerts, usedSourceAlertIndexes);
+            WeatherAlerts.#LogMergeAlertMatch(appleAlert, from, normalizedAppleAlert, normalizedSourceAlerts, usedSourceAlertIndexes, appleAlertIndex, sourceAlertIndex);
             if (!appleAlert || sourceAlertIndex < 0 || !from[sourceAlertIndex]) {
                 WeatherAlerts.#LogMergeAlertSkip(appleAlertIndex);
                 continue;
@@ -200,12 +207,12 @@ export default class WeatherAlerts {
 
     // 地区分（areaId/areaName）只作同事件消歧，事件分不足 30 时不允许匹配，
     // 避免同城多预警仅凭同地区交叉错配；无事件证据时宁可不补，也不按同索引强配。
-    static #FindSourceAlert(appleAlert, sourceAlerts, usedSourceAlertIndexes) {
+    static #FindSourceAlert(normalizedAppleAlert, normalizedSourceAlerts, usedSourceAlertIndexes) {
         let bestIndex = -1;
         let bestTotalScore = 0;
-        for (let index = 0; index < sourceAlerts.length; index++) {
+        for (let index = 0; index < normalizedSourceAlerts.length; index++) {
             if (usedSourceAlertIndexes.has(index)) continue;
-            const { eventScore, totalScore } = WeatherAlerts.#ScoreSourceAlertBreakdown(appleAlert, sourceAlerts[index]);
+            const { eventScore, totalScore } = WeatherAlerts.#ScoreSourceAlertBreakdown(normalizedAppleAlert, normalizedSourceAlerts[index]);
             if (eventScore < 30) continue;
             if (totalScore > bestTotalScore) {
                 bestTotalScore = totalScore;
@@ -240,9 +247,9 @@ export default class WeatherAlerts {
         }
     }
 
-    static #LogMergeAlertMatch(appleAlert, sourceAlerts, usedSourceAlertIndexes, appleAlertIndex, sourceAlertIndex) {
+    static #LogMergeAlertMatch(appleAlert, sourceAlerts, normalizedAppleAlert, normalizedSourceAlerts, usedSourceAlertIndexes, appleAlertIndex, sourceAlertIndex) {
         if (!WeatherAlerts.#IsDebug()) return;
-        const candidates = WeatherAlerts.#SourceAlertCandidates(appleAlert, sourceAlerts, usedSourceAlertIndexes);
+        const candidates = WeatherAlerts.#SourceAlertCandidates(sourceAlerts, normalizedAppleAlert, normalizedSourceAlerts, usedSourceAlertIndexes);
         if (Console.logLevel === "DEBUG" || Console.logLevel === "ALL") {
             Console.debug(
                 "mergeAlerts",
@@ -267,11 +274,11 @@ export default class WeatherAlerts {
         if (Console.logLevel === "DEBUG" || Console.logLevel === "ALL") Console.debug("mergeAlerts", `appleAlertIndex: ${appleAlertIndex}`, `sourceAlertIndex: ${sourceAlertIndex}`, `changed: ${JSON.stringify(WeatherAlerts.#WeatherAlertDebugChanges(before, after), null, 2)}`, `after: ${JSON.stringify(after, null, 2)}`);
     }
 
-    static #SourceAlertCandidates(appleAlert, sourceAlerts, usedSourceAlertIndexes) {
+    static #SourceAlertCandidates(sourceAlerts, normalizedAppleAlert, normalizedSourceAlerts, usedSourceAlertIndexes) {
         const candidates = [];
         for (let index = 0; index < sourceAlerts.length; index++) {
             if (usedSourceAlertIndexes.has(index)) continue;
-            const { areaScore, eventScore, totalScore } = WeatherAlerts.#ScoreSourceAlertBreakdown(appleAlert, sourceAlerts[index]);
+            const { areaScore, eventScore, totalScore } = WeatherAlerts.#ScoreSourceAlertBreakdown(normalizedAppleAlert, normalizedSourceAlerts[index]);
             candidates.push({
                 index,
                 score: totalScore,
@@ -284,42 +291,43 @@ export default class WeatherAlerts {
         return candidates.sort((a, b) => Number(b.eligible) - Number(a.eligible) || b.score - a.score);
     }
 
-    static #ScoreSourceAlertBreakdown(appleAlert, sourceAlert) {
+    // 预规范化单条预警的全部匹配字段；两侧共用同一字段集，评分时只读。
+    // 香港暴雨黄色预警英文 severity 为 amber、中文或作琥珀，统一归 moderate 后再比对。
+    static #NormalizeAlertMatchFields(alert) {
+        const severity = WeatherAlerts.#NormalizeAlertMatchText(alert?.severity);
+        return {
+            areaId: WeatherAlerts.#NormalizeAlertMatchText(alert?.areaId),
+            areaName: WeatherAlerts.#NormalizeAlertMatchText(alert?.areaName),
+            token: WeatherAlerts.#NormalizeAlertMatchText(alert?.token),
+            description: WeatherAlerts.#NormalizeAlertMatchText(alert?.description),
+            eventName: WeatherAlerts.#NormalizeAlertMatchText(alert?.eventName),
+            message: WeatherAlerts.#NormalizeAlertMatchText(alert?.message),
+            phenomenon: WeatherAlerts.#NormalizeAlertMatchText(alert?.phenomenon),
+            severity: severity === "amber" || severity === "琥珀" ? "moderate" : severity,
+        };
+    }
+
+    static #ScoreSourceAlertBreakdown(apple, source) {
         let areaScore = 0;
         let eventScore = 0;
-        const appleAreaId = WeatherAlerts.#NormalizeAlertMatchText(appleAlert?.areaId);
-        const sourceAreaId = WeatherAlerts.#NormalizeAlertMatchText(sourceAlert?.areaId);
-        const appleAreaName = WeatherAlerts.#NormalizeAlertMatchText(appleAlert?.areaName);
-        const sourceAreaName = WeatherAlerts.#NormalizeAlertMatchText(sourceAlert?.areaName);
-        const appleToken = WeatherAlerts.#NormalizeAlertMatchText(appleAlert?.token);
-        const sourceToken = WeatherAlerts.#NormalizeAlertMatchText(sourceAlert?.token);
-        const appleDescription = WeatherAlerts.#NormalizeAlertMatchText(appleAlert?.description);
-        const sourceDescription = WeatherAlerts.#NormalizeAlertMatchText(sourceAlert?.description);
-        const sourceEventName = WeatherAlerts.#NormalizeAlertMatchText(sourceAlert?.eventName);
-        const sourceMessage = WeatherAlerts.#NormalizeAlertMatchText(sourceAlert?.message);
-        const applePhenomenon = WeatherAlerts.#NormalizeAlertMatchText(appleAlert?.phenomenon);
-        const sourcePhenomenon = WeatherAlerts.#NormalizeAlertMatchText(sourceAlert?.phenomenon);
-        const appleSeverity = WeatherAlerts.#NormalizeAlertMatchText(appleAlert?.severity);
-        const sourceSeverity = WeatherAlerts.#NormalizeAlertMatchText(sourceAlert?.severity);
 
-        if (appleAreaId && sourceAreaId && appleAreaId === sourceAreaId) areaScore += 60;
-        if (appleAreaName && sourceAreaName && appleAreaName === sourceAreaName) areaScore += 40;
-        if (appleToken && sourceToken && appleToken === sourceToken) eventScore += 50;
-        if (appleDescription && sourceEventName && appleDescription === sourceEventName) eventScore += 50;
-        if (appleDescription && sourcePhenomenon && appleDescription === sourcePhenomenon) eventScore += 50;
-        if (appleDescription && sourceDescription && (sourceDescription.includes(appleDescription) || appleDescription.includes(sourceDescription))) eventScore += 40;
-        if (appleDescription && sourceMessage && sourceMessage.includes(appleDescription)) eventScore += 30;
-        const genericPhenomena = new Set(["met", "other", "unknown", "weather"]);
+        if (apple.areaId && source.areaId && apple.areaId === source.areaId) areaScore += 60;
+        if (apple.areaName && source.areaName && apple.areaName === source.areaName) areaScore += 40;
+        if (apple.token && source.token && apple.token === source.token) eventScore += 50;
+        if (apple.description && source.eventName && apple.description === source.eventName) eventScore += 50;
+        if (apple.description && source.phenomenon && apple.description === source.phenomenon) eventScore += 50;
+        if (apple.description && source.description && (source.description.includes(apple.description) || apple.description.includes(source.description))) eventScore += 40;
+        if (apple.description && source.message && source.message.includes(apple.description)) eventScore += 30;
         if (
-            applePhenomenon &&
-            sourcePhenomenon &&
-            !genericPhenomena.has(applePhenomenon) &&
-            !genericPhenomena.has(sourcePhenomenon) &&
-            (applePhenomenon === sourcePhenomenon || sourcePhenomenon.includes(applePhenomenon))
+            apple.phenomenon &&
+            source.phenomenon &&
+            !GENERIC_PHENOMENA.has(apple.phenomenon) &&
+            !GENERIC_PHENOMENA.has(source.phenomenon) &&
+            (apple.phenomenon === source.phenomenon || source.phenomenon.includes(apple.phenomenon))
         ) {
             eventScore += 30;
         }
-        if (appleSeverity && sourceSeverity && appleSeverity === sourceSeverity && appleSeverity !== "unknown") eventScore += 10;
+        if (apple.severity && source.severity && apple.severity === source.severity && apple.severity !== "unknown") eventScore += 10;
         return { areaScore, eventScore, totalScore: eventScore + areaScore };
     }
 
@@ -406,6 +414,8 @@ export default class WeatherAlerts {
             const source = alert.source || extracted.source || "";
             const importance = alert.importance || WeatherAlerts.#ImportanceFromSeverity(alert.severity);
             const phenomenon = alert.phenomenon;
+            // amber/琥珀（香港暴雨黄色预警）归一为 moderate，其余 severity 原样透传。
+            const severity = ["amber", "琥珀"].includes(String(alert.severity ?? "").trim().toLowerCase()) ? "moderate" : alert.severity;
             const description = WeatherAlerts.#NormalizeWeatherAlertTitle(alert.description, alert.eventName);
             return {
                 id: uid,
@@ -430,7 +440,7 @@ export default class WeatherAlerts {
                 responses,
                 ...(alert.significance ? { significance: alert.significance } : {}),
                 reportedAt: alert.reportedAt,
-                severity: alert.severity,
+                severity,
                 source,
                 ...(alert.token ? { token: alert.token } : {}),
                 urgency: alert.urgency || "unknown",
@@ -455,7 +465,10 @@ export default class WeatherAlerts {
                 return "high";
             case "minor":
                 return "low";
+            // 香港暴雨黄色预警英文为 amber、中文或作琥珀，与 moderate 同级。
             case "moderate":
+            case "amber":
+            case "琥珀":
                 return "normal";
             default:
                 return undefined;
@@ -512,11 +525,13 @@ export default class WeatherAlerts {
         if (/就地|躲避|避难|避险|避风|室内|躲到|进入室内|待在室内/.test(text) || compact.includes("takeshelter") || compact.includes("seekshelter")) return "shelter";
         if (/执行|实施|预案|计划/.test(text) || compact.includes("execute") || compact.includes("carryout") || compact.includes("implement")) return "execute";
         if (/准备|防范|防护|备好|做好.*准备/.test(text) || compact.includes("prepare") || compact.includes("preparations")) return "prepare";
-        if (/远离|避免|不要|切勿|勿|别/.test(text) || compact.includes("avoid") || compact.includes("stayaway") || compact.includes("keepaway") || compact.includes("donot") || compact.includes("dont")) return "avoid";
+        // 「别」须排除特别/个别/分别/区别/性别/差别等复合词中的别，避免误判 avoid。
+        if (/远离|避免|不要|切勿|勿|(?<![特个分性差区])别/.test(text) || compact.includes("avoid") || compact.includes("stayaway") || compact.includes("keepaway") || compact.includes("donot") || compact.includes("dont")) return "avoid";
         if (/密切关注|持续关注|关注|留意|监测|观察|跟踪/.test(text) || compact.includes("monitor") || compact.includes("watch") || compact.includes("followup")) return "monitor";
         if (/评估|检查/.test(text) || compact.includes("assess") || compact.includes("inspect")) return "assess";
         if (/解除|恢复正常/.test(text) || compact.includes("allclear")) return "allClear";
-        if (/无需|不需|无须/.test(text) || compact.includes("none")) return "none";
+        // none 须为独立词，避免 nonetheless 等词内子串误命中。
+        if (/无需|不需|无须/.test(text) || /\bnone\b/.test(text)) return "none";
         return null;
     }
 
@@ -612,6 +627,8 @@ export default class WeatherAlerts {
             case "severe":
                 return "SEVERE";
             case "moderate":
+            case "amber":
+            case "琥珀":
                 return "MODERATE";
             case "minor":
                 return "MINOR";

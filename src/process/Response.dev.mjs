@@ -19,8 +19,11 @@ import setENV from "../function/setENV.mjs";
 // 改写响应体后移除旧正文长度、编码与缓存验证头并禁止缓存：苹果 CN 原始
 // 响应不含逐分钟产品，其 Cache-Control/ETag 若原样透传，可能阻断客户端
 // 在逐分钟倒计时跨段时自动刷新。未改写时不调用，保持原样透传。
+const UTF8_FATAL_DECODER = new TextDecoder("utf-8", { fatal: true });
+const REWRITE_DROP_HEADERS = new Set(["content-length", "content-encoding", "etag", "last-modified", "content-md5", "digest", "cache-control"]);
+const toUint8ArrayView = buf => (buf instanceof Uint8Array ? buf : new Uint8Array(buf));
 function tightenCacheHeaders($response) {
-    for (const key of Object.keys($response.headers ?? {})) if (["content-length", "content-encoding", "etag", "last-modified", "content-md5", "digest", "cache-control"].includes(key.toLowerCase())) delete $response.headers[key];
+    for (const key of Object.keys($response.headers ?? {})) if (REWRITE_DROP_HEADERS.has(key.toLowerCase())) delete $response.headers[key];
     $response.headers["Cache-Control"] = "no-store";
 }
 
@@ -98,7 +101,7 @@ export async function Response($request, $response) {
             if (isWeatherKit3JSON) {
                 if ($response.status !== 200) break;
                 // JSON 最多 4 MiB；超限、非对象或解析失败均原样透传 / JSON is capped at 4 MiB; oversize, non-object or parse failures pass through untouched.
-                rawText = $response.bodyBytes ? new TextDecoder("utf-8", { fatal: true }).decode(new Uint8Array($response.bodyBytes)) : $response.body;
+                rawText = $response.bodyBytes ? UTF8_FATAL_DECODER.decode(toUint8ArrayView($response.bodyBytes)) : $response.body;
                 if ((typeof rawText === "string" ? rawText.length : 0) > 4 * 1024 * 1024) break;
                 try {
                     body = JSON.parse(rawText);
@@ -178,15 +181,15 @@ export async function Response($request, $response) {
                                     if (sanitizeResponseMetadata(body)) changed = true;
                                 }
                                 skipDefaultWrite = true;
-                                let text;
-                                try {
-                                    text = JSON.stringify(body);
-                                } catch {
-                                    // 不可序列化的结果保留原包（控制流，不是数值防御）/ Unserializable results keep the original package (control flow, not value defense).
-                                    break;
-                                }
-                                // 仅在实际改写时重写并清理缓存验证头 / Rewrite and revalidate headers only when actually changed.
+                                // 仅在实际改写时序列化、重写并清理缓存验证头 / Serialize, rewrite and revalidate headers only when actually changed.
                                 if (changed) {
+                                    let text;
+                                    try {
+                                        text = JSON.stringify(body);
+                                    } catch {
+                                        // 不可序列化的结果保留原包（控制流，不是数值防御）/ Unserializable results keep the original package (control flow, not value defense).
+                                        break;
+                                    }
                                     // 改写后移除旧正文长度、编码与缓存验证头；bodyBytes 旧载荷一并移除。
                                     // After rewriting, drop stale length/encoding/cache-validation headers and any old bodyBytes payload.
                                     tightenCacheHeaders($response);
@@ -212,7 +215,7 @@ export async function Response($request, $response) {
         case "application/grpc+proto":
         case "application/octet-stream": {
             //Console.debug(`$response: ${JSON.stringify($response, null, 2)}`);
-            let rawBody = $response.bodyBytes ? new Uint8Array($response.bodyBytes) : $response.body instanceof ArrayBuffer ? new Uint8Array($response.body) : ($response.body ?? new Uint8Array());
+            let rawBody = $response.bodyBytes ? toUint8ArrayView($response.bodyBytes) : $response.body instanceof ArrayBuffer ? toUint8ArrayView($response.body) : ($response.body ?? new Uint8Array());
             let rawBodyModified = false;
             // 空体/非字节体短接：不进入 FlatBuffer 解码，也不写回空 Uint8Array 覆盖原始 body。
             if (!(rawBody instanceof Uint8Array) || rawBody.byteLength === 0) break;
@@ -609,8 +612,9 @@ export function adaptWK3PrecipitationAmount(patch) {
  * 避免 Slot 1 与 Slot 5 跨槽位失步。按 readTime 定位当前分钟/当前摘要段，
  * 消除 minutely 缓存 60–179 秒错读过期 minutes[0] 漏同步。
  * 单向同步：不因逐分钟无降水而回退已有降水实况（第 13 轮撤回结论，永不降回无雨）；
- * 降水态内部允许双向档位/相态/雨强对齐，强对流/暴雪实况不被降级覆盖，
- * 不对 START（几分钟后才下）预同步。
+ * 降水态内部允许双向档位/相态/雨强对齐；保护集强天气（强对流/暴雪/冰雹/冻雨等）
+ * 天况不降级，雨强仅向上对齐与缺失补齐，禁止被回波空洞向下压低（第 83 轮策略 B）；
+ * HEAVY_SNOW 不入保护集，继续双向对齐。不对 START（几分钟后才下）预同步。
  * @param {any} currentWeather - 当前天气数据对象
  * @param {any} forecastNextHour - 未来一小时降水数据对象
  * @returns {boolean} 是否改写了 conditionCode / precipitationIntensity / perceivedPrecipitationIntensity 任一字段
@@ -649,9 +653,11 @@ export function syncCurrentConditionWithNextHour(currentWeather, forecastNextHou
     // 不得凭过期分钟 perceived 把实况改回降水（保留第 67–72 轮防污染语义）
     if (locatedSummary && locatedSummary.clear === true) return false;
 
-    const activeIntensity = Number(activeMinute?.precipitationIntensity);
+    // 仅有限数值视为有雨强：null/缺失不得经 Number(null)===0 把实况雨强隐性归零。
+    const hasIntensity = typeof activeMinute?.precipitationIntensity === "number" && Number.isFinite(activeMinute.precipitationIntensity);
+    const activeIntensity = hasIntensity ? activeMinute.precipitationIntensity : NaN;
     const hasPerceived = typeof activeMinute?.perceivedPrecipitationIntensity === "number" && Number.isFinite(activeMinute.perceivedPrecipitationIntensity);
-    const activePerceived = Number(activeMinute?.perceivedPrecipitationIntensity);
+    const activePerceived = hasPerceived ? activeMinute.perceivedPrecipitationIntensity : NaN;
     const summaryConditions = Array.isArray(activeSummary?.condition) ? activeSummary.condition : activeSummary?.condition == null ? [] : [activeSummary.condition];
     const summaryRaining = activeSummary?.clear === false && summaryConditions.some(condition => PRECIP_SUMMARY_CONDITIONS.has(condition));
     const rainingNow = (hasPerceived && activePerceived >= 0.1) || summaryRaining;
@@ -713,15 +719,30 @@ export function syncCurrentConditionWithNextHour(currentWeather, forecastNextHou
         }
     }
 
-    // 正在有效降水时，实况雨强与体感强度直接对齐当前生效分钟（消除实况雨强与逐分钟柱子脱节）
+    // 正在有效降水时，实况雨强与体感强度对齐当前生效分钟（消除实况雨强与逐分钟柱子脱节）。
+    // 保护集强天气仅向上对齐/缺失补齐：回波空洞或干雪液态当量低估不得把强天气雨强压低；
+    // 非保护集保持双向对齐。activeMinute 雨强为 null/缺失时不写实况雨强（不归零）。
     if (hasPerceived && activePerceived >= 0.1) {
-        if (Number.isFinite(activeIntensity) && currentWeather.precipitationIntensity !== activeIntensity) {
-            currentWeather.precipitationIntensity = activeIntensity;
-            changed = true;
-        }
-        if (currentWeather.perceivedPrecipitationIntensity !== activePerceived) {
-            currentWeather.perceivedPrecipitationIntensity = activePerceived;
-            changed = true;
+        const hasCurrentIntensity = typeof currentWeather.precipitationIntensity === "number" && Number.isFinite(currentWeather.precipitationIntensity);
+        const hasCurrentPerceived = typeof currentWeather.perceivedPrecipitationIntensity === "number" && Number.isFinite(currentWeather.perceivedPrecipitationIntensity);
+        if (isProtectedSevere) {
+            if (hasIntensity && (!hasCurrentIntensity || activeIntensity > currentWeather.precipitationIntensity)) {
+                currentWeather.precipitationIntensity = activeIntensity;
+                changed = true;
+            }
+            if (!hasCurrentPerceived || activePerceived > currentWeather.perceivedPrecipitationIntensity) {
+                currentWeather.perceivedPrecipitationIntensity = activePerceived;
+                changed = true;
+            }
+        } else {
+            if (hasIntensity && currentWeather.precipitationIntensity !== activeIntensity) {
+                currentWeather.precipitationIntensity = activeIntensity;
+                changed = true;
+            }
+            if (currentWeather.perceivedPrecipitationIntensity !== activePerceived) {
+                currentWeather.perceivedPrecipitationIntensity = activePerceived;
+                changed = true;
+            }
         }
     }
 
@@ -836,8 +857,23 @@ const PRECIP_PHASE_GROUP = {
     FREEZING_DRIZZLE: "SLEET",
     FREEZING_RAIN: "SLEET",
 };
-// 强对流/暴雪实况不被逐分钟降级覆盖
-const PROTECTED_SEVERE_CONDITIONS = new Set(["THUNDERSTORMS", "ISOLATED_THUNDERSTORMS", "SCATTERED_THUNDERSTORMS", "STRONG_STORMS", "BLIZZARD"]);
+// 保护集强天气：天况不被逐分钟降级覆盖，雨强仅向上对齐（策略 B）。HEAVY_SNOW 不入集，
+// 走 FLURRIES/SNOW/HEAVY_SNOW 普通雪阶梯双向对齐；灾害级暴雪已由 Weather 映射为 BLIZZARD。
+// 本地供应商仅产出 THUNDERSTORMS/BLIZZARD（Weather.ConvertWeatherCode）；其余为苹果原版
+// 实况可达枚举（未替换/合并保留时出现），本地不产出但保留在保护集内防降级与雨强压低。
+const PROTECTED_SEVERE_CONDITIONS = new Set([
+    "THUNDERSTORMS",
+    "THUNDERSTORM",
+    "STRONG_STORMS",
+    "ISOLATED_THUNDERSTORMS",
+    "SCATTERED_THUNDERSTORMS",
+    "BLIZZARD",
+    "BLOWING_SNOW",
+    "HAIL",
+    "FREEZING_RAIN",
+    "TROPICAL_STORM",
+    "HURRICANE",
+]);
 const SANITIZE_SKIP_KEYS = new Set(["hours", "minutes", "summary", "condition", "pollutants", "parameters"]);
 
 /**
@@ -894,32 +930,6 @@ function sanitizeResponseMetadata(body, patch) {
     return changed;
 }
 
-// 第三方 Daily 不产出 restOfDayForecast（今日剩余时段），不合并时该字段停留在苹果原版值，
-// 与已注入的当日预报不一致。将供应商当日（同 forecastStart）已定义字段合并进苹果
-// restOfDayForecast，保留苹果的剩余时段窗口与供应商未提供的字段；无 restOfDay 时不新增。
-// 降水/降雪总量为全天累计口径、与剩余时段口径不同，不纳入合并。
-const REST_OF_DAY_FIELDS = ["conditionCode", "temperatureMax", "temperatureMin", "precipitationChance", "precipitationType", "cloudCover", "humidity", "humidityMax", "humidityMin", "windDirection", "windSpeed", "windSpeedMax"];
-function mergeRestOfDayForecast(days, providerDays) {
-    if (!Array.isArray(days) || !Array.isArray(providerDays) || providerDays.length === 0) return days;
-    return days.map(day => {
-        const restOfDay = day?.restOfDayForecast;
-        if (!restOfDay || typeof restOfDay !== "object") return day;
-        const providerDay = providerDays.find(item => Number.isFinite(item?.forecastStart) && item.forecastStart === day.forecastStart);
-        if (!providerDay) return day;
-        // 剩余时段起点落入的昼/夜分段作次选来源（cloudCover/windSpeed 等全天层缺失时取分段值）。
-        const restStart = Number(restOfDay.forecastStart);
-        const segment = [providerDay.daytimeForecast, providerDay.overnightForecast].find(
-            part => part && Number.isFinite(restStart) && restStart >= part.forecastStart && restStart < part.forecastEnd,
-        );
-        const mergedRestOfDay = { ...restOfDay };
-        for (const field of REST_OF_DAY_FIELDS) {
-            const value = providerDay[field] ?? segment?.[field];
-            if (value !== undefined) mergedRestOfDay[field] = value;
-        }
-        return { ...day, restOfDayForecast: mergedRestOfDay };
-    });
-}
-
 /**
  * 注入每日天气预报数据
  * @param {any} forecastDaily - 每日预报数据对象
@@ -956,11 +966,13 @@ async function InjectForecastDaily(forecastDaily, Settings, enviroments) {
         // 苹果非空时按 forecastStart 合并（第三方缺失字段不覆盖苹果值，见 Weather.mergeForecast）。
         const appleDays = forecastDaily?.days;
         const providerDays = Array.isArray(newForecastDaily?.days) ? newForecastDaily.days : [];
+        // restOfDayForecast（当前时刻至当日 24:00 剩余时段）保持苹果原样：彩云 daily 仅为全天
+        // 汇总，注入全天 temperatureMax/precipitationChance 会系统性高估夜间剩余时段（第 83 轮微调）。
         const days = Array.isArray(appleDays) && appleDays.length > 0 ? Weather.mergeForecast(appleDays, providerDays, { mutate: false }) : providerDays.length > 0 ? providerDays : appleDays;
         forecastDaily = {
             ...forecastDaily,
             metadata: { ...forecastDaily?.metadata, ...newForecastDaily.metadata },
-            days: mergeRestOfDayForecast(days, providerDays),
+            days,
         };
         forecastDaily.metadata.providerLogo ||= providerNameToLogo(forecastDaily.metadata.providerName);
     }

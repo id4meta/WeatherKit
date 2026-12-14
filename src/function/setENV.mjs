@@ -29,12 +29,10 @@ const argumentOverrideKeys = argument => {
     return ["$argument"];
 };
 
-// 持久化覆盖检查：getStorage 实际读取 @<name>.<platform>.Settings/Caches/Configs 等键，
-// 只查 Storage.getItem(name) 会漏检 Surge 持久存储中的 Settings/Caches 覆盖，
-// 导致记忆化返回过期 Settings 且丢弃已存 Caches。任一键存在即禁用记忆化；
-// Worker 无持久存储时全部为空，记忆化照常启用。
-const hasPersistentOverride = (name, platforms) =>
-    [name, `@${name}.${platforms}.Settings`, `@${name}.${platforms}.Caches`, `@${name}.${platforms}.Configs`].some(key => Storage.getItem(key));
+// 持久化覆盖检查（第 83 轮微调）：仅查 Settings 键。记忆化每次返回全新 Caches: {}，
+// 真正影响 Settings/Configs 的只有 BoxJS 的 Settings 键与 $argument；Surge 写过
+// Caches/Configs 不应永久禁用记忆化。Worker 无持久存储时为空，记忆化照常启用。
+const hasPersistentOverride = (name, platforms) => Storage.getItem(`@${name}.${platforms}.Settings`);
 
 // 记忆化返回：深拷贝 Settings/Configs（structuredClone 可克隆 Map，含 Locale/i18n），
 // 避免嵌套对象跨请求共享可变引用；全新 Caches: {}。运行环境无 structuredClone

@@ -10,6 +10,8 @@ const TEXT_ENCODER = new TextEncoder();
 // 避免无匹配预警时重复拉取整页 HTML；与 Edge Cache L2 双写。
 const MAX_ALERT_PAGE_L1 = 32;
 const alertPageL1 = new Map();
+// 跨请求 Singleflight：同缓存键并发抓页合并为一次在途任务，落定后移除。
+const alertPageInflight = new Map();
 const alertPageL1Get = key => {
     const entry = alertPageL1.get(key);
     if (!entry) return undefined;
@@ -432,7 +434,8 @@ export default class QWeather {
         const dataSource = QWeather.#FirstWeatherAlertPageMatch(sourceHtml, /<a[^>]*class=["'][^"']*data-source__txt[^"']*["'][^>]*>([\s\S]*?)<\/a>/i)
             .replace(/^(?:预警数据来源|Warning data source)\s*[:：]\s*/i, "")
             .trim();
-        const starts = Array.from(sourceHtml.matchAll(/<div[^>]*class=["']([^"']*\bc-city-warning-events\b[^"']*)["'][^>]*>/gi), match => ({
+        // 长度/标记短路：无预警块标记时跳过整页正则扫描，alerts 必为空。
+        const starts = !sourceHtml.includes("c-city-warning-events") ? [] : Array.from(sourceHtml.matchAll(/<div[^>]*class=["']([^"']*\bc-city-warning-events\b[^"']*)["'][^>]*>/gi), match => ({
             index: match.index,
             contentStart: match.index + match[0].length,
             className: match[1],
@@ -477,7 +480,7 @@ export default class QWeather {
                 case /warning--orange|橙色|\borange\b/.test(severitySource):
                     severity = "severe";
                     break;
-                case /warning--yellow|黄色|黃色|\byellow\b/.test(severitySource):
+                case /warning--yellow|黄色|黃色|\byellow\b|\bamber\b|琥珀/.test(severitySource):
                     severity = "moderate";
                     break;
                 case /warning--blue|蓝色|藍色|\bblue\b/.test(severitySource):
@@ -550,6 +553,20 @@ export default class QWeather {
             Console.info("✅ QWeather.FetchWeatherAlertPage", "Using L1 cache");
             return l1Hit;
         }
+        // Singleflight：同键已有在途抓页则加入，不重复查 L2 与回源；
+        // L2 命中、负缓存与 waitUntil 写缓存语义保留在 Once 内不变。
+        const inflight = alertPageInflight.get(cacheKey);
+        if (inflight) return inflight;
+        const task = QWeather.#FetchWeatherAlertPageOnce(identifier, language, sourceUrl, sourceHeaders, cacheKey, waitUntil);
+        alertPageInflight.set(cacheKey, task);
+        try {
+            return await task;
+        } finally {
+            if (alertPageInflight.get(cacheKey) === task) alertPageInflight.delete(cacheKey);
+        }
+    }
+
+    static async #FetchWeatherAlertPageOnce(identifier, language, sourceUrl, sourceHeaders, cacheKey, waitUntil) {
         const cache = globalThis.caches?.default;
         if (cache) {
             try {
@@ -616,7 +633,7 @@ export default class QWeather {
             const ttlSeconds = hasAlerts ? 180 : 60;
             alertPageL1Set(cacheKey, result, ttlSeconds * 1000);
             if (cache) {
-                const putPromise = (async () => {
+                const putTask = async () => {
                     try {
                         const cacheResp = new Response(JSON.stringify(result), {
                             headers: {
@@ -626,9 +643,10 @@ export default class QWeather {
                         });
                         await cache.put(new Request(cacheKey, { method: "GET" }), cacheResp);
                     } catch {}
-                })();
-                if (typeof waitUntil === "function") waitUntil(putPromise);
-                else await putPromise;
+                };
+                // 有 waitUntil 时延迟序列化到微任务，移出响应主链路；否则同步等待写完。
+                if (typeof waitUntil === "function") waitUntil(Promise.resolve().then(putTask));
+                else await putTask();
             }
         }
         return result;

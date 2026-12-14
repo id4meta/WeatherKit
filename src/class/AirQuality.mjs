@@ -627,7 +627,8 @@ export default class AirQuality {
             return { metadata: { providerName: "iRingo", temporarilyUnavailable: true } };
         }
 
-        let newPollutants = stpConversionFactors ? AirQuality.ConvertUnits(pollutants, stpConversionFactors, scale.pollutants) : pollutants;
+        // 未传 stpConversionFactors 时浅拷贝，避免 #PollutantsToIndexes 原地写 index 污染调用方数组。
+        let newPollutants = stpConversionFactors ? AirQuality.ConvertUnits(pollutants, stpConversionFactors, scale.pollutants) : pollutants.map(p => ({ ...p }));
 
         newPollutants = AirQuality.#PollutantsToIndexes(newPollutants, scale.pollutants);
         if (Console.logLevel === "DEBUG" || Console.logLevel === "ALL") Console.debug("PollutantsToAirQuality", `convertedPollutants: ${JSON.stringify(newPollutants)}`);

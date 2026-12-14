@@ -164,7 +164,9 @@ export default class ForecastNextHour {
         const normalizedSentence = String(sentence ?? "")
             .toLowerCase()
             .replace(/(?:不会(?:下|有)|无|没有)降?[雨雪水冰雹]+/g, "")
-            .replace(/\b(?:no|not|never|without)\s+(?:more\s+)?(?:rain|snow|sleet|hail|drizzle|flurries|precipitation|raining|snowing)\b/g, "")
+            // 裁决形式 no/without/free of/not expecting 为主干；保留第 82 轮已验证的 never/not/no more 覆盖。
+            // "not only rain" 中 not 后接 only 不命中、"rain will stop" 无前置否定，均不剥离。
+            .replace(/\b(?:no|never|without|free\s+of|not\s+expecting|not)\s+(?:more\s+)?(?:rain|snow|sleet|hail|drizzle|flurries|precipitation|raining|snowing)\b/g, "")
             .replace(/\b(?:won't|will not|isn't|is not|aren't|are not|don't|doesn't|do not|does not)\s+(?:be\s+)?(?:rain|snow|sleet|hail|drizzle|flurries|precipitation|raining|snowing)\b/g, "")
             .replace(/\b(?:rain|snow|sleet|hail|drizzle|flurries)[-\s]?free\b/g, "");
         const explicitType = Object.entries(ForecastNextHour.#Configs.PrecipitationType).find(([key]) => normalizedSentence.includes(key))?.[1];

@@ -488,6 +488,9 @@ function encodeLocationInfo(builder, data) {
     return WK2.LocationInfo.createLocationInfo(builder, metadataOffset, builder.createString(data.preciseName), builder.createString(data.countryCode), builder.createString(data.timeZone), builder.createString(data.primaryName));
 }
 
+// PERF-4：以下 decode* 热循环在循环顶部缓存表实例（const item 等）并缓存向量长度，
+// 避免逐字段重复 Table.items(i) 分配新表对象；字段顺序与解码结果与逐字段访问完全一致。
+
 /**
  * 解码 air quality 产品表。 / Decode the air quality product table.
  * @param {object} data - 生成的表实例 / Generated table instance.
@@ -505,12 +508,14 @@ function decodeAirQuality(data) {
         primaryPollutant: WK2.PollutantType[AirQualityData.primaryPollutant()],
         scale: AirQualityData.scale(),
     };
-    for (let i = 0; i < AirQualityData.pollutantsLength(); i++)
+    for (let i = 0, pollutantsLength = AirQualityData.pollutantsLength(); i < pollutantsLength; i++) {
+        const item = AirQualityData.pollutants(i);
         data.pollutants.push({
-            amount: AirQualityData.pollutants(i).amount(),
-            pollutantType: WK2.PollutantType[AirQualityData.pollutants(i).pollutantType()],
-            units: WK2.UnitType[AirQualityData.pollutants(i).units()],
+            amount: item.amount(),
+            pollutantType: WK2.PollutantType[item.pollutantType()],
+            units: WK2.UnitType[item.units()],
         });
+    }
     return data;
 }
 
@@ -563,54 +568,66 @@ function decodeCurrentWeather(data) {
         windGust: CurrentWeatherData.windGust(),
         windSpeed: CurrentWeatherData.windSpeed(),
     };
-    for (let i = 0; i < CurrentWeatherData.precipitationAmountNext1hByTypeLength(); i++)
+    for (let i = 0, precipitationAmountNext1hByTypeLength = CurrentWeatherData.precipitationAmountNext1hByTypeLength(); i < precipitationAmountNext1hByTypeLength; i++) {
+        const item = CurrentWeatherData.precipitationAmountNext1hByType(i);
         data.precipitationAmountNext1hByType.push({
-            expected: CurrentWeatherData.precipitationAmountNext1hByType(i).expected(),
-            expectedSnow: CurrentWeatherData.precipitationAmountNext1hByType(i).expectedSnow(),
-            maximumSnow: CurrentWeatherData.precipitationAmountNext1hByType(i).maximumSnow(),
-            minimumSnow: CurrentWeatherData.precipitationAmountNext1hByType(i).minimumSnow(),
-            precipitationType: WK2.PrecipitationType[CurrentWeatherData.precipitationAmountNext1hByType(i).precipitationType()],
+            expected: item.expected(),
+            expectedSnow: item.expectedSnow(),
+            maximumSnow: item.maximumSnow(),
+            minimumSnow: item.minimumSnow(),
+            precipitationType: WK2.PrecipitationType[item.precipitationType()],
         });
-    for (let i = 0; i < CurrentWeatherData.precipitationAmountNext24hByTypeLength(); i++)
+    }
+    for (let i = 0, precipitationAmountNext24hByTypeLength = CurrentWeatherData.precipitationAmountNext24hByTypeLength(); i < precipitationAmountNext24hByTypeLength; i++) {
+        const item = CurrentWeatherData.precipitationAmountNext24hByType(i);
         data.precipitationAmountNext24hByType.push({
-            expected: CurrentWeatherData.precipitationAmountNext24hByType(i).expected(),
-            expectedSnow: CurrentWeatherData.precipitationAmountNext24hByType(i).expectedSnow(),
-            maximumSnow: CurrentWeatherData.precipitationAmountNext24hByType(i).maximumSnow(),
-            minimumSnow: CurrentWeatherData.precipitationAmountNext24hByType(i).minimumSnow(),
-            precipitationType: WK2.PrecipitationType[CurrentWeatherData.precipitationAmountNext24hByType(i).precipitationType()],
+            expected: item.expected(),
+            expectedSnow: item.expectedSnow(),
+            maximumSnow: item.maximumSnow(),
+            minimumSnow: item.minimumSnow(),
+            precipitationType: WK2.PrecipitationType[item.precipitationType()],
         });
-    for (let i = 0; i < CurrentWeatherData.precipitationAmountNext6hByTypeLength(); i++)
+    }
+    for (let i = 0, precipitationAmountNext6hByTypeLength = CurrentWeatherData.precipitationAmountNext6hByTypeLength(); i < precipitationAmountNext6hByTypeLength; i++) {
+        const item = CurrentWeatherData.precipitationAmountNext6hByType(i);
         data.precipitationAmountNext6hByType.push({
-            expected: CurrentWeatherData.precipitationAmountNext6hByType(i).expected(),
-            expectedSnow: CurrentWeatherData.precipitationAmountNext6hByType(i).expectedSnow(),
-            maximumSnow: CurrentWeatherData.precipitationAmountNext6hByType(i).maximumSnow(),
-            minimumSnow: CurrentWeatherData.precipitationAmountNext6hByType(i).minimumSnow(),
-            precipitationType: WK2.PrecipitationType[CurrentWeatherData.precipitationAmountNext6hByType(i).precipitationType()],
+            expected: item.expected(),
+            expectedSnow: item.expectedSnow(),
+            maximumSnow: item.maximumSnow(),
+            minimumSnow: item.minimumSnow(),
+            precipitationType: WK2.PrecipitationType[item.precipitationType()],
         });
-    for (let i = 0; i < CurrentWeatherData.precipitationAmountPrevious1hByTypeLength(); i++)
+    }
+    for (let i = 0, precipitationAmountPrevious1hByTypeLength = CurrentWeatherData.precipitationAmountPrevious1hByTypeLength(); i < precipitationAmountPrevious1hByTypeLength; i++) {
+        const item = CurrentWeatherData.precipitationAmountPrevious1hByType(i);
         data.precipitationAmountPrevious1hByType.push({
-            expected: CurrentWeatherData.precipitationAmountPrevious1hByType(i).expected(),
-            expectedSnow: CurrentWeatherData.precipitationAmountPrevious1hByType(i).expectedSnow(),
-            maximumSnow: CurrentWeatherData.precipitationAmountPrevious1hByType(i).maximumSnow(),
-            minimumSnow: CurrentWeatherData.precipitationAmountPrevious1hByType(i).minimumSnow(),
-            precipitationType: WK2.PrecipitationType[CurrentWeatherData.precipitationAmountPrevious1hByType(i).precipitationType()],
+            expected: item.expected(),
+            expectedSnow: item.expectedSnow(),
+            maximumSnow: item.maximumSnow(),
+            minimumSnow: item.minimumSnow(),
+            precipitationType: WK2.PrecipitationType[item.precipitationType()],
         });
-    for (let i = 0; i < CurrentWeatherData.precipitationAmountPrevious24hByTypeLength(); i++)
+    }
+    for (let i = 0, precipitationAmountPrevious24hByTypeLength = CurrentWeatherData.precipitationAmountPrevious24hByTypeLength(); i < precipitationAmountPrevious24hByTypeLength; i++) {
+        const item = CurrentWeatherData.precipitationAmountPrevious24hByType(i);
         data.precipitationAmountPrevious24hByType.push({
-            expected: CurrentWeatherData.precipitationAmountPrevious24hByType(i).expected(),
-            expectedSnow: CurrentWeatherData.precipitationAmountPrevious24hByType(i).expectedSnow(),
-            maximumSnow: CurrentWeatherData.precipitationAmountPrevious24hByType(i).maximumSnow(),
-            minimumSnow: CurrentWeatherData.precipitationAmountPrevious24hByType(i).minimumSnow(),
-            precipitationType: WK2.PrecipitationType[CurrentWeatherData.precipitationAmountPrevious24hByType(i).precipitationType()],
+            expected: item.expected(),
+            expectedSnow: item.expectedSnow(),
+            maximumSnow: item.maximumSnow(),
+            minimumSnow: item.minimumSnow(),
+            precipitationType: WK2.PrecipitationType[item.precipitationType()],
         });
-    for (let i = 0; i < CurrentWeatherData.precipitationAmountPrevious6hByTypeLength(); i++)
+    }
+    for (let i = 0, precipitationAmountPrevious6hByTypeLength = CurrentWeatherData.precipitationAmountPrevious6hByTypeLength(); i < precipitationAmountPrevious6hByTypeLength; i++) {
+        const item = CurrentWeatherData.precipitationAmountPrevious6hByType(i);
         data.precipitationAmountPrevious6hByType.push({
-            expected: CurrentWeatherData.precipitationAmountPrevious6hByType(i).expected(),
-            expectedSnow: CurrentWeatherData.precipitationAmountPrevious6hByType(i).expectedSnow(),
-            maximumSnow: CurrentWeatherData.precipitationAmountPrevious6hByType(i).maximumSnow(),
-            minimumSnow: CurrentWeatherData.precipitationAmountPrevious6hByType(i).minimumSnow(),
-            precipitationType: WK2.PrecipitationType[CurrentWeatherData.precipitationAmountPrevious6hByType(i).precipitationType()],
+            expected: item.expected(),
+            expectedSnow: item.expectedSnow(),
+            maximumSnow: item.maximumSnow(),
+            minimumSnow: item.minimumSnow(),
+            precipitationType: WK2.PrecipitationType[item.precipitationType()],
         });
+    }
     return data;
 }
 
@@ -625,175 +642,187 @@ function decodeForecastDaily(data) {
         metadata: decodeMetadata(DailyForecastData.metadata()),
         days: [],
     };
-    for (let i = 0; i < DailyForecastData.daysLength(); i++) {
+    for (let i = 0, daysLength = DailyForecastData.daysLength(); i < daysLength; i++) {
+        const item = DailyForecastData.days(i);
         const day = {
-            conditionCode: WK2.WeatherCondition[DailyForecastData.days(i).conditionCode()],
-            forecastEnd: DailyForecastData.days(i).forecastEnd(),
-            forecastStart: DailyForecastData.days(i).forecastStart(),
-            humidityMax: DailyForecastData.days(i).humidityMax(),
-            humidityMin: DailyForecastData.days(i).humidityMin(),
-            maxUvIndex: DailyForecastData.days(i).maxUvIndex(),
-            moonPhase: WK2.MoonPhase[DailyForecastData.days(i).moonPhase()],
-            moonrise: DailyForecastData.days(i).moonrise(),
-            moonset: DailyForecastData.days(i).moonset(),
-            precipitationAmount: DailyForecastData.days(i).precipitationAmount(),
+            conditionCode: WK2.WeatherCondition[item.conditionCode()],
+            forecastEnd: item.forecastEnd(),
+            forecastStart: item.forecastStart(),
+            humidityMax: item.humidityMax(),
+            humidityMin: item.humidityMin(),
+            maxUvIndex: item.maxUvIndex(),
+            moonPhase: WK2.MoonPhase[item.moonPhase()],
+            moonrise: item.moonrise(),
+            moonset: item.moonset(),
+            precipitationAmount: item.precipitationAmount(),
             precipitationAmountByType: [],
-            precipitationChance: DailyForecastData.days(i).precipitationChance(),
-            precipitationType: WK2.PrecipitationType[DailyForecastData.days(i).precipitationType()],
-            snowfallAmount: DailyForecastData.days(i).snowfallAmount(),
-            solarMidnight: DailyForecastData.days(i).solarMidnight(),
-            solarNoon: DailyForecastData.days(i).solarNoon(),
-            sunrise: DailyForecastData.days(i).sunrise(),
-            sunriseCivil: DailyForecastData.days(i).sunriseCivil(),
-            sunriseNautical: DailyForecastData.days(i).sunriseNautical(),
-            sunriseAstronomical: DailyForecastData.days(i).sunriseAstronomical(),
-            sunset: DailyForecastData.days(i).sunset(),
-            sunsetCivil: DailyForecastData.days(i).sunsetCivil(),
-            sunsetNautical: DailyForecastData.days(i).sunsetNautical(),
-            sunsetAstronomical: DailyForecastData.days(i).sunsetAstronomical(),
-            temperatureMax: DailyForecastData.days(i).temperatureMax(),
-            temperatureMaxTime: DailyForecastData.days(i).temperatureMaxTime(),
-            temperatureMin: DailyForecastData.days(i).temperatureMin(),
-            temperatureMinTime: DailyForecastData.days(i).temperatureMinTime(),
-            visibilityMax: DailyForecastData.days(i).visibilityMax(),
-            visibilityMin: DailyForecastData.days(i).visibilityMin(),
-            windGustSpeedMax: DailyForecastData.days(i).windGustSpeedMax(),
-            windSpeedAvg: DailyForecastData.days(i).windSpeedAvg(),
-            windSpeedMax: DailyForecastData.days(i).windSpeedMax(),
+            precipitationChance: item.precipitationChance(),
+            precipitationType: WK2.PrecipitationType[item.precipitationType()],
+            snowfallAmount: item.snowfallAmount(),
+            solarMidnight: item.solarMidnight(),
+            solarNoon: item.solarNoon(),
+            sunrise: item.sunrise(),
+            sunriseCivil: item.sunriseCivil(),
+            sunriseNautical: item.sunriseNautical(),
+            sunriseAstronomical: item.sunriseAstronomical(),
+            sunset: item.sunset(),
+            sunsetCivil: item.sunsetCivil(),
+            sunsetNautical: item.sunsetNautical(),
+            sunsetAstronomical: item.sunsetAstronomical(),
+            temperatureMax: item.temperatureMax(),
+            temperatureMaxTime: item.temperatureMaxTime(),
+            temperatureMin: item.temperatureMin(),
+            temperatureMinTime: item.temperatureMinTime(),
+            visibilityMax: item.visibilityMax(),
+            visibilityMin: item.visibilityMin(),
+            windGustSpeedMax: item.windGustSpeedMax(),
+            windSpeedAvg: item.windSpeedAvg(),
+            windSpeedMax: item.windSpeedMax(),
         };
-        for (let j = 0; j < DailyForecastData.days(i).precipitationAmountByTypeLength(); j++)
+        for (let j = 0, precipLength = item.precipitationAmountByTypeLength(); j < precipLength; j++) {
+            const precipItem = item.precipitationAmountByType(j);
             day.precipitationAmountByType.push({
-                expected: DailyForecastData.days(i).precipitationAmountByType(j).expected(),
-                expectedSnow: DailyForecastData.days(i).precipitationAmountByType(j).expectedSnow(),
-                maximumSnow: DailyForecastData.days(i).precipitationAmountByType(j).maximumSnow(),
-                minimumSnow: DailyForecastData.days(i).precipitationAmountByType(j).minimumSnow(),
-                precipitationType: WK2.PrecipitationType[DailyForecastData.days(i).precipitationAmountByType(j).precipitationType()],
+                expected: precipItem.expected(),
+                expectedSnow: precipItem.expectedSnow(),
+                maximumSnow: precipItem.maximumSnow(),
+                minimumSnow: precipItem.minimumSnow(),
+                precipitationType: WK2.PrecipitationType[precipItem.precipitationType()],
             });
-        if (DailyForecastData.days(i).daytimeForecast()) {
+        }
+        const daytimeForecast = item.daytimeForecast();
+        if (daytimeForecast) {
             day.daytimeForecast = {
-                cloudCover: DailyForecastData.days(i).daytimeForecast().cloudCover(),
-                cloudCoverHighAltPct: DailyForecastData.days(i).daytimeForecast().cloudCoverHighAltPct(),
-                cloudCoverLowAltPct: DailyForecastData.days(i).daytimeForecast().cloudCoverLowAltPct(),
-                cloudCoverMidAltPct: DailyForecastData.days(i).daytimeForecast().cloudCoverMidAltPct(),
-                conditionCode: WK2.WeatherCondition[DailyForecastData.days(i).daytimeForecast().conditionCode()],
-                forecastEnd: DailyForecastData.days(i).daytimeForecast().forecastEnd(),
-                forecastStart: DailyForecastData.days(i).daytimeForecast().forecastStart(),
-                humidity: DailyForecastData.days(i).daytimeForecast().humidity(),
-                humidityMax: DailyForecastData.days(i).daytimeForecast().humidityMax(),
-                humidityMin: DailyForecastData.days(i).daytimeForecast().humidityMin(),
-                precipitationAmount: DailyForecastData.days(i).daytimeForecast().precipitationAmount(),
+                cloudCover: daytimeForecast.cloudCover(),
+                cloudCoverHighAltPct: daytimeForecast.cloudCoverHighAltPct(),
+                cloudCoverLowAltPct: daytimeForecast.cloudCoverLowAltPct(),
+                cloudCoverMidAltPct: daytimeForecast.cloudCoverMidAltPct(),
+                conditionCode: WK2.WeatherCondition[daytimeForecast.conditionCode()],
+                forecastEnd: daytimeForecast.forecastEnd(),
+                forecastStart: daytimeForecast.forecastStart(),
+                humidity: daytimeForecast.humidity(),
+                humidityMax: daytimeForecast.humidityMax(),
+                humidityMin: daytimeForecast.humidityMin(),
+                precipitationAmount: daytimeForecast.precipitationAmount(),
                 precipitationAmountByType: [],
-                precipitationChance: DailyForecastData.days(i).daytimeForecast().precipitationChance(),
-                precipitationType: WK2.PrecipitationType[DailyForecastData.days(i).daytimeForecast().precipitationType()],
-                snowfallAmount: DailyForecastData.days(i).daytimeForecast().snowfallAmount(),
-                temperatureMax: DailyForecastData.days(i).daytimeForecast().temperatureMax(),
-                temperatureMin: DailyForecastData.days(i).daytimeForecast().temperatureMin(),
-                visibilityMax: DailyForecastData.days(i).daytimeForecast().visibilityMax(),
-                visibilityMin: DailyForecastData.days(i).daytimeForecast().visibilityMin(),
-                windDirection: DailyForecastData.days(i).daytimeForecast().windDirection(),
-                windGustSpeedMax: DailyForecastData.days(i).daytimeForecast().windGustSpeedMax(),
-                windSpeed: DailyForecastData.days(i).daytimeForecast().windSpeed(),
-                windSpeedMax: DailyForecastData.days(i).daytimeForecast().windSpeedMax(),
-                precipitationIntensityMax: DailyForecastData.days(i).daytimeForecast().precipitationIntensityMax(),
-                perceivedPrecipitationIntensityMax: DailyForecastData.days(i).daytimeForecast().perceivedPrecipitationIntensityMax(),
-                uvIndexMin: DailyForecastData.days(i).daytimeForecast().uvIndexMin(),
-                uvIndexMax: DailyForecastData.days(i).daytimeForecast().uvIndexMax(),
-                temperatureApparentMin: DailyForecastData.days(i).daytimeForecast().temperatureApparentMin(),
-                temperatureApparentMax: DailyForecastData.days(i).daytimeForecast().temperatureApparentMax(),
-                daylight: DailyForecastData.days(i).daytimeForecast().daylight(),
+                precipitationChance: daytimeForecast.precipitationChance(),
+                precipitationType: WK2.PrecipitationType[daytimeForecast.precipitationType()],
+                snowfallAmount: daytimeForecast.snowfallAmount(),
+                temperatureMax: daytimeForecast.temperatureMax(),
+                temperatureMin: daytimeForecast.temperatureMin(),
+                visibilityMax: daytimeForecast.visibilityMax(),
+                visibilityMin: daytimeForecast.visibilityMin(),
+                windDirection: daytimeForecast.windDirection(),
+                windGustSpeedMax: daytimeForecast.windGustSpeedMax(),
+                windSpeed: daytimeForecast.windSpeed(),
+                windSpeedMax: daytimeForecast.windSpeedMax(),
+                precipitationIntensityMax: daytimeForecast.precipitationIntensityMax(),
+                perceivedPrecipitationIntensityMax: daytimeForecast.perceivedPrecipitationIntensityMax(),
+                uvIndexMin: daytimeForecast.uvIndexMin(),
+                uvIndexMax: daytimeForecast.uvIndexMax(),
+                temperatureApparentMin: daytimeForecast.temperatureApparentMin(),
+                temperatureApparentMax: daytimeForecast.temperatureApparentMax(),
+                daylight: daytimeForecast.daylight(),
             };
-            for (let j = 0; j < DailyForecastData.days(i).daytimeForecast().precipitationAmountByTypeLength(); j++)
+            for (let j = 0, precipLength = daytimeForecast.precipitationAmountByTypeLength(); j < precipLength; j++) {
+                const precipItem = daytimeForecast.precipitationAmountByType(j);
                 day.daytimeForecast.precipitationAmountByType.push({
-                    expected: DailyForecastData.days(i).daytimeForecast().precipitationAmountByType(j).expected(),
-                    expectedSnow: DailyForecastData.days(i).daytimeForecast().precipitationAmountByType(j).expectedSnow(),
-                    maximumSnow: DailyForecastData.days(i).daytimeForecast().precipitationAmountByType(j).maximumSnow(),
-                    minimumSnow: DailyForecastData.days(i).daytimeForecast().precipitationAmountByType(j).minimumSnow(),
-                    precipitationType: WK2.PrecipitationType[DailyForecastData.days(i).daytimeForecast().precipitationAmountByType(j).precipitationType()],
+                    expected: precipItem.expected(),
+                    expectedSnow: precipItem.expectedSnow(),
+                    maximumSnow: precipItem.maximumSnow(),
+                    minimumSnow: precipItem.minimumSnow(),
+                    precipitationType: WK2.PrecipitationType[precipItem.precipitationType()],
                 });
+            }
         }
-        if (DailyForecastData.days(i).overnightForecast()) {
+        const overnightForecast = item.overnightForecast();
+        if (overnightForecast) {
             day.overnightForecast = {
-                cloudCover: DailyForecastData.days(i).overnightForecast().cloudCover(),
-                cloudCoverHighAltPct: DailyForecastData.days(i).overnightForecast().cloudCoverHighAltPct(),
-                cloudCoverLowAltPct: DailyForecastData.days(i).overnightForecast().cloudCoverLowAltPct(),
-                cloudCoverMidAltPct: DailyForecastData.days(i).overnightForecast().cloudCoverMidAltPct(),
-                conditionCode: WK2.WeatherCondition[DailyForecastData.days(i).overnightForecast().conditionCode()],
-                forecastEnd: DailyForecastData.days(i).overnightForecast().forecastEnd(),
-                forecastStart: DailyForecastData.days(i).overnightForecast().forecastStart(),
-                humidity: DailyForecastData.days(i).overnightForecast().humidity(),
-                humidityMax: DailyForecastData.days(i).overnightForecast().humidityMax(),
-                humidityMin: DailyForecastData.days(i).overnightForecast().humidityMin(),
-                precipitationAmount: DailyForecastData.days(i).overnightForecast().precipitationAmount(),
+                cloudCover: overnightForecast.cloudCover(),
+                cloudCoverHighAltPct: overnightForecast.cloudCoverHighAltPct(),
+                cloudCoverLowAltPct: overnightForecast.cloudCoverLowAltPct(),
+                cloudCoverMidAltPct: overnightForecast.cloudCoverMidAltPct(),
+                conditionCode: WK2.WeatherCondition[overnightForecast.conditionCode()],
+                forecastEnd: overnightForecast.forecastEnd(),
+                forecastStart: overnightForecast.forecastStart(),
+                humidity: overnightForecast.humidity(),
+                humidityMax: overnightForecast.humidityMax(),
+                humidityMin: overnightForecast.humidityMin(),
+                precipitationAmount: overnightForecast.precipitationAmount(),
                 precipitationAmountByType: [],
-                precipitationChance: DailyForecastData.days(i).overnightForecast().precipitationChance(),
-                precipitationType: WK2.PrecipitationType[DailyForecastData.days(i).overnightForecast().precipitationType()],
-                snowfallAmount: DailyForecastData.days(i).overnightForecast().snowfallAmount(),
-                temperatureMax: DailyForecastData.days(i).overnightForecast().temperatureMax(),
-                temperatureMin: DailyForecastData.days(i).overnightForecast().temperatureMin(),
-                visibilityMax: DailyForecastData.days(i).overnightForecast().visibilityMax(),
-                visibilityMin: DailyForecastData.days(i).overnightForecast().visibilityMin(),
-                windDirection: DailyForecastData.days(i).overnightForecast().windDirection(),
-                windGustSpeedMax: DailyForecastData.days(i).overnightForecast().windGustSpeedMax(),
-                windSpeed: DailyForecastData.days(i).overnightForecast().windSpeed(),
-                windSpeedMax: DailyForecastData.days(i).overnightForecast().windSpeedMax(),
-                precipitationIntensityMax: DailyForecastData.days(i).overnightForecast().precipitationIntensityMax(),
-                perceivedPrecipitationIntensityMax: DailyForecastData.days(i).overnightForecast().perceivedPrecipitationIntensityMax(),
-                uvIndexMin: DailyForecastData.days(i).overnightForecast().uvIndexMin(),
-                uvIndexMax: DailyForecastData.days(i).overnightForecast().uvIndexMax(),
-                temperatureApparentMin: DailyForecastData.days(i).overnightForecast().temperatureApparentMin(),
-                temperatureApparentMax: DailyForecastData.days(i).overnightForecast().temperatureApparentMax(),
-                daylight: DailyForecastData.days(i).overnightForecast().daylight(),
+                precipitationChance: overnightForecast.precipitationChance(),
+                precipitationType: WK2.PrecipitationType[overnightForecast.precipitationType()],
+                snowfallAmount: overnightForecast.snowfallAmount(),
+                temperatureMax: overnightForecast.temperatureMax(),
+                temperatureMin: overnightForecast.temperatureMin(),
+                visibilityMax: overnightForecast.visibilityMax(),
+                visibilityMin: overnightForecast.visibilityMin(),
+                windDirection: overnightForecast.windDirection(),
+                windGustSpeedMax: overnightForecast.windGustSpeedMax(),
+                windSpeed: overnightForecast.windSpeed(),
+                windSpeedMax: overnightForecast.windSpeedMax(),
+                precipitationIntensityMax: overnightForecast.precipitationIntensityMax(),
+                perceivedPrecipitationIntensityMax: overnightForecast.perceivedPrecipitationIntensityMax(),
+                uvIndexMin: overnightForecast.uvIndexMin(),
+                uvIndexMax: overnightForecast.uvIndexMax(),
+                temperatureApparentMin: overnightForecast.temperatureApparentMin(),
+                temperatureApparentMax: overnightForecast.temperatureApparentMax(),
+                daylight: overnightForecast.daylight(),
             };
-            for (let j = 0; j < DailyForecastData.days(i).overnightForecast().precipitationAmountByTypeLength(); j++)
+            for (let j = 0, precipLength = overnightForecast.precipitationAmountByTypeLength(); j < precipLength; j++) {
+                const precipItem = overnightForecast.precipitationAmountByType(j);
                 day.overnightForecast.precipitationAmountByType.push({
-                    expected: DailyForecastData.days(i).overnightForecast().precipitationAmountByType(j).expected(),
-                    expectedSnow: DailyForecastData.days(i).overnightForecast().precipitationAmountByType(j).expectedSnow(),
-                    maximumSnow: DailyForecastData.days(i).overnightForecast().precipitationAmountByType(j).maximumSnow(),
-                    minimumSnow: DailyForecastData.days(i).overnightForecast().precipitationAmountByType(j).minimumSnow(),
-                    precipitationType: WK2.PrecipitationType[DailyForecastData.days(i).overnightForecast().precipitationAmountByType(j).precipitationType()],
+                    expected: precipItem.expected(),
+                    expectedSnow: precipItem.expectedSnow(),
+                    maximumSnow: precipItem.maximumSnow(),
+                    minimumSnow: precipItem.minimumSnow(),
+                    precipitationType: WK2.PrecipitationType[precipItem.precipitationType()],
                 });
+            }
         }
-        if (DailyForecastData.days(i).restOfDayForecast()) {
+        const restOfDayForecast = item.restOfDayForecast();
+        if (restOfDayForecast) {
             day.restOfDayForecast = {
-                cloudCover: DailyForecastData.days(i).restOfDayForecast().cloudCover(),
-                cloudCoverHighAltPct: DailyForecastData.days(i).restOfDayForecast().cloudCoverHighAltPct(),
-                cloudCoverLowAltPct: DailyForecastData.days(i).restOfDayForecast().cloudCoverLowAltPct(),
-                cloudCoverMidAltPct: DailyForecastData.days(i).restOfDayForecast().cloudCoverMidAltPct(),
-                conditionCode: WK2.WeatherCondition[DailyForecastData.days(i).restOfDayForecast().conditionCode()],
-                forecastEnd: DailyForecastData.days(i).restOfDayForecast().forecastEnd(),
-                forecastStart: DailyForecastData.days(i).restOfDayForecast().forecastStart(),
-                humidity: DailyForecastData.days(i).restOfDayForecast().humidity(),
-                humidityMax: DailyForecastData.days(i).restOfDayForecast().humidityMax(),
-                humidityMin: DailyForecastData.days(i).restOfDayForecast().humidityMin(),
-                precipitationAmount: DailyForecastData.days(i).restOfDayForecast().precipitationAmount(),
+                cloudCover: restOfDayForecast.cloudCover(),
+                cloudCoverHighAltPct: restOfDayForecast.cloudCoverHighAltPct(),
+                cloudCoverLowAltPct: restOfDayForecast.cloudCoverLowAltPct(),
+                cloudCoverMidAltPct: restOfDayForecast.cloudCoverMidAltPct(),
+                conditionCode: WK2.WeatherCondition[restOfDayForecast.conditionCode()],
+                forecastEnd: restOfDayForecast.forecastEnd(),
+                forecastStart: restOfDayForecast.forecastStart(),
+                humidity: restOfDayForecast.humidity(),
+                humidityMax: restOfDayForecast.humidityMax(),
+                humidityMin: restOfDayForecast.humidityMin(),
+                precipitationAmount: restOfDayForecast.precipitationAmount(),
                 precipitationAmountByType: [],
-                precipitationChance: DailyForecastData.days(i).restOfDayForecast().precipitationChance(),
-                precipitationType: WK2.PrecipitationType[DailyForecastData.days(i).restOfDayForecast().precipitationType()],
-                snowfallAmount: DailyForecastData.days(i).restOfDayForecast().snowfallAmount(),
-                temperatureMax: DailyForecastData.days(i).restOfDayForecast().temperatureMax(),
-                temperatureMin: DailyForecastData.days(i).restOfDayForecast().temperatureMin(),
-                visibilityMax: DailyForecastData.days(i).restOfDayForecast().visibilityMax(),
-                visibilityMin: DailyForecastData.days(i).restOfDayForecast().visibilityMin(),
-                windDirection: DailyForecastData.days(i).restOfDayForecast().windDirection(),
-                windGustSpeedMax: DailyForecastData.days(i).restOfDayForecast().windGustSpeedMax(),
-                windSpeed: DailyForecastData.days(i).restOfDayForecast().windSpeed(),
-                windSpeedMax: DailyForecastData.days(i).restOfDayForecast().windSpeedMax(),
-                precipitationIntensityMax: DailyForecastData.days(i).restOfDayForecast().precipitationIntensityMax(),
-                perceivedPrecipitationIntensityMax: DailyForecastData.days(i).restOfDayForecast().perceivedPrecipitationIntensityMax(),
-                uvIndexMin: DailyForecastData.days(i).restOfDayForecast().uvIndexMin(),
-                uvIndexMax: DailyForecastData.days(i).restOfDayForecast().uvIndexMax(),
-                temperatureApparentMin: DailyForecastData.days(i).restOfDayForecast().temperatureApparentMin(),
-                temperatureApparentMax: DailyForecastData.days(i).restOfDayForecast().temperatureApparentMax(),
-                daylight: DailyForecastData.days(i).restOfDayForecast().daylight(),
+                precipitationChance: restOfDayForecast.precipitationChance(),
+                precipitationType: WK2.PrecipitationType[restOfDayForecast.precipitationType()],
+                snowfallAmount: restOfDayForecast.snowfallAmount(),
+                temperatureMax: restOfDayForecast.temperatureMax(),
+                temperatureMin: restOfDayForecast.temperatureMin(),
+                visibilityMax: restOfDayForecast.visibilityMax(),
+                visibilityMin: restOfDayForecast.visibilityMin(),
+                windDirection: restOfDayForecast.windDirection(),
+                windGustSpeedMax: restOfDayForecast.windGustSpeedMax(),
+                windSpeed: restOfDayForecast.windSpeed(),
+                windSpeedMax: restOfDayForecast.windSpeedMax(),
+                precipitationIntensityMax: restOfDayForecast.precipitationIntensityMax(),
+                perceivedPrecipitationIntensityMax: restOfDayForecast.perceivedPrecipitationIntensityMax(),
+                uvIndexMin: restOfDayForecast.uvIndexMin(),
+                uvIndexMax: restOfDayForecast.uvIndexMax(),
+                temperatureApparentMin: restOfDayForecast.temperatureApparentMin(),
+                temperatureApparentMax: restOfDayForecast.temperatureApparentMax(),
+                daylight: restOfDayForecast.daylight(),
             };
-            for (let j = 0; j < DailyForecastData.days(i).restOfDayForecast().precipitationAmountByTypeLength(); j++)
+            for (let j = 0, precipLength = restOfDayForecast.precipitationAmountByTypeLength(); j < precipLength; j++) {
+                const precipItem = restOfDayForecast.precipitationAmountByType(j);
                 day.restOfDayForecast.precipitationAmountByType.push({
-                    expected: DailyForecastData.days(i).restOfDayForecast().precipitationAmountByType(j).expected(),
-                    expectedSnow: DailyForecastData.days(i).restOfDayForecast().precipitationAmountByType(j).expectedSnow(),
-                    maximumSnow: DailyForecastData.days(i).restOfDayForecast().precipitationAmountByType(j).maximumSnow(),
-                    minimumSnow: DailyForecastData.days(i).restOfDayForecast().precipitationAmountByType(j).minimumSnow(),
-                    precipitationType: WK2.PrecipitationType[DailyForecastData.days(i).restOfDayForecast().precipitationAmountByType(j).precipitationType()],
+                    expected: precipItem.expected(),
+                    expectedSnow: precipItem.expectedSnow(),
+                    maximumSnow: precipItem.maximumSnow(),
+                    minimumSnow: precipItem.minimumSnow(),
+                    precipitationType: WK2.PrecipitationType[precipItem.precipitationType()],
                 });
+            }
         }
         data.days.push(day);
     }
@@ -811,35 +840,37 @@ function decodeForecastHourly(data) {
         metadata: decodeMetadata(HourlyForecastData.metadata()),
         hours: [],
     };
-    for (let i = 0; i < HourlyForecastData.hoursLength(); i++)
+    for (let i = 0, hoursLength = HourlyForecastData.hoursLength(); i < hoursLength; i++) {
+        const item = HourlyForecastData.hours(i);
         data.hours.push({
-            cloudCover: HourlyForecastData.hours(i).cloudCover(),
-            cloudCoverHighAltPct: HourlyForecastData.hours(i).cloudCoverHighAltPct(),
-            cloudCoverLowAltPct: HourlyForecastData.hours(i).cloudCoverLowAltPct(),
-            cloudCoverMidAltPct: HourlyForecastData.hours(i).cloudCoverMidAltPct(),
-            conditionCode: WK2.WeatherCondition[HourlyForecastData.hours(i).conditionCode()],
-            daylight: HourlyForecastData.hours(i).daylight(),
-            forecastStart: HourlyForecastData.hours(i).forecastStart(),
-            humidity: HourlyForecastData.hours(i).humidity(),
-            perceivedPrecipitationIntensity: HourlyForecastData.hours(i).perceivedPrecipitationIntensity(),
-            precipitationAmount: HourlyForecastData.hours(i).precipitationAmount(),
-            precipitationChance: HourlyForecastData.hours(i).precipitationChance(),
-            precipitationIntensity: HourlyForecastData.hours(i).precipitationIntensity(),
-            precipitationType: WK2.PrecipitationType[HourlyForecastData.hours(i).precipitationType()],
-            pressure: HourlyForecastData.hours(i).pressure(),
-            pressureTrend: WK2.PressureTrend[HourlyForecastData.hours(i).pressureTrend()],
-            snowfallAmount: HourlyForecastData.hours(i).snowfallAmount(),
-            snowfallIntensity: HourlyForecastData.hours(i).snowfallIntensity(),
-            temperature: HourlyForecastData.hours(i).temperature(),
-            temperatureApparent: HourlyForecastData.hours(i).temperatureApparent(),
-            unknown20: HourlyForecastData.hours(i).unknown20(),
-            temperatureDewPoint: HourlyForecastData.hours(i).temperatureDewPoint(),
-            uvIndex: HourlyForecastData.hours(i).uvIndex(),
-            visibility: HourlyForecastData.hours(i).visibility(),
-            windDirection: HourlyForecastData.hours(i).windDirection(),
-            windGust: HourlyForecastData.hours(i).windGust(),
-            windSpeed: HourlyForecastData.hours(i).windSpeed(),
+            cloudCover: item.cloudCover(),
+            cloudCoverHighAltPct: item.cloudCoverHighAltPct(),
+            cloudCoverLowAltPct: item.cloudCoverLowAltPct(),
+            cloudCoverMidAltPct: item.cloudCoverMidAltPct(),
+            conditionCode: WK2.WeatherCondition[item.conditionCode()],
+            daylight: item.daylight(),
+            forecastStart: item.forecastStart(),
+            humidity: item.humidity(),
+            perceivedPrecipitationIntensity: item.perceivedPrecipitationIntensity(),
+            precipitationAmount: item.precipitationAmount(),
+            precipitationChance: item.precipitationChance(),
+            precipitationIntensity: item.precipitationIntensity(),
+            precipitationType: WK2.PrecipitationType[item.precipitationType()],
+            pressure: item.pressure(),
+            pressureTrend: WK2.PressureTrend[item.pressureTrend()],
+            snowfallAmount: item.snowfallAmount(),
+            snowfallIntensity: item.snowfallIntensity(),
+            temperature: item.temperature(),
+            temperatureApparent: item.temperatureApparent(),
+            unknown20: item.unknown20(),
+            temperatureDewPoint: item.temperatureDewPoint(),
+            uvIndex: item.uvIndex(),
+            visibility: item.visibility(),
+            windDirection: item.windDirection(),
+            windGust: item.windGust(),
+            windSpeed: item.windSpeed(),
         });
+    }
     return data;
 }
 
@@ -858,37 +889,44 @@ function decodeForecastNextHour(data) {
         minutes: [],
         summary: [],
     };
-    for (let i = 0; i < NextHourForecastData.conditionLength(); i++) {
+    for (let i = 0, conditionLength = NextHourForecastData.conditionLength(); i < conditionLength; i++) {
+        const item = NextHourForecastData.condition(i);
         const condition = {
-            beginCondition: WK2.ConditionType[NextHourForecastData.condition(i).beginCondition()],
-            endCondition: WK2.ConditionType[NextHourForecastData.condition(i).endCondition()],
-            endTime: NextHourForecastData.condition(i).endTime(),
-            forecastToken: WK2.ForecastToken[NextHourForecastData.condition(i).forecastToken()],
+            beginCondition: WK2.ConditionType[item.beginCondition()],
+            endCondition: WK2.ConditionType[item.endCondition()],
+            endTime: item.endTime(),
+            forecastToken: WK2.ForecastToken[item.forecastToken()],
             parameters: [],
-            startTime: NextHourForecastData.condition(i).startTime(),
+            startTime: item.startTime(),
         };
-        for (let j = 0; j < NextHourForecastData.condition(i).parametersLength(); j++)
+        for (let j = 0, parametersLength = item.parametersLength(); j < parametersLength; j++) {
+            const parameterItem = item.parameters(j);
             condition.parameters.push({
-                date: NextHourForecastData.condition(i).parameters(j).date(),
-                type: WK2.ParameterType[NextHourForecastData.condition(i).parameters(j).type()],
+                date: parameterItem.date(),
+                type: WK2.ParameterType[parameterItem.type()],
             });
+        }
         data.condition.push(condition);
     }
-    for (let i = 0; i < NextHourForecastData.minutesLength(); i++)
+    for (let i = 0, minutesLength = NextHourForecastData.minutesLength(); i < minutesLength; i++) {
+        const item = NextHourForecastData.minutes(i);
         data.minutes.push({
-            perceivedPrecipitationIntensity: NextHourForecastData.minutes(i).perceivedPrecipitationIntensity(),
-            precipitationChance: NextHourForecastData.minutes(i).precipitationChance(),
-            precipitationIntensity: NextHourForecastData.minutes(i).precipitationIntensity(),
-            startTime: NextHourForecastData.minutes(i).startTime(),
+            perceivedPrecipitationIntensity: item.perceivedPrecipitationIntensity(),
+            precipitationChance: item.precipitationChance(),
+            precipitationIntensity: item.precipitationIntensity(),
+            startTime: item.startTime(),
         });
-    for (let i = 0; i < NextHourForecastData.summaryLength(); i++)
+    }
+    for (let i = 0, summaryLength = NextHourForecastData.summaryLength(); i < summaryLength; i++) {
+        const item = NextHourForecastData.summary(i);
         data.summary.push({
-            condition: WK2.PrecipitationType[NextHourForecastData.summary(i).condition()],
-            endTime: NextHourForecastData.summary(i).endTime(),
-            precipitationChance: NextHourForecastData.summary(i).precipitationChance(),
-            precipitationIntensity: NextHourForecastData.summary(i).precipitationIntensity(),
-            startTime: NextHourForecastData.summary(i).startTime(),
+            condition: WK2.PrecipitationType[item.condition()],
+            endTime: item.endTime(),
+            precipitationChance: item.precipitationChance(),
+            precipitationIntensity: item.precipitationIntensity(),
+            startTime: item.startTime(),
         });
+    }
     return data;
 }
 
@@ -903,24 +941,26 @@ function decodeNews(data) {
         metadata: decodeMetadata(NewsData.metadata()),
         placements: [],
     };
-    for (let i = 0; i < NewsData.placementsLength(); i++) {
+    for (let i = 0, placementsLength = NewsData.placementsLength(); i < placementsLength; i++) {
+        const item = NewsData.placements(i);
         const placement = {
             articles: [],
-            placement: WK2.PlacementType[NewsData.placements(i).placement()],
-            priority: NewsData.placements(i).priority(),
+            placement: WK2.PlacementType[item.placement()],
+            priority: item.priority(),
         };
-        for (let j = 0; j < NewsData.placements(i).articlesLength(); j++) {
+        for (let j = 0, articlesLength = item.articlesLength(); j < articlesLength; j++) {
+            const articleItem = item.articles(j);
             const article = {
                 alertIds: [],
-                headlineOverride: NewsData.placements(i).articles(j).headlineOverride(),
-                id: NewsData.placements(i).articles(j).id(),
-                locale: NewsData.placements(i).articles(j).locale(),
+                headlineOverride: articleItem.headlineOverride(),
+                id: articleItem.id(),
+                locale: articleItem.locale(),
                 phenomena: [],
                 supportedStorefronts: [],
             };
-            for (let k = 0; k < NewsData.placements(i).articles(j).alertIdsLength(); k++) article.alertIds.push(decodeUuid(NewsData.placements(i).articles(j).alertIds(k)));
-            for (let k = 0; k < NewsData.placements(i).articles(j).phenomenaLength(); k++) article.phenomena.push(NewsData.placements(i).articles(j).phenomena(k));
-            for (let k = 0; k < NewsData.placements(i).articles(j).supportedStorefrontsLength(); k++) article.supportedStorefronts.push(NewsData.placements(i).articles(j).supportedStorefronts(k));
+            for (let k = 0, alertIdsLength = articleItem.alertIdsLength(); k < alertIdsLength; k++) article.alertIds.push(decodeUuid(articleItem.alertIds(k)));
+            for (let k = 0, phenomenaLength = articleItem.phenomenaLength(); k < phenomenaLength; k++) article.phenomena.push(articleItem.phenomena(k));
+            for (let k = 0, supportedStorefrontsLength = articleItem.supportedStorefrontsLength(); k < supportedStorefrontsLength; k++) article.supportedStorefronts.push(articleItem.supportedStorefronts(k));
             placement.articles.push(article);
         }
         data.placements.push(placement);
@@ -940,38 +980,39 @@ function decodeWeatherAlerts(data) {
         alerts: [],
         detailsUrl: WeatherAlertCollectionData.detailsUrl(),
     };
-    for (let i = 0; i < WeatherAlertCollectionData.alertsLength(); i++) {
+    for (let i = 0, alertsLength = WeatherAlertCollectionData.alertsLength(); i < alertsLength; i++) {
+        const item = WeatherAlertCollectionData.alerts(i);
         const alert = {
-            areaId: WeatherAlertCollectionData.alerts(i).areaId(),
-            areaName: WeatherAlertCollectionData.alerts(i).areaName(),
-            attributionUrl: WeatherAlertCollectionData.alerts(i).attributionUrl(),
-            certainty: WK2.Certainty[WeatherAlertCollectionData.alerts(i).certainty()],
-            countryCode: WeatherAlertCollectionData.alerts(i).countryCode(),
-            description: WeatherAlertCollectionData.alerts(i).description(),
-            detailsUrl: WeatherAlertCollectionData.alerts(i).detailsUrl(),
-            effectiveTime: WeatherAlertCollectionData.alerts(i).effectiveTime(),
-            eventEndTime: WeatherAlertCollectionData.alerts(i).eventEndTime(),
-            eventOnsetTime: WeatherAlertCollectionData.alerts(i).eventOnsetTime(),
-            eventSource: WeatherAlertCollectionData.alerts(i).eventSource(),
-            expireTime: WeatherAlertCollectionData.alerts(i).expireTime(),
-            id: decodeUuid(WeatherAlertCollectionData.alerts(i).id()),
-            importance: WK2.ImportanceType[WeatherAlertCollectionData.alerts(i).importance()],
-            issuedTime: WeatherAlertCollectionData.alerts(i).issuedTime(),
-            phenomenon: WeatherAlertCollectionData.alerts(i).phenomenon(),
+            areaId: item.areaId(),
+            areaName: item.areaName(),
+            attributionUrl: item.attributionUrl(),
+            certainty: WK2.Certainty[item.certainty()],
+            countryCode: item.countryCode(),
+            description: item.description(),
+            detailsUrl: item.detailsUrl(),
+            effectiveTime: item.effectiveTime(),
+            eventEndTime: item.eventEndTime(),
+            eventOnsetTime: item.eventOnsetTime(),
+            eventSource: item.eventSource(),
+            expireTime: item.expireTime(),
+            id: decodeUuid(item.id()),
+            importance: WK2.ImportanceType[item.importance()],
+            issuedTime: item.issuedTime(),
+            phenomenon: item.phenomenon(),
             responses: [],
-            severity: WK2.Severity[WeatherAlertCollectionData.alerts(i).severity()],
-            significance: WK2.SignificanceType[WeatherAlertCollectionData.alerts(i).significance()],
-            source: WeatherAlertCollectionData.alerts(i).source(),
-            token: WeatherAlertCollectionData.alerts(i).token(),
-            urgency: WK2.Urgency[WeatherAlertCollectionData.alerts(i).urgency()],
-            unknown23: WeatherAlertCollectionData.alerts(i).unknown23(),
-            unknown24: WeatherAlertCollectionData.alerts(i).unknown24(),
-            unknown25: WeatherAlertCollectionData.alerts(i).unknown25(),
-            unknown26: WeatherAlertCollectionData.alerts(i).unknown26(),
+            severity: WK2.Severity[item.severity()],
+            significance: WK2.SignificanceType[item.significance()],
+            source: item.source(),
+            token: item.token(),
+            urgency: WK2.Urgency[item.urgency()],
+            unknown23: item.unknown23(),
+            unknown24: item.unknown24(),
+            unknown25: item.unknown25(),
+            unknown26: item.unknown26(),
         };
-        //for (let j = 0; j < WeatherAlertCollectionData.alerts(i).idLength(); j++) alert.id.push(WeatherAlertCollectionData.alerts(i).id(j));
-        //for (let j = 0; j < WeatherAlertCollectionData.alerts(i).idLength(); j++) alert.id.push({ "lowBytes": WeatherAlertCollectionData.alerts(i).id(j).lowBytes(), "highBytes": WeatherAlertCollectionData.alerts(i).id(j).highBytes() });
-        for (let j = 0; j < WeatherAlertCollectionData.alerts(i).responsesLength(); j++) alert.responses.push(WK2.ResponseType[WeatherAlertCollectionData.alerts(i).responses(j)]);
+        //for (let j = 0; j < item.idLength(); j++) alert.id.push(item.id(j));
+        //for (let j = 0; j < item.idLength(); j++) alert.id.push({ "lowBytes": item.id(j).lowBytes(), "highBytes": item.id(j).highBytes() });
+        for (let j = 0, responsesLength = item.responsesLength(); j < responsesLength; j++) alert.responses.push(WK2.ResponseType[item.responses(j)]);
         data.alerts.push(alert);
     }
     return data;
@@ -990,14 +1031,15 @@ function decodeWeatherChanges(data) {
         forecastEnd: WeatherChangesData.forecastEnd(),
         forecastStart: WeatherChangesData.forecastStart(),
     };
-    for (let i = 0; i < WeatherChangesData.changesLength(); i++) {
+    for (let i = 0, changesLength = WeatherChangesData.changesLength(); i < changesLength; i++) {
+        const item = WeatherChangesData.changes(i);
         const change = {
-            dayPrecipitationChange: WK2.Direction[WeatherChangesData.changes(i).dayPrecipitationChange()],
-            forecastEnd: WeatherChangesData.changes(i).forecastEnd(),
-            forecastStart: WeatherChangesData.changes(i).forecastStart(),
-            maxTemperatureChange: WK2.Direction[WeatherChangesData.changes(i).maxTemperatureChange()],
-            minTemperatureChange: WK2.Direction[WeatherChangesData.changes(i).minTemperatureChange()],
-            nightPrecipitationChange: WK2.Direction[WeatherChangesData.changes(i).nightPrecipitationChange()],
+            dayPrecipitationChange: WK2.Direction[item.dayPrecipitationChange()],
+            forecastEnd: item.forecastEnd(),
+            forecastStart: item.forecastStart(),
+            maxTemperatureChange: WK2.Direction[item.maxTemperatureChange()],
+            minTemperatureChange: WK2.Direction[item.minTemperatureChange()],
+            nightPrecipitationChange: WK2.Direction[item.nightPrecipitationChange()],
         };
         data.changes.push(change);
     }
@@ -1015,14 +1057,15 @@ function decodeHistoricalComparisons(data) {
         metadata: decodeMetadata(HistoricalComparisonsData.metadata()),
         comparisons: [],
     };
-    for (let i = 0; i < HistoricalComparisonsData.comparisonsLength(); i++) {
+    for (let i = 0, comparisonsLength = HistoricalComparisonsData.comparisonsLength(); i < comparisonsLength; i++) {
+        const item = HistoricalComparisonsData.comparisons(i);
         const comparison = {
-            baselineStartDate: HistoricalComparisonsData.comparisons(i).baselineStartDate(),
-            baselineType: HistoricalComparisonsData.comparisons(i).baselineType(),
-            baselineValue: HistoricalComparisonsData.comparisons(i).baselineValue(),
-            condition: WK2.ComparisonType[HistoricalComparisonsData.comparisons(i).condition()],
-            currentValue: HistoricalComparisonsData.comparisons(i).currentValue(),
-            deviation: WK2.Deviation[HistoricalComparisonsData.comparisons(i).deviation()],
+            baselineStartDate: item.baselineStartDate(),
+            baselineType: item.baselineType(),
+            baselineValue: item.baselineValue(),
+            condition: WK2.ComparisonType[item.condition()],
+            currentValue: item.currentValue(),
+            deviation: WK2.Deviation[item.deviation()],
         };
         data.comparisons.push(comparison);
     }

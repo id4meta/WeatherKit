@@ -371,8 +371,9 @@ test("syncCurrentConditionWithNextHour corrects RAIN phase to SNOW", () => {
     assert.deepEqual(currentWeather.conditionCode, ["SNOW"]);
 });
 
-// 第 81 轮：降水态内部双向对齐——HEAVY_RAIN 随逐分钟转小雨向下对齐档位与雨强；
-// 仅 THUNDERSTORMS/BLIZZARD 强对流条件不降级（雨强仍对齐当前分钟）。
+// 第 81 轮：降水态内部双向对齐——HEAVY_RAIN 随逐分钟转小雨向下对齐档位与雨强。
+// 第 83 轮策略 B：THUNDERSTORMS/BLIZZARD 等保护集天况不降级，雨强仅向上对齐，
+// 不再被当前分钟低雨强向下压低（旧断言钉的是双向覆盖，现按裁决更新）。
 test("syncCurrentConditionWithNextHour aligns down within precip state but protects severe conditions", () => {
     const heavy = { conditionCode: "HEAVY_RAIN", precipitationIntensity: 15, perceivedPrecipitationIntensity: 2.4 };
     const lightNextHour = {
@@ -389,18 +390,20 @@ test("syncCurrentConditionWithNextHour aligns down within precip state but prote
         minutes: [{ condition: "RAIN", precipitationIntensity: 2, perceivedPrecipitationIntensity: 1.2 }],
         summary: [{ clear: false, condition: ["RAIN"], maxCondition: "RAIN" }],
     };
-    assert.equal(syncCurrentConditionWithNextHour(storm, rainNextHour), true);
+    assert.equal(syncCurrentConditionWithNextHour(storm, rainNextHour), false);
     assert.equal(storm.conditionCode, "THUNDERSTORMS");
-    assert.equal(storm.precipitationIntensity, 2);
-    assert.equal(storm.perceivedPrecipitationIntensity, 1.2);
+    assert.equal(storm.precipitationIntensity, 12);
+    assert.equal(storm.perceivedPrecipitationIntensity, 2.4);
 
     const blizzard = { conditionCode: "BLIZZARD", precipitationIntensity: 8, perceivedPrecipitationIntensity: 2.2 };
     const snowNextHour = {
         minutes: [{ condition: "FLURRIES", precipitationIntensity: 0.3, perceivedPrecipitationIntensity: 0.3 }],
         summary: [{ clear: false, condition: ["SNOW"], maxCondition: "FLURRIES" }],
     };
-    assert.equal(syncCurrentConditionWithNextHour(blizzard, snowNextHour), true);
+    assert.equal(syncCurrentConditionWithNextHour(blizzard, snowNextHour), false);
     assert.equal(blizzard.conditionCode, "BLIZZARD");
+    assert.equal(blizzard.precipitationIntensity, 8);
+    assert.equal(blizzard.perceivedPrecipitationIntensity, 2.2);
 });
 
 // 第 81 轮：minutely 缓存 90 秒时 readTime 已进入 minutes[1]，
@@ -442,4 +445,88 @@ test("syncCurrentConditionWithNextHour does not pre-sync on START forecast", () 
     };
     assert.equal(syncCurrentConditionWithNextHour(currentWeather, forecastNextHour), false);
     assert.equal(currentWeather.conditionCode, "CLOUDY");
+});
+
+// 第 83 轮策略 B 新增 5 项：保护集雨强仅向上对齐/缺失补齐，HEAVY_SNOW 双向，null 不归零。
+test("syncCurrentConditionWithNextHour does not lower protected severe conditions on weak minutes", () => {
+    const protectedConditions = [
+        "THUNDERSTORMS",
+        "THUNDERSTORM",
+        "STRONG_STORMS",
+        "ISOLATED_THUNDERSTORMS",
+        "SCATTERED_THUNDERSTORMS",
+        "BLIZZARD",
+        "BLOWING_SNOW",
+        "HAIL",
+        "FREEZING_RAIN",
+        "TROPICAL_STORM",
+        "HURRICANE",
+    ];
+    for (const conditionCode of protectedConditions) {
+        const currentWeather = { conditionCode, precipitationIntensity: 12, perceivedPrecipitationIntensity: 2.4 };
+        const forecastNextHour = {
+            minutes: [{ condition: "DRIZZLE", precipitationIntensity: 0.3, perceivedPrecipitationIntensity: 0.2 }],
+            summary: [{ clear: false, condition: ["RAIN"], maxCondition: "DRIZZLE" }],
+        };
+        assert.equal(syncCurrentConditionWithNextHour(currentWeather, forecastNextHour), false, conditionCode);
+        assert.equal(currentWeather.conditionCode, conditionCode, conditionCode);
+        assert.equal(currentWeather.precipitationIntensity, 12, conditionCode);
+        assert.equal(currentWeather.perceivedPrecipitationIntensity, 2.4, conditionCode);
+    }
+});
+
+test("syncCurrentConditionWithNextHour raises lagging thunderstorm intensity upward", () => {
+    const currentWeather = { conditionCode: "THUNDERSTORMS", precipitationIntensity: 0, perceivedPrecipitationIntensity: 0 };
+    const forecastNextHour = {
+        minutes: [{ condition: "HEAVY_RAIN", precipitationIntensity: 15, perceivedPrecipitationIntensity: 2.6 }],
+        summary: [{ clear: false, condition: ["RAIN"], maxCondition: "HEAVY_RAIN" }],
+    };
+    assert.equal(syncCurrentConditionWithNextHour(currentWeather, forecastNextHour), true);
+    assert.equal(currentWeather.conditionCode, "THUNDERSTORMS");
+    assert.equal(currentWeather.precipitationIntensity, 15);
+    assert.equal(currentWeather.perceivedPrecipitationIntensity, 2.6);
+});
+
+test("syncCurrentConditionWithNextHour backfills missing blizzard intensity", () => {
+    const currentWeather = { conditionCode: "BLIZZARD" };
+    const forecastNextHour = {
+        minutes: [{ condition: "SNOW", precipitationIntensity: 3, perceivedPrecipitationIntensity: 1.8 }],
+        summary: [{ clear: false, condition: ["SNOW"], maxCondition: "SNOW" }],
+    };
+    assert.equal(syncCurrentConditionWithNextHour(currentWeather, forecastNextHour), true);
+    assert.equal(currentWeather.conditionCode, "BLIZZARD");
+    assert.equal(currentWeather.precipitationIntensity, 3);
+    assert.equal(currentWeather.perceivedPrecipitationIntensity, 1.8);
+});
+
+test("syncCurrentConditionWithNextHour aligns HEAVY_SNOW down the ordinary snow ladder", () => {
+    const currentWeather = { conditionCode: "HEAVY_SNOW", precipitationIntensity: 8, perceivedPrecipitationIntensity: 2.2 };
+    const forecastNextHour = {
+        minutes: [{ condition: "FLURRIES", precipitationIntensity: 0.3, perceivedPrecipitationIntensity: 0.3 }],
+        summary: [{ clear: false, condition: ["SNOW"], maxCondition: "FLURRIES" }],
+    };
+    assert.equal(syncCurrentConditionWithNextHour(currentWeather, forecastNextHour), true);
+    assert.equal(currentWeather.conditionCode, "FLURRIES");
+    assert.equal(currentWeather.precipitationIntensity, 0.3);
+    assert.equal(currentWeather.perceivedPrecipitationIntensity, 0.3);
+});
+
+test("syncCurrentConditionWithNextHour does not zero intensity when the active minute intensity is null", () => {
+    const raining = { conditionCode: "RAIN", precipitationIntensity: 5, perceivedPrecipitationIntensity: 1.2 };
+    const nullMinute = {
+        minutes: [{ condition: "RAIN", precipitationIntensity: null, perceivedPrecipitationIntensity: 1.5 }],
+        summary: [{ clear: false, condition: ["RAIN"], maxCondition: "RAIN" }],
+    };
+    assert.equal(syncCurrentConditionWithNextHour(raining, nullMinute), true);
+    assert.equal(raining.precipitationIntensity, 5);
+    assert.equal(raining.perceivedPrecipitationIntensity, 1.5);
+
+    const storm = { conditionCode: "THUNDERSTORMS", precipitationIntensity: 12, perceivedPrecipitationIntensity: 2.4 };
+    const weakNullMinute = {
+        minutes: [{ condition: "DRIZZLE", precipitationIntensity: null, perceivedPrecipitationIntensity: 0.2 }],
+        summary: [{ clear: false, condition: ["RAIN"], maxCondition: "DRIZZLE" }],
+    };
+    assert.equal(syncCurrentConditionWithNextHour(storm, weakNullMinute), false);
+    assert.equal(storm.precipitationIntensity, 12);
+    assert.equal(storm.perceivedPrecipitationIntensity, 2.4);
 });

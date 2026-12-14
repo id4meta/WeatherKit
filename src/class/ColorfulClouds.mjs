@@ -33,6 +33,10 @@ const FETCH_TIMEOUT_MS = {
 const MAX_L1_ENTRIES = 192;
 const l1Cache = new Map();
 const swrInflight = new Set();
+// 跨请求 Singleflight（模块级共享）：同缓存键的并发回源合并为一次在途任务，
+// 后到请求直接加入同一 Promise；任务落定后由发起方 finally 移除。
+const inflightFetches = new Map();
+const inflightWeathers = new Map();
 const l1Get = cacheKey => {
     const entry = l1Cache.get(cacheKey);
     if (!entry) return undefined;
@@ -247,8 +251,12 @@ export default class ColorfulClouds {
             } catch {}
         };
         if (typeof this.waitUntil === "function") {
-            this.waitUntil(run());
-            return Promise.resolve();
+            // 延迟序列化：run() 直接调用会在当前调用栈同步 JSON.stringify 大包，
+            // 推到微任务后执行，移出响应主链路。返回任务本身：需要涵盖写完成的
+            // 调用方（如 SWR 后台刷新）await 它，主链路调用方不 await、靠 waitUntil 保活。
+            const task = Promise.resolve().then(run);
+            this.waitUntil(task);
+            return task;
         }
         return run();
     }
@@ -271,6 +279,24 @@ export default class ColorfulClouds {
     }
 
     async #FetchJsonWithEdgeCache(cacheKey, hardTtlSeconds, fetcher, subfield = "", softTtlSeconds = hardTtlSeconds, metaKind = "") {
+        // Singleflight：同键已有在途任务则加入，不重复查 L1/L2 与回源；
+        // L1/L2 命中、SWR 与 waitUntil 写缓存语义全部保留在 Once 内不变。
+        const inflight = inflightFetches.get(cacheKey);
+        if (inflight) {
+            const body = await inflight;
+            if (metaKind) this.#cacheMeta[metaKind] = { source: "singleflight", ageSec: 0 };
+            return body;
+        }
+        const task = this.#FetchJsonWithEdgeCacheOnce(cacheKey, hardTtlSeconds, fetcher, subfield, softTtlSeconds, metaKind);
+        inflightFetches.set(cacheKey, task);
+        try {
+            return await task;
+        } finally {
+            if (inflightFetches.get(cacheKey) === task) inflightFetches.delete(cacheKey);
+        }
+    }
+
+    async #FetchJsonWithEdgeCacheOnce(cacheKey, hardTtlSeconds, fetcher, subfield = "", softTtlSeconds = hardTtlSeconds, metaKind = "") {
         const isCacheable = body => body?.status === "ok" && (!subfield || body?.result?.[subfield]?.status === "ok");
         const hardTtlMs = hardTtlSeconds * 1000;
         const softTtlMs = softTtlSeconds * 1000;
@@ -328,7 +354,8 @@ export default class ColorfulClouds {
             const nowMs = Date.now();
             l1Set(cacheKey, body, softTtlMs, hardTtlMs, nowMs);
             recordMeta("origin", nowMs);
-            await this.#WriteEdgeCache(cacheKey, hardTtlSeconds, body);
+            const writeTask = this.#WriteEdgeCache(cacheKey, hardTtlSeconds, body);
+            if (typeof this.waitUntil !== "function") await writeTask;
         }
         return body;
     }
@@ -563,85 +590,33 @@ export default class ColorfulClouds {
     async prefetchWeather({ begin, needRealtime = false, needMinutely = false, needHourly = false, needDaily = false } = {}) {
         Console.info("☑️ prefetchWeather", `begin: ${begin}`);
         if (this.#inflight.weather) return this.#inflight.weather;
+        const hasBegin = begin !== undefined && begin !== null && Number.isFinite(Number(begin));
+        const beginHour = hasBegin ? Math.floor(Number(begin) / 3600) * 3600 : undefined;
+        // 跨请求 Singleflight：同坐标/语言/begin 小时/需求标记的并发预热只回源一次 /weather，
+        // 需求标记入键，避免先到者的半量 bundle 让后到者缺产品；各实例再把 bundle 填充进私有 #cache。
+        const weatherKey = this.#BuildCacheKey(
+            "weather",
+            `${beginHour !== undefined ? `steps=273&dsteps=11&begin=${beginHour}` : "steps=273&dsteps=11"}&r=${needRealtime ? 1 : 0}&m=${needMinutely ? 1 : 0}&h=${needHourly ? 1 : 0}&d=${needDaily ? 1 : 0}`,
+            2,
+        );
+        let shared = inflightWeathers.get(weatherKey);
+        if (!shared) {
+            shared = this.#PrefetchWeatherOnce({ begin, beginHour, hasBegin, needHourly, needDaily });
+            inflightWeathers.set(weatherKey, shared);
+            const cleanup = () => {
+                if (inflightWeathers.get(weatherKey) === shared) inflightWeathers.delete(weatherKey);
+            };
+            shared.then(cleanup, cleanup);
+        }
         this.#inflight.weather = (async () => {
             try {
-                const hasBegin = begin !== undefined && begin !== null && Number.isFinite(Number(begin));
-                const beginHour = hasBegin ? Math.floor(Number(begin) / 3600) * 3600 : undefined;
-                let hourlyCached = null;
-                let dailyCached = null;
-                if (needHourly || needDaily) {
-                    const checks = [];
-                    if (needHourly) {
-                        checks.push(
-                            (async () => {
-                                const key = this.#BuildCacheKey("hourly", beginHour !== undefined ? `steps=273&begin=${beginHour}` : "steps=273", 2);
-                                hourlyCached = await this.#PrefetchKindCheck("hourly", key, CACHE_TTL.HOURLY_SOFT * 1000, CACHE_TTL.HOURLY_HARD * 1000, () => this.#FetchWithTimeout(this.#HourlyRequest(273, begin), FETCH_TIMEOUT_MS.AGGREGATE).then(response => JSON.parse(response?.body ?? "{}")));
-                            })(),
-                        );
-                    }
-                    if (needDaily) {
-                        checks.push(
-                            (async () => {
-                                const key = this.#BuildCacheKey("daily", beginHour !== undefined ? `steps=11&begin=${beginHour}` : "steps=11", 2);
-                                dailyCached = await this.#PrefetchKindCheck("daily", key, CACHE_TTL.DAILY_SOFT * 1000, CACHE_TTL.DAILY_HARD * 1000, () => this.#FetchWithTimeout(this.#DailyRequest(11, begin), FETCH_TIMEOUT_MS.AGGREGATE).then(response => JSON.parse(response?.body ?? "{}")));
-                            })(),
-                        );
-                    }
-                    await Promise.all(checks);
-                }
-                if (hourlyCached) this.#cache.hourly = hourlyCached;
-                if (dailyCached) this.#cache.daily = dailyCached;
-                const needHourlyFetch = needHourly && !hourlyCached;
-                const needDailyFetch = needDaily && !dailyCached;
-                if (!needHourlyFetch && !needDailyFetch) {
+                const bundle = await shared;
+                this.#PopulateFromWeatherBundle(bundle);
+                if (bundle?.semiWarm) {
                     if (needRealtime) this.#RealTime({ skipWeatherWait: true }).catch(() => {});
                     if (needMinutely) this.#FetchMinutely({ skipWeatherWait: true }).catch(() => {});
-                    Console.info("✅ prefetchWeather", "semi-warm hit, skip /weather");
-                    return undefined;
                 }
-                const request = {
-                    url: `${this.endpoint}/weather?dailysteps=11&hourlysteps=273&unit=metric:v2&lang=${this.language}&alert=true${hasBegin ? `&begin=${begin}` : ""}`,
-                    headers: this.headers,
-                };
-                const body = await this.#FetchWithTimeout(request, FETCH_TIMEOUT_MS.AGGREGATE).then(response => JSON.parse(response?.body ?? "{}"));
-                if (body?.status !== "ok") return body;
-                const writeTasks = [];
-                const serverTime = body.server_time;
-                const location = body.location;
-                if (body?.result?.realtime?.status === "ok") {
-                    this.#cache.realtime = { status: "ok", server_time: serverTime, location, result: { realtime: body.result.realtime, alert: body.result.alert } };
-                    switch (body?.result?.alert?.status) {
-                        case "ok":
-                            this.#cache.alert = body.result.alert;
-                            break;
-                    }
-                    const realtimeKey = this.#BuildCacheKey("realtime", "", 2);
-                    l1Set(realtimeKey, this.#cache.realtime, CACHE_TTL.REALTIME_SOFT * 1000, CACHE_TTL.REALTIME_HARD * 1000);
-                    this.#cacheMeta.realtime = { source: "weather", ageSec: 0 };
-                    writeTasks.push(this.#WriteEdgeCache(realtimeKey, CACHE_TTL.REALTIME_HARD, this.#cache.realtime));
-                }
-                if (body?.result?.minutely?.status === "ok") {
-                    this.#cache.minutely = { status: "ok", server_time: serverTime, location, result: { minutely: body.result.minutely } };
-                    const minutelyKey = this.#BuildCacheKey("minutely", "", 2);
-                    l1Set(minutelyKey, this.#cache.minutely, CACHE_TTL.MINUTELY_SOFT * 1000, CACHE_TTL.MINUTELY_HARD * 1000);
-                    this.#cacheMeta.minutely = { source: "weather", ageSec: 0 };
-                    writeTasks.push(this.#WriteEdgeCache(minutelyKey, CACHE_TTL.MINUTELY_HARD, this.#cache.minutely));
-                }
-                if (body?.result?.hourly?.status === "ok") {
-                    this.#cache.hourly = { status: "ok", server_time: serverTime, location, result: { hourly: body.result.hourly } };
-                    const hourlyKey = this.#BuildCacheKey("hourly", beginHour !== undefined ? `steps=273&begin=${beginHour}` : "steps=273", 2);
-                    l1Set(hourlyKey, this.#cache.hourly, CACHE_TTL.HOURLY_SOFT * 1000, CACHE_TTL.HOURLY_HARD * 1000);
-                    writeTasks.push(this.#WriteEdgeCache(hourlyKey, CACHE_TTL.HOURLY_HARD, this.#cache.hourly));
-                }
-                if (body?.result?.daily?.status === "ok") {
-                    this.#cache.daily = { status: "ok", server_time: serverTime, location, result: { daily: body.result.daily } };
-                    const dailyKey = this.#BuildCacheKey("daily", beginHour !== undefined ? `steps=11&begin=${beginHour}` : "steps=11", 2);
-                    l1Set(dailyKey, this.#cache.daily, CACHE_TTL.DAILY_SOFT * 1000, CACHE_TTL.DAILY_HARD * 1000);
-                    writeTasks.push(this.#WriteEdgeCache(dailyKey, CACHE_TTL.DAILY_HARD, this.#cache.daily));
-                }
-                if (typeof this.waitUntil !== "function") await Promise.all(writeTasks);
-                Console.info("✅ prefetchWeather");
-                return body;
+                return bundle?.body;
             } catch (error) {
                 Console.error(`prefetchWeather: ${error}`);
                 return undefined;
@@ -652,6 +627,103 @@ export default class ColorfulClouds {
         return this.#inflight.weather;
     }
 
+    // 把共享 bundle 填充进本实例私有 #cache（切片对象与 L1 一样跨实例共享引用，只读使用）。
+    #PopulateFromWeatherBundle(bundle) {
+        if (!bundle) return;
+        if (bundle.hourlyCached) this.#cache.hourly = bundle.hourlyCached;
+        if (bundle.dailyCached) this.#cache.daily = bundle.dailyCached;
+        const slices = bundle.slices;
+        if (!slices) return;
+        if (slices.realtime) {
+            this.#cache.realtime = slices.realtime;
+            if (slices.alert) this.#cache.alert = slices.alert;
+            this.#cacheMeta.realtime = { source: "weather", ageSec: 0 };
+        }
+        if (slices.minutely) {
+            this.#cache.minutely = slices.minutely;
+            this.#cacheMeta.minutely = { source: "weather", ageSec: 0 };
+        }
+        if (slices.hourly) this.#cache.hourly = slices.hourly;
+        if (slices.daily) this.#cache.daily = slices.daily;
+    }
+
+    async #PrefetchWeatherOnce({ begin, beginHour, hasBegin, needHourly, needDaily }) {
+        let hourlyCached = null;
+        let dailyCached = null;
+        try {
+            if (needHourly || needDaily) {
+                const checks = [];
+                if (needHourly) {
+                    checks.push(
+                        (async () => {
+                            const key = this.#BuildCacheKey("hourly", beginHour !== undefined ? `steps=273&begin=${beginHour}` : "steps=273", 2);
+                            hourlyCached = await this.#PrefetchKindCheck("hourly", key, CACHE_TTL.HOURLY_SOFT * 1000, CACHE_TTL.HOURLY_HARD * 1000, () => this.#FetchWithTimeout(this.#HourlyRequest(273, begin), FETCH_TIMEOUT_MS.AGGREGATE).then(response => JSON.parse(response?.body ?? "{}")));
+                        })(),
+                    );
+                }
+                if (needDaily) {
+                    checks.push(
+                        (async () => {
+                            const key = this.#BuildCacheKey("daily", beginHour !== undefined ? `steps=11&begin=${beginHour}` : "steps=11", 2);
+                            dailyCached = await this.#PrefetchKindCheck("daily", key, CACHE_TTL.DAILY_SOFT * 1000, CACHE_TTL.DAILY_HARD * 1000, () => this.#FetchWithTimeout(this.#DailyRequest(11, begin), FETCH_TIMEOUT_MS.AGGREGATE).then(response => JSON.parse(response?.body ?? "{}")));
+                        })(),
+                    );
+                }
+                await Promise.all(checks);
+            }
+            const needHourlyFetch = needHourly && !hourlyCached;
+            const needDailyFetch = needDaily && !dailyCached;
+            if (!needHourlyFetch && !needDailyFetch) {
+                Console.info("✅ prefetchWeather", "semi-warm hit, skip /weather");
+                return { hourlyCached, dailyCached, semiWarm: true };
+            }
+            const request = {
+                url: `${this.endpoint}/weather?dailysteps=11&hourlysteps=273&unit=metric:v2&lang=${this.language}&alert=true${hasBegin ? `&begin=${begin}` : ""}`,
+                headers: this.headers,
+            };
+            const body = await this.#FetchWithTimeout(request, FETCH_TIMEOUT_MS.AGGREGATE).then(response => JSON.parse(response?.body ?? "{}"));
+            if (body?.status !== "ok") return { hourlyCached, dailyCached, body };
+            const writeTasks = [];
+            const slices = {};
+            const serverTime = body.server_time;
+            const location = body.location;
+            if (body?.result?.realtime?.status === "ok") {
+                slices.realtime = { status: "ok", server_time: serverTime, location, result: { realtime: body.result.realtime, alert: body.result.alert } };
+                switch (body?.result?.alert?.status) {
+                    case "ok":
+                        slices.alert = body.result.alert;
+                        break;
+                }
+                const realtimeKey = this.#BuildCacheKey("realtime", "", 2);
+                l1Set(realtimeKey, slices.realtime, CACHE_TTL.REALTIME_SOFT * 1000, CACHE_TTL.REALTIME_HARD * 1000);
+                writeTasks.push(this.#WriteEdgeCache(realtimeKey, CACHE_TTL.REALTIME_HARD, slices.realtime));
+            }
+            if (body?.result?.minutely?.status === "ok") {
+                slices.minutely = { status: "ok", server_time: serverTime, location, result: { minutely: body.result.minutely } };
+                const minutelyKey = this.#BuildCacheKey("minutely", "", 2);
+                l1Set(minutelyKey, slices.minutely, CACHE_TTL.MINUTELY_SOFT * 1000, CACHE_TTL.MINUTELY_HARD * 1000);
+                writeTasks.push(this.#WriteEdgeCache(minutelyKey, CACHE_TTL.MINUTELY_HARD, slices.minutely));
+            }
+            if (body?.result?.hourly?.status === "ok") {
+                slices.hourly = { status: "ok", server_time: serverTime, location, result: { hourly: body.result.hourly } };
+                const hourlyKey = this.#BuildCacheKey("hourly", beginHour !== undefined ? `steps=273&begin=${beginHour}` : "steps=273", 2);
+                l1Set(hourlyKey, slices.hourly, CACHE_TTL.HOURLY_SOFT * 1000, CACHE_TTL.HOURLY_HARD * 1000);
+                writeTasks.push(this.#WriteEdgeCache(hourlyKey, CACHE_TTL.HOURLY_HARD, slices.hourly));
+            }
+            if (body?.result?.daily?.status === "ok") {
+                slices.daily = { status: "ok", server_time: serverTime, location, result: { daily: body.result.daily } };
+                const dailyKey = this.#BuildCacheKey("daily", beginHour !== undefined ? `steps=11&begin=${beginHour}` : "steps=11", 2);
+                l1Set(dailyKey, slices.daily, CACHE_TTL.DAILY_SOFT * 1000, CACHE_TTL.DAILY_HARD * 1000);
+                writeTasks.push(this.#WriteEdgeCache(dailyKey, CACHE_TTL.DAILY_HARD, slices.daily));
+            }
+            if (typeof this.waitUntil !== "function") await Promise.all(writeTasks);
+            Console.info("✅ prefetchWeather");
+            return { hourlyCached, dailyCached, body, slices };
+        } catch (error) {
+            Console.error(`prefetchWeather: ${error}`);
+            return { hourlyCached, dailyCached };
+        }
+    }
     async Minutely() {
         Console.info("☑️ Minutely");
         // 判断可用性：当前数据源不支持这个国家/地区

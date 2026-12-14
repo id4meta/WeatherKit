@@ -24,6 +24,7 @@ export default new Hono()
         ({ $request, $response } = await Request($request));
         switch (typeof $response) {
             case "undefined": {
+                let passthrough;
                 try {
                     const reqUrl = new URL($request.url);
                     if (reqUrl.pathname.startsWith("/api/v3/weather/") || reqUrl.pathname.startsWith("/api/v2/weather/")) {
@@ -31,22 +32,31 @@ export default new Hono()
                         const params = wkContext?.parameters ?? parseWeatherKitURL(reqUrl);
                         const country = wkContext?.country ?? resolveCountryForResponse(reqUrl, params);
                         params.country = country;
-                        const { Settings } = wkContext?.env ?? setENV("iRingo", "WeatherKit", database, $request?._argument);
-                        const token = Settings?.API?.ColorfulClouds?.Token || "Y2FpeXVuX25vdGlmeQ==";
-                        // 预热前按 Settings.DataSets 过滤请求数据集，并按各产品实际注入条件分流：
-                        // 实况/逐日/逐小时需 Weather.Provider 为彩云且 Weather.Replace 含 CN，
-                        // 逐分钟需 NextHour.Provider 为彩云，空气质量需污染物或指数供应商为彩云。
-                        // 未预热时 Response 仍会按需新建实例拉取，过滤只省无用预取、不影响正确性。
-                        const enabledDataSets = new Set(Array.isArray(Settings?.DataSets) ? Settings.DataSets : []);
-                        const ds = new Set((params.dataSets ?? []).filter(dataSet => enabledDataSets.has(dataSet)));
-                        const weatherColorfulClouds = Settings?.Weather?.Provider === "ColorfulClouds" && (Settings?.Weather?.Replace?.includes?.("CN") ?? false);
-                        const nextHourColorfulClouds = Settings?.NextHour?.Provider === "ColorfulClouds";
-                        const airQualityColorfulClouds =
-                            Settings?.AirQuality?.Current?.Pollutants?.Provider === "ColorfulClouds" || String(Settings?.AirQuality?.Current?.Index?.Provider ?? "").startsWith("ColorfulClouds");
-                        const needWeather = weatherColorfulClouds && (ds.has("forecastHourly") || ds.has("forecastDaily"));
-                        const needRealtime = (weatherColorfulClouds && ds.has("currentWeather")) || (airQualityColorfulClouds && ds.has("airQuality"));
-                        const needMinutely = nextHourColorfulClouds && ds.has("forecastNextHour");
-                        if (country === "CN") {
+                        // 非 CN 天气请求零注入直通（Response 三分支均以 country==="CN" 为注入门，
+                        // sanitize 与 CurrentSyncDiag/MinutelyDiag 亦仅 CN，availability 为 v1 路径不命中），
+                        // 直接走 Workers 原生流式 fetch 透传：$request.url 已是 Request 阶段
+                        // 港澳台 country 改写后的 URL，请求头含 JWT 与 If-None-Match 原样转发，
+                        // 上游 304 天然透传，不再整包缓冲与重序列化。
+                        if (country !== "CN" && reqUrl.hostname === "weatherkit.apple.com") {
+                            const upstreamInit = { method: $request.method, headers: $request.headers };
+                            if ($request.body !== undefined && $request.method !== "GET" && $request.method !== "HEAD") upstreamInit.body = $request.body;
+                            passthrough = globalThis.fetch($request.url, upstreamInit);
+                        } else if (country === "CN") {
+                            const { Settings } = wkContext?.env ?? setENV("iRingo", "WeatherKit", database, $request?._argument);
+                            const token = Settings?.API?.ColorfulClouds?.Token || "Y2FpeXVuX25vdGlmeQ==";
+                            // 预热前按 Settings.DataSets 过滤请求数据集，并按各产品实际注入条件分流：
+                            // 实况/逐日/逐小时需 Weather.Provider 为彩云且 Weather.Replace 含 CN，
+                            // 逐分钟需 NextHour.Provider 为彩云，空气质量需污染物或指数供应商为彩云。
+                            // 未预热时 Response 仍会按需新建实例拉取，过滤只省无用预取、不影响正确性。
+                            const enabledDataSets = new Set(Array.isArray(Settings?.DataSets) ? Settings.DataSets : []);
+                            const ds = new Set((params.dataSets ?? []).filter(dataSet => enabledDataSets.has(dataSet)));
+                            const weatherColorfulClouds = Settings?.Weather?.Provider === "ColorfulClouds" && (Settings?.Weather?.Replace?.includes?.("CN") ?? false);
+                            const nextHourColorfulClouds = Settings?.NextHour?.Provider === "ColorfulClouds";
+                            const airQualityColorfulClouds =
+                                Settings?.AirQuality?.Current?.Pollutants?.Provider === "ColorfulClouds" || String(Settings?.AirQuality?.Current?.Index?.Provider ?? "").startsWith("ColorfulClouds");
+                            const needWeather = weatherColorfulClouds && (ds.has("forecastHourly") || ds.has("forecastDaily"));
+                            const needRealtime = (weatherColorfulClouds && ds.has("currentWeather")) || (airQualityColorfulClouds && ds.has("airQuality"));
+                            const needMinutely = nextHourColorfulClouds && ds.has("forecastNextHour");
                             if (needWeather || needRealtime || needMinutely) {
                                 const cc = new ColorfulClouds(params, token, waitUntil);
                                 if (needWeather) {
@@ -79,6 +89,7 @@ export default new Hono()
                         }
                     }
                 } catch {}
+                if (passthrough) return passthrough;
                 $response = await fetch($request);
                 $response = await Response($request, $response);
                 break;

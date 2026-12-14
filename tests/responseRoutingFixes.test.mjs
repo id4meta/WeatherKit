@@ -218,8 +218,8 @@ test("P1-1 weatherChange and trendComparison are swept for attribution cleanup",
     assert.equal(output.headers["Cache-Control"], "no-store");
 });
 
-// P1-3: 当日 restOfDayForecast 合并供应商当日值；苹果 hours 为空时直接用第三方 hours。
-test("P1-3 restOfDayForecast merges provider day and empty hours use provider hours", async t => {
+// restOfDayForecast 保持苹果原样（裁决：不注入全天统计）；苹果 hours 为空时直接用第三方 hours。
+test("restOfDayForecast keeps Apple values and empty hours use provider hours", async t => {
     t.mock.method(ColorfulClouds.prototype, "Daily", async () => ({
         metadata: { providerName: "彩云天气", temporarilyUnavailable: false },
         days: [{ forecastStart: time, conditionCode: "RAIN", temperatureMax: 30, temperatureMin: 22, precipitationChance: 80 }],
@@ -244,9 +244,9 @@ test("P1-3 restOfDayForecast merges provider day and empty hours use provider ho
     };
     const body = JSON.parse((await Response(jsonRequest("forecastDaily,forecastHourly"), jsonResponse(apple))).body);
     const rest = body.forecastDaily.days[0].restOfDayForecast;
-    assert.equal(rest.conditionCode, "RAIN");
-    assert.equal(rest.temperatureMax, 30);
-    assert.equal(rest.precipitationChance, 80);
+    assert.equal(rest.conditionCode, "CLEAR");
+    assert.equal(rest.temperatureMax, 20);
+    assert.equal(rest.precipitationChance, 0);
     assert.equal(rest.forecastStart, time + 3600, "Apple rest-of-day window is preserved");
     assert.equal(rest.forecastEnd, time + 86400);
     assert.equal(rest.cloudCover, 0.1, "fields the provider lacks keep Apple values");
