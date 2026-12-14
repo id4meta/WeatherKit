@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { beforeEach, test } from "node:test";
+import QWeather from "../src/class/QWeather.mjs";
+
+beforeEach(() => QWeather.clearAlertPageL1Cache());
 
 const alertPageHtml = `<!doctype html>
 <html>
@@ -83,7 +86,7 @@ test("FetchWeatherAlertPage caches non-empty results for 180 seconds and reuses 
     }
 });
 
-test("FetchWeatherAlertPage never caches empty alert results", async () => {
+test("FetchWeatherAlertPage negative-caches empty alert results for 60 seconds", async () => {
     const { default: QWeather } = await import("../src/class/QWeather.mjs");
     const originalFetch = globalThis.fetch;
     const originalCaches = globalThis.caches;
@@ -97,9 +100,11 @@ test("FetchWeatherAlertPage never caches empty alert results", async () => {
     try {
         const first = await QWeather.FetchWeatherAlertPage("jianye-101190110", "zh-CN", {});
         assert.equal(first.alerts.length, 0);
-        assert.equal(mockCache.putCalls.length, 0, "empty results must never be written to the cache");
-        await QWeather.FetchWeatherAlertPage("jianye-101190110", "zh-CN", {});
-        assert.equal(fetchCalls, 2, "second call must fetch upstream again when nothing was cached");
+        assert.equal(mockCache.putCalls.length, 1, "empty results must be negative-cached");
+        assert.ok(mockCache.putCalls[0].cacheControl.includes("max-age=60"), `Cache-Control must contain max-age=60, got ${mockCache.putCalls[0].cacheControl}`);
+        const second = await QWeather.FetchWeatherAlertPage("jianye-101190110", "zh-CN", {});
+        assert.equal(second.alerts.length, 0);
+        assert.equal(fetchCalls, 1, "second call must reuse the negative cache without fetching upstream");
     } finally {
         globalThis.fetch = originalFetch;
         globalThis.caches = originalCaches;
@@ -128,7 +133,7 @@ test("FetchWeatherAlertPage writes the cache via waitUntil when provided", async
     }
 });
 
-test("FetchWeatherAlertPage times out after 4000ms", async () => {
+test("FetchWeatherAlertPage times out after 4500ms", async () => {
     const { default: QWeather } = await import("../src/class/QWeather.mjs");
     const originalFetch = globalThis.fetch;
     const originalCaches = globalThis.caches;
@@ -138,7 +143,7 @@ test("FetchWeatherAlertPage times out after 4000ms", async () => {
         const startedAt = Date.now();
         await assert.rejects(QWeather.FetchWeatherAlertPage("jianye-101190110", "zh-CN", {}), /timed out/);
         const elapsedMs = Date.now() - startedAt;
-        assert.ok(elapsedMs >= 3900, `must wait out the 4000ms timeout, elapsed ${elapsedMs}ms`);
+        assert.ok(elapsedMs >= 4400, `must wait out the 4500ms timeout, elapsed ${elapsedMs}ms`);
         assert.ok(elapsedMs < 15000, `must not hang past the timeout, elapsed ${elapsedMs}ms`);
     } finally {
         globalThis.fetch = originalFetch;

@@ -6,8 +6,35 @@ import Weather from "./Weather.mjs";
 
 const TEXT_ENCODER = new TextEncoder();
 
+// 预警页 L1 热缓存（模块级共享，轻量 LRU）：非空结果 180 秒、空结果 60 秒负缓存，
+// 避免无匹配预警时重复拉取整页 HTML；与 Edge Cache L2 双写。
+const MAX_ALERT_PAGE_L1 = 32;
+const alertPageL1 = new Map();
+const alertPageL1Get = key => {
+    const entry = alertPageL1.get(key);
+    if (!entry) return undefined;
+    if (Date.now() >= entry.expiresAt) {
+        alertPageL1.delete(key);
+        return undefined;
+    }
+    alertPageL1.delete(key);
+    alertPageL1.set(key, entry);
+    return entry.value;
+};
+const alertPageL1Set = (key, value, ttlMs) => {
+    if (alertPageL1.has(key)) alertPageL1.delete(key);
+    alertPageL1.set(key, { value, expiresAt: Date.now() + ttlMs });
+    while (alertPageL1.size > MAX_ALERT_PAGE_L1) {
+        alertPageL1.delete(alertPageL1.keys().next().value);
+    }
+};
+
 export default class QWeather {
     static #MaximumWeatherAlertPageSize = 2 * 1024 * 1024;
+
+    static clearAlertPageL1Cache() {
+        alertPageL1.clear();
+    }
 
     constructor(parameters, token, host = "devapi.qweather.com", waitUntil) {
         this.Name = "QWeather";
@@ -265,10 +292,13 @@ export default class QWeather {
             return locationsGrid.data;
         } else {
             Console.info("⚠️ GetLocationsGrid", "Cache not found or stale, fetching...");
-            const response = await fetch({
-                headers: locationsGrid?.etag ? { "If-None-Match": locationsGrid?.etag } : undefined,
-                url: "https://raw.githubusercontent.com/NSRingo/QWeather-Location-Grid/refs/heads/main/data/qweather-china-city-list-grid.json",
-            });
+            const response = await QWeather.#FetchWithTimeout(
+                {
+                    headers: locationsGrid?.etag ? { "If-None-Match": locationsGrid?.etag } : undefined,
+                    url: "https://raw.githubusercontent.com/NSRingo/QWeather-Location-Grid/refs/heads/main/data/qweather-china-city-list-grid.json",
+                },
+                3500,
+            );
 
             if (response.status === 304) {
                 Console.info("✅ GetLocationsGrid", "Cache not modified");
@@ -472,11 +502,18 @@ export default class QWeather {
     }
 
     static #FetchWithTimeout(request, timeoutMs = 4000) {
+        const controller = typeof AbortController === "function" ? new AbortController() : null;
         let timeoutId;
         const timeoutPromise = new Promise((_, reject) => {
-            timeoutId = setTimeout(() => reject(new Error("Upstream fetch timed out")), timeoutMs);
+            timeoutId = setTimeout(() => {
+                try {
+                    controller?.abort();
+                } catch {}
+                reject(new Error("Upstream fetch timed out"));
+            }, timeoutMs);
         });
-        const fetchPromise = fetch(request);
+        const reqWithSignal = controller && request && typeof request === "object" ? { ...request, signal: controller.signal } : request;
+        const fetchPromise = fetch(reqWithSignal);
         fetchPromise.catch(() => {});
         return Promise.race([fetchPromise, timeoutPromise]).finally(() => clearTimeout(timeoutId));
     }
@@ -501,13 +538,19 @@ export default class QWeather {
         if (normalizedHeaders["user-agent"]) sourceHeaders["User-Agent"] = normalizedHeaders["user-agent"];
 
         const cacheKey = `https://cache.internal/qweather/alert-page/${encodeURIComponent(identifier)}?lang=${encodeURIComponent(language)}`;
+        const l1Hit = alertPageL1Get(cacheKey);
+        if (l1Hit) {
+            Console.info("✅ QWeather.FetchWeatherAlertPage", "Using L1 cache");
+            return l1Hit;
+        }
         const cache = globalThis.caches?.default;
         if (cache) {
             try {
                 const cached = await cache.match(new Request(cacheKey, { method: "GET" }));
                 if (cached) {
                     const parsed = await cached.json();
-                    if (Array.isArray(parsed?.alerts) && parsed.alerts.length > 0) {
+                    if (Array.isArray(parsed?.alerts)) {
+                        alertPageL1Set(cacheKey, parsed, (parsed.alerts.length > 0 ? 180 : 60) * 1000);
                         Console.info("✅ QWeather.FetchWeatherAlertPage", "Using cache");
                         return parsed;
                     }
@@ -516,11 +559,14 @@ export default class QWeather {
         }
 
         Console.info("☑️ QWeather.FetchWeatherAlertPage", `url: ${sourceUrl}`, `language: ${language}`);
-        const sourceResponse = await QWeather.#FetchWithTimeout({
-            url: sourceUrl.toString(),
-            headers: sourceHeaders,
-            "auto-cookie": false,
-        });
+        const sourceResponse = await QWeather.#FetchWithTimeout(
+            {
+                url: sourceUrl.toString(),
+                headers: sourceHeaders,
+                "auto-cookie": false,
+            },
+            4500,
+        );
         const contentType = sourceResponse.headers?.["Content-Type"] ?? sourceResponse.headers?.["content-type"] ?? "";
         Console.info("QWeather.FetchWeatherAlertPage", `status: ${sourceResponse.statusCode ?? sourceResponse.status}`, `contentType: ${contentType || "undefined"}`);
         if (!sourceResponse.ok) {
@@ -551,18 +597,26 @@ export default class QWeather {
             })),
         };
         const httpStatus = sourceResponse.status ?? sourceResponse.statusCode;
-        if (cache && httpStatus === 200 && Array.isArray(result.alerts) && result.alerts.length > 0) {
-            try {
-                const cacheResp = new Response(JSON.stringify(result), {
-                    headers: {
-                        "Content-Type": "application/json; charset=utf-8",
-                        "Cache-Control": "public, max-age=180",
-                    },
-                });
-                const putPromise = cache.put(new Request(cacheKey, { method: "GET" }), cacheResp).catch(() => {});
+        if (httpStatus === 200) {
+            // 非空结果缓存 180 秒，空结果 60 秒负缓存；L1 同步写入，L2 经 waitUntil 非阻塞写入。
+            const hasAlerts = Array.isArray(result.alerts) && result.alerts.length > 0;
+            const ttlSeconds = hasAlerts ? 180 : 60;
+            alertPageL1Set(cacheKey, result, ttlSeconds * 1000);
+            if (cache) {
+                const putPromise = (async () => {
+                    try {
+                        const cacheResp = new Response(JSON.stringify(result), {
+                            headers: {
+                                "Content-Type": "application/json; charset=utf-8",
+                                "Cache-Control": `public, max-age=${ttlSeconds}`,
+                            },
+                        });
+                        await cache.put(new Request(cacheKey, { method: "GET" }), cacheResp);
+                    } catch {}
+                })();
                 if (typeof waitUntil === "function") waitUntil(putPromise);
                 else await putPromise;
-            } catch {}
+            }
         }
         return result;
     }
@@ -575,7 +629,7 @@ export default class QWeather {
         };
         let metadata;
         try {
-            const body = await fetch(request).then(response => JSON.parse(response?.body ?? "{}"));
+            const body = await QWeather.#FetchWithTimeout(request, 3500).then(response => JSON.parse(response?.body ?? "{}"));
             switch (body?.code) {
                 case "200":
                     metadata = {
@@ -623,7 +677,7 @@ export default class QWeather {
         };
         let weatherAlerts = failedWeatherAlerts;
         try {
-            const response = await fetch(request);
+            const response = await QWeather.#FetchWithTimeout(request, 3500);
             const body = JSON.parse(response?.body ?? "{}");
             if (response?.ok === false) {
                 Console.warn("WeatherAlert", `upstreamStatus: ${response.statusCode ?? response.status}`);
@@ -680,7 +734,7 @@ export default class QWeather {
         };
         let currentWeather;
         try {
-            const body = await fetch(request).then(response => JSON.parse(response?.body ?? "{}"));
+            const body = await QWeather.#FetchWithTimeout(request, 3500).then(response => JSON.parse(response?.body ?? "{}"));
             switch (body?.code) {
                 case "200": {
                     const timeStamp = (Date.now() / 1000) | 0;
@@ -689,7 +743,7 @@ export default class QWeather {
                     currentWeather = {
                         metadata: {
                             attributionUrl: body?.fxLink,
-                            expireTime: timeStamp + 60 * 60,
+                            expireTime: timeStamp + 5 * 60,
                             language: "zh-CN", // `${this.language}-${this.country}`,
                             latitude: this.latitude,
                             longitude: this.longitude,
@@ -743,7 +797,7 @@ export default class QWeather {
         };
         let airQuality;
         try {
-            const body = await fetch(request).then(response => JSON.parse(response?.body ?? "{}"));
+            const body = await QWeather.#FetchWithTimeout(request, 3500).then(response => JSON.parse(response?.body ?? "{}"));
             switch (body?.code) {
                 case "200": {
                     const timeStamp = (Date.now() / 1000) | 0;
@@ -805,7 +859,7 @@ export default class QWeather {
             headers: this.headers,
         };
         try {
-            const body = await fetch(request).then(response => JSON.parse(response?.body ?? "{}"));
+            const body = await QWeather.#FetchWithTimeout(request, 3500).then(response => JSON.parse(response?.body ?? "{}"));
             switch (body?.error) {
                 case undefined: {
                     this.#cache.airQualityCurrent = body;
@@ -837,7 +891,7 @@ export default class QWeather {
         };
         let forecastNextHour;
         try {
-            const body = await fetch(request).then(response => JSON.parse(response?.body ?? "{}"));
+            const body = await QWeather.#FetchWithTimeout(request, 3500).then(response => JSON.parse(response?.body ?? "{}"));
             switch (body?.code) {
                 case "200": {
                     const timeStamp = (Date.now() / 1000) | 0;
@@ -920,7 +974,7 @@ export default class QWeather {
         };
         let forecastHourly;
         try {
-            const body = await fetch(request).then(response => JSON.parse(response?.body ?? "{}"));
+            const body = await QWeather.#FetchWithTimeout(request, 3500).then(response => JSON.parse(response?.body ?? "{}"));
             switch (body?.code) {
                 case "200": {
                     const timeStamp = (Date.now() / 1000) | 0;
@@ -999,7 +1053,7 @@ export default class QWeather {
         };
         let forecastDaily;
         try {
-            const body = await fetch(request).then(response => JSON.parse(response?.body ?? "{}"));
+            const body = await QWeather.#FetchWithTimeout(request, 3500).then(response => JSON.parse(response?.body ?? "{}"));
             switch (body?.code) {
                 case "200": {
                     const timeStamp = (Date.now() / 1000) | 0;
@@ -1145,7 +1199,7 @@ export default class QWeather {
             headers: this.headers,
         };
         try {
-            const body = await fetch(request).then(response => JSON.parse(response?.body ?? "{}"));
+            const body = await QWeather.#FetchWithTimeout(request, 3500).then(response => JSON.parse(response?.body ?? "{}"));
             switch (body?.code) {
                 case "200": {
                     return body;

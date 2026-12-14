@@ -136,7 +136,10 @@ const colorfulCloudsCAPAlertAPI = {
     ],
 };
 
-beforeEach(() => ColorfulClouds.clearL1Cache());
+beforeEach(() => {
+    ColorfulClouds.clearL1Cache();
+    QWeather.clearAlertPageL1Cache();
+});
 test("Pages Functions only receive WeatherKit API routes", async () => {
     const routes = JSON.parse(await readFile(new URL("_routes.json", pagesDirectory), "utf8"));
     assert.deepEqual(routes, {

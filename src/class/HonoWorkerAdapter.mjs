@@ -175,7 +175,13 @@ export default class HonoWorkerAdapter {
                 const existingVary = respHeaders.get("Vary");
                 if (!existingVary) respHeaders.set("Vary", "Accept-Encoding");
                 else if (!/\baccept-encoding\b/i.test(existingVary)) respHeaders.set("Vary", `${existingVary}, Accept-Encoding`);
-                const compressed = new Blob([rawBytes]).stream().pipeThrough(new CompressionStream("gzip"));
+                const rawStream = new ReadableStream({
+                    start(controller) {
+                        controller.enqueue(rawBytes);
+                        controller.close();
+                    },
+                });
+                const compressed = rawStream.pipeThrough(new CompressionStream("gzip"));
                 return new Response(compressed, { status, headers: respHeaders, encodeBody: "manual" });
             }
         }

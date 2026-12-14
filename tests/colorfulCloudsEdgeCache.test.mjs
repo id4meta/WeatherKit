@@ -514,7 +514,7 @@ test("waitUntil makes edge-cache writes non-blocking", async () => {
     }
 });
 
-test("4000ms upstream timeout degrades to fail-closed", async () => {
+test("3000ms light upstream timeout degrades to fail-closed", async () => {
     const originalFetch = globalThis.fetch;
     const originalCaches = globalThis.caches;
     globalThis.fetch = () => new Promise(() => {});
@@ -523,7 +523,7 @@ test("4000ms upstream timeout degrades to fail-closed", async () => {
         const startedAt = Date.now();
         const result = await newInstance().CurrentWeather();
         const elapsedMs = Date.now() - startedAt;
-        assert.ok(elapsedMs >= 3900, `must wait out the 4000ms timeout, elapsed ${elapsedMs}ms`);
+        assert.ok(elapsedMs >= 2900, `must wait out the 3000ms light timeout, elapsed ${elapsedMs}ms`);
         assert.ok(elapsedMs < 15000, `must not hang past the timeout, elapsed ${elapsedMs}ms`);
         assert.equal(result.metadata.temporarilyUnavailable, true);
     } finally {

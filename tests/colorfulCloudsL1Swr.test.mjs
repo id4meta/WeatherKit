@@ -158,7 +158,7 @@ test("L1 hit skips caches.default.match on the second call", async () => {
     }
 });
 
-test("L1 evicts the earliest entry past 64 entries", async () => {
+test("L1 evicts the earliest entry past 192 entries", async () => {
     const originalFetch = globalThis.fetch;
     const originalCaches = globalThis.caches;
     globalThis.caches = undefined;
@@ -169,14 +169,14 @@ test("L1 evicts the earliest entry past 64 entries", async () => {
         return new Response(JSON.stringify(realtimeResponse(20)));
     };
     try {
-        const coords = Array.from({ length: 65 }, (_, i) => ({ latitude: (22.54 + i * 0.01).toFixed(2), longitude: "114.06" }));
+        const coords = Array.from({ length: 193 }, (_, i) => ({ latitude: (22.54 + i * 0.01).toFixed(2), longitude: "114.06" }));
         for (const { latitude, longitude } of coords) await newInstance(latitude, longitude).CurrentWeather();
-        assert.equal(fetchUrls.length, 65);
+        assert.equal(fetchUrls.length, 193);
         await newInstance(coords[0].latitude, coords[0].longitude).CurrentWeather();
-        assert.equal(fetchUrls.length, 66, "evicted earliest entry must fetch upstream again");
-        assert.ok(fetchUrls[65].includes(`114.06,${coords[0].latitude}/realtime`), `re-fetch must target the evicted coordinates, got ${fetchUrls[65]}`);
-        await newInstance(coords[64].latitude, coords[64].longitude).CurrentWeather();
-        assert.equal(fetchUrls.length, 66, "newest entry must still be in L1");
+        assert.equal(fetchUrls.length, 194, "evicted earliest entry must fetch upstream again");
+        assert.ok(fetchUrls[193].includes(`114.06,${coords[0].latitude}/realtime`), `re-fetch must target the evicted coordinates, got ${fetchUrls[193]}`);
+        await newInstance(coords[192].latitude, coords[192].longitude).CurrentWeather();
+        assert.equal(fetchUrls.length, 194, "newest entry must still be in L1");
     } finally {
         globalThis.fetch = originalFetch;
         globalThis.caches = originalCaches;
@@ -224,7 +224,7 @@ test("hourly soft-expired L2 entry returns immediately and refreshes in the back
     const originalCaches = globalThis.caches;
     const mockCache = createMockCache();
     const seeded = hourlyResponse(2);
-    mockCache.store.set("https://cache.internal/caiyun/v2.6/hourly/114.06,22.54?lang=zh_CN&steps=2", {
+    mockCache.store.set("https://cache.internal/caiyun/v2.6/hourly/114.06,22.54?lang=zh_CN&steps=273", {
         text: JSON.stringify(seeded),
         headers: { "cache-control": "public, max-age=1800", "x-cached-at": String(Date.now() - 700 * 1000) },
     });
@@ -249,9 +249,9 @@ test("hourly soft-expired L2 entry returns immediately and refreshes in the back
         assert.equal(fetchCalls, 1, "background refresh must fetch upstream once");
         resolveFetch();
         await waitUntilCalls[0];
-        const refreshed = JSON.parse(mockCache.store.get("https://cache.internal/caiyun/v2.6/hourly/114.06,22.54?lang=zh_CN&steps=2").text);
+        const refreshed = JSON.parse(mockCache.store.get("https://cache.internal/caiyun/v2.6/hourly/114.06,22.54?lang=zh_CN&steps=273").text);
         assert.equal(refreshed.result.hourly.skycon.length, 2);
-        assert.ok(mockCache.store.get("https://cache.internal/caiyun/v2.6/hourly/114.06,22.54?lang=zh_CN&steps=2").headers["x-cached-at"], "refreshed entry must carry a fresh X-Cached-At");
+        assert.ok(mockCache.store.get("https://cache.internal/caiyun/v2.6/hourly/114.06,22.54?lang=zh_CN&steps=273").headers["x-cached-at"], "refreshed entry must carry a fresh X-Cached-At");
     } finally {
         globalThis.fetch = originalFetch;
         globalThis.caches = originalCaches;
@@ -262,7 +262,7 @@ test("hourly SWR refresh is deduplicated by swrInflight", async () => {
     const originalFetch = globalThis.fetch;
     const originalCaches = globalThis.caches;
     const mockCache = createMockCache();
-    mockCache.store.set("https://cache.internal/caiyun/v2.6/hourly/114.06,22.54?lang=zh_CN&steps=2", {
+    mockCache.store.set("https://cache.internal/caiyun/v2.6/hourly/114.06,22.54?lang=zh_CN&steps=273", {
         text: JSON.stringify(hourlyResponse(2)),
         headers: { "cache-control": "public, max-age=1800", "x-cached-at": String(Date.now() - 700 * 1000) },
     });
@@ -300,7 +300,7 @@ test("daily soft-expired L2 entry returns immediately and refreshes in the backg
     const originalFetch = globalThis.fetch;
     const originalCaches = globalThis.caches;
     const mockCache = createMockCache();
-    mockCache.store.set("https://cache.internal/caiyun/v2.6/daily/114.06,22.54?lang=zh_CN&steps=1", {
+    mockCache.store.set("https://cache.internal/caiyun/v2.6/daily/114.06,22.54?lang=zh_CN&steps=11", {
         text: JSON.stringify(dailyResponse()),
         headers: { "cache-control": "public, max-age=3600", "x-cached-at": String(Date.now() - 1500 * 1000) },
     });
@@ -388,6 +388,80 @@ test("L2 realtime entry keeps its real age when backfilled into L1 and re-fetche
         assert.equal(fetchCalls, 1, "expired entry must re-fetch exactly once");
     } finally {
         Date.now = originalDateNow;
+        globalThis.fetch = originalFetch;
+        globalThis.caches = originalCaches;
+    }
+});
+
+test("realtime soft-expired entry returns stale and refreshes in background; hard-expired re-fetches synchronously", async () => {
+    const originalFetch = globalThis.fetch;
+    const originalCaches = globalThis.caches;
+    const mockCache = createMockCache();
+    const cacheKey = "https://cache.internal/caiyun/v2.6/realtime/114.06,22.54?lang=zh_CN";
+    // 35s old: past the 30s soft TTL, inside the 60s hard TTL.
+    mockCache.store.set(cacheKey, {
+        text: JSON.stringify(realtimeResponse(10)),
+        headers: { "cache-control": "public, max-age=60", "x-cached-at": String(Date.now() - 35 * 1000) },
+    });
+    let fetchCalls = 0;
+    globalThis.fetch = async () => {
+        fetchCalls++;
+        return new Response(JSON.stringify(realtimeResponse(20)));
+    };
+    const waitUntilCalls = [];
+    globalThis.caches = { default: mockCache };
+    try {
+        const stale = await newInstance("22.54", "114.06", promise => {
+            waitUntilCalls.push(promise);
+        }).CurrentWeather();
+        assert.equal(stale.temperature, 10, "soft-expired realtime must return the stale entry immediately");
+        assert.ok(waitUntilCalls.length >= 1, "soft-expired realtime must schedule a background SWR refresh via waitUntil");
+        await Promise.all(waitUntilCalls);
+        assert.equal(fetchCalls, 1, "background refresh must fetch upstream exactly once");
+        assert.equal(JSON.parse(mockCache.store.get(cacheKey).text).result.realtime.temperature, 20, "background refresh must rewrite L2 with the fresh body");
+
+        // 65s old: past the 60s hard TTL, must re-fetch synchronously.
+        ColorfulClouds.clearL1Cache();
+        mockCache.store.set(cacheKey, {
+            text: JSON.stringify(realtimeResponse(10)),
+            headers: { "cache-control": "public, max-age=60", "x-cached-at": String(Date.now() - 65 * 1000) },
+        });
+        const fresh = await newInstance("22.54", "114.06", promise => {
+            waitUntilCalls.push(promise);
+        }).CurrentWeather();
+        assert.equal(fresh.temperature, 20, "hard-expired realtime must come from upstream synchronously");
+        assert.equal(fetchCalls, 2, "hard-expired realtime must fetch upstream synchronously");
+        await Promise.all(waitUntilCalls);
+    } finally {
+        globalThis.fetch = originalFetch;
+        globalThis.caches = originalCaches;
+    }
+});
+
+test("upstream timeout aborts the in-flight request via AbortController", async t => {
+    const originalFetch = globalThis.fetch;
+    const originalCaches = globalThis.caches;
+    const OriginalAbortController = globalThis.AbortController;
+    let abortCalls = 0;
+    class SpyAbortController extends OriginalAbortController {
+        abort(...args) {
+            abortCalls++;
+            return super.abort(...args);
+        }
+    }
+    globalThis.AbortController = SpyAbortController;
+    globalThis.fetch = () => new Promise(() => {});
+    globalThis.caches = undefined;
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    try {
+        const pending = newInstance().CurrentWeather();
+        t.mock.timers.tick(3000);
+        const result = await pending;
+        assert.equal(abortCalls, 1, "timeout must abort the upstream request exactly once");
+        assert.equal(result.metadata.temporarilyUnavailable, true, "timed-out realtime must degrade to temporarilyUnavailable");
+    } finally {
+        t.mock.timers.reset();
+        globalThis.AbortController = OriginalAbortController;
         globalThis.fetch = originalFetch;
         globalThis.caches = originalCaches;
     }

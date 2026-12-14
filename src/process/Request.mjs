@@ -91,20 +91,29 @@ export async function Request($request) {
         case "HEAD":
         case "OPTIONS":
         default:
-            delete $request?.headers?.["If-None-Match"];
-            delete $request?.headers?.["if-none-match"];
+            // If-None-Match 仅在需改写响应时剥离（CN 天气、availability 合并、本地生成端点），
+            // 港澳台与海外直通保留，恢复苹果上游原生 304 缓存。
             // 主机判断
             switch (url.hostname) {
                 case "weatherkit.apple.com":
                     // 路径判断
                     switch (url.pathname) {
                         case "/api/v1/weatherAlerts": {
+                            delete $request?.headers?.["If-None-Match"];
+                            delete $request?.headers?.["if-none-match"];
                             $response = await GetWeatherAlerts(url.searchParams.get("ids")?.trim(), parameters, Settings, $request.headers, $request._waitUntil);
                             break;
                         }
                         default:
                             switch (true) {
+                                case url.pathname.startsWith("/api/v1/availability/"): {
+                                    delete $request?.headers?.["If-None-Match"];
+                                    delete $request?.headers?.["if-none-match"];
+                                    break;
+                                }
                                 case url.pathname.startsWith("/api/v1/airQualityScale/"): {
+                                    delete $request?.headers?.["If-None-Match"];
+                                    delete $request?.headers?.["if-none-match"];
                                     const { version, language } = parameters;
                                     const scaleName = parameters.scale?.replace(/\.\d+$/, "");
                                     if (version && language && scaleName) {
@@ -136,6 +145,10 @@ export async function Request($request) {
                                     // 国行设备发出的港澳台请求带 country=CN：发往苹果上游前改写为 HK/MO/TW，
                                     // 由上游直接返回港澳台原厂 AQI（第 40 轮）。
                                     const resolvedCountry = resolveCountryForResponse(url, parameters);
+                                    if (resolvedCountry === "CN") {
+                                        delete $request?.headers?.["If-None-Match"];
+                                        delete $request?.headers?.["if-none-match"];
+                                    }
                                     const currentCountry = url.searchParams.get("country")?.toUpperCase();
                                     if (resolvedCountry === "HK" || resolvedCountry === "MO" || resolvedCountry === "TW") {
                                         if (!currentCountry || currentCountry === "CN") {
@@ -206,7 +219,7 @@ async function GetWeatherAlerts(identifier, parameters, Settings, headers, waitU
                 switch (Settings?.WeatherAlerts?.Provider) {
                     case "ColorfulClouds": {
                         Console.info("☑️ ColorfulClouds.WeatherAlert", `ids: ${identifier}`);
-                        const colorfulClouds = new ColorfulClouds(parameters, Settings?.API?.ColorfulClouds?.Token || "Y2FpeXVuX25vdGlmeQ==");
+                        const colorfulClouds = new ColorfulClouds(parameters, Settings?.API?.ColorfulClouds?.Token || "Y2FpeXVuX25vdGlmeQ==", waitUntil);
                         const source = await colorfulClouds.WeatherAlert();
                         body = WeatherAlerts.Build(source, {
                             attributionUrl: source?.metadata?.attributionUrl ?? "https://developer.apple.com/weatherkit/data-source-attribution/",
@@ -218,7 +231,7 @@ async function GetWeatherAlerts(identifier, parameters, Settings, headers, waitU
                     }
                     case "QWeatherWeb":
                     case "QWeather": {
-                        const qWeather = new QWeather(parameters, Settings?.API?.QWeather?.Token || "bdd98ec1d87747f3a2e8b1741a5af796", Settings?.API?.QWeather?.Host);
+                        const qWeather = new QWeather(parameters, Settings?.API?.QWeather?.Token || "bdd98ec1d87747f3a2e8b1741a5af796", Settings?.API?.QWeather?.Host, waitUntil);
                         body = WeatherAlerts.Build(await qWeather.WeatherAlert(), {
                             attributionUrl: "https://www.12379.cn/",
                             identifier: `${parameters.latitude},${parameters.longitude}`,

@@ -314,3 +314,28 @@ test("GetWeatherAlerts rejects alert ids containing path traversal", async () =>
         globalThis.fetch = originalFetch;
     }
 });
+
+test("request strips If-None-Match only for CN weather and locally rewritten endpoints", async () => {
+    const cases = [
+        // CN coordinates: response is rewritten, ETag validation must be stripped.
+        ["https://weatherkit.apple.com/api/v3/weather/zh-Hans-CN/22.5431/114.0579?country=CN&dataSets=currentWeather", false],
+        // US coordinates: pass-through, keep Apple native 304 validation.
+        ["https://weatherkit.apple.com/api/v3/weather/en-US/40.7128/-74.0060?country=US&dataSets=currentWeather", true],
+        // HK coordinates with country=CN (mainland device): resolved to HK pass-through, keep the header.
+        ["https://weatherkit.apple.com/api/v3/weather/zh-Hans-CN/22.3193/114.1694?country=CN&dataSets=currentWeather", true],
+        // availability responses are merged locally, strip the header.
+        ["https://weatherkit.apple.com/api/v1/availability/zh-Hans-CN/22.5431/114.0579?country=CN", false],
+    ];
+    for (const handler of [Request, RequestDev]) {
+        for (const [url, kept] of cases) {
+            const request = {
+                headers: { "If-None-Match": '"etag-value"', "if-none-match": '"etag-value"' },
+                method: "GET",
+                url,
+            };
+            const result = await handler(request);
+            assert.equal("If-None-Match" in result.$request.headers, kept, url);
+            assert.equal("if-none-match" in result.$request.headers, kept, url);
+        }
+    }
+});
