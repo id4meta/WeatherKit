@@ -7,8 +7,6 @@ import ColorfulClouds from "./class/ColorfulClouds.mjs";
 import database from "./function/database.mjs";
 import parseWeatherKitURL from "./function/parseWeatherKitURL.mjs";
 import setENV from "./function/setENV.mjs";
-import * as flatbuffers from "flatbuffers";
-import WeatherKit3 from "./class/WeatherKit3.mjs";
 /***************** Processing *****************/
 
 export default new Hono()
@@ -43,39 +41,6 @@ export default new Hono()
                             const upstreamInit = { method: $request.method, headers: $request.headers };
                             if ($request.body !== undefined && $request.method !== "GET" && $request.method !== "HEAD") upstreamInit.body = $request.body;
                             passthrough = globalThis.fetch($request.url, upstreamInit);
-                            // 临时诊断（原厂雨强散点抓包）：克隆非 CN v3 响应只读解码，
-                            // 打印 NativeIntensityDiag，不改线上响应。抓包完成后整段删除。
-                            if (waitUntil && reqUrl.pathname.startsWith("/api/v3/weather/")) {
-                                waitUntil(
-                                    passthrough
-                                        .then(resp => (resp.status === 200 ? resp.clone().arrayBuffer() : null))
-                                        .then(buf => {
-                                            if (!buf) return;
-                                            const { json } = WeatherKit3.decodeWithReport(new flatbuffers.ByteBuffer(new Uint8Array(buf)), ["currentWeather", "forecastNextHour"]);
-                                            const seen = new Set();
-                                            const samples = [];
-                                            for (const m of json.forecastNextHour?.minutes ?? []) {
-                                                const i = m.precipitationIntensity;
-                                                if (!(i > 0) || seen.has(i)) continue;
-                                                seen.add(i);
-                                                samples.push([i, m.perceivedPrecipitationIntensity, m.precipitationChance]);
-                                                if (samples.length >= 20) break;
-                                            }
-                                            const cw = json.currentWeather;
-                                            console.warn(
-                                                "NativeIntensityDiag",
-                                                JSON.stringify({
-                                                    coord: `${params.latitude},${params.longitude}`,
-                                                    country,
-                                                    summary: (json.forecastNextHour?.summary ?? []).map(x => x.condition),
-                                                    cw: cw ? [cw.conditionCode, cw.precipitationIntensity, cw.perceivedPrecipitationIntensity] : null,
-                                                    samples,
-                                                }),
-                                            );
-                                        })
-                                        .catch(() => {}),
-                                );
-                            }
                         } else if (country === "CN") {
                             const { Settings } = wkContext?.env ?? setENV("iRingo", "WeatherKit", database, $request?._argument);
                             const token = Settings?.API?.ColorfulClouds?.Token || "Y2FpeXVuX25vdGlmeQ==";
