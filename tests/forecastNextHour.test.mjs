@@ -597,36 +597,19 @@ const smoothMinute = (index, intensity, perceived, condition = "RAIN") => ({
     clear: perceived === 0,
 });
 
-test("SmoothMinutes fills a one-minute clear hole so Summary stays one segment", () => {
-    const minutes = [smoothMinute(0, 1, 0.471), smoothMinute(1, 0, 0), smoothMinute(2, 1, 0.471), smoothMinute(3, 1, 0.471)];
-    ForecastNextHour.SmoothMinutes(minutes);
-    assert.equal(minutes[1].clear, false);
-    assert.equal(minutes[1].precipitationIntensity, 1);
-    const summaries = ForecastNextHour.Summary(minutes, "v3");
-    assert.equal(summaries.length, 1);
-    const conditions = ForecastNextHour.Condition(summaries, "v3");
-    assert.deepEqual(conditions.map(c => c.forecastToken), ["CONSTANT"]);
-});
-
-test("SmoothMinutes removes an isolated weak one-minute spike between clear minutes", () => {
-    const minutes = [smoothMinute(0, 0, 0), smoothMinute(1, 0.1, 0.12, "DRIZZLE"), smoothMinute(2, 0, 0)];
-    ForecastNextHour.SmoothMinutes(minutes);
-    assert.deepEqual(minutes.map(m => m.clear), [true, true, true]);
-    assert.equal(minutes[1].perceivedPrecipitationIntensity, 0);
-    assert.equal(ForecastNextHour.Summary(minutes, "v3").length, 1);
-});
-
-test("SmoothMinutes keeps a weak first minute for stop-dwell protection", () => {
-    const minutes = [smoothMinute(0, 0.1, 0.12, "DRIZZLE"), smoothMinute(1, 0, 0), smoothMinute(2, 0, 0)];
-    ForecastNextHour.SmoothMinutes(minutes);
-    assert.equal(minutes[0].clear, false);
-    assert.equal(minutes[0].perceivedPrecipitationIntensity, 0.12);
-});
-
-test("SmoothMinutes leaves interior perceived values untouched (no smoothing)", () => {
+test("SmoothMinutes smooths interior perceived values and leaves segment edges unchanged", () => {
     const minutes = [smoothMinute(0, 0.5, 0.3), smoothMinute(1, 3, 1.0), smoothMinute(2, 0.5, 0.3), smoothMinute(3, 0.5, 0.3)];
     ForecastNextHour.SmoothMinutes(minutes);
-    assert.deepEqual(minutes.map(m => m.perceivedPrecipitationIntensity), [0.3, 1.0, 0.3, 0.3]);
+    assert.equal(minutes[0].perceivedPrecipitationIntensity, 0.3);
+    assert.ok(Math.abs(minutes[1].perceivedPrecipitationIntensity - 0.65) < 0.002);
+    assert.ok(Math.abs(minutes[2].perceivedPrecipitationIntensity - 0.475) < 0.002);
+    assert.equal(minutes[3].perceivedPrecipitationIntensity, 0.3);
+});
+
+test("SmoothMinutes does not flatten a heavy peak below its band", () => {
+    const minutes = [smoothMinute(0, 5, 1.2), smoothMinute(1, 30, 2.5, "HEAVY_RAIN"), smoothMinute(2, 5, 1.2)];
+    ForecastNextHour.SmoothMinutes(minutes);
+    assert.ok(minutes[1].perceivedPrecipitationIntensity > 2, `peak ${minutes[1].perceivedPrecipitationIntensity} stays heavy`);
 });
 
 test("SmoothMinutes returns short arrays unchanged", () => {
