@@ -499,13 +499,13 @@ export default class ForecastNextHour {
         } else if (effectiveUnits === "mmph") {
             // 雨强换算曲线：
             // RAIN 82 点 Weibull a=0.42809063、b=0.51650744，maxerr 0.000487；
-            // SNOW/SLEET/HAIL 以等效乘数 k 放大强度后共用同一核，归零下限分相态。
+            // SNOW/SLEET/HAIL 以等效乘数 k 放大强度后共用同一核；全相态统一归零下限 0.08 mm/h。
             // 不引入 precipitationChance 门控（彩云概率为粗粒度桶，会误杀阵雨）。
             const PHASE_CURVE = {
                 RAIN: { multiplier: 1.0, minThreshold: 0.08 },
-                SNOW: { multiplier: 3.35, minThreshold: 0.03 },
-                SLEET: { multiplier: 1.75, minThreshold: 0.05 },
-                HAIL: { multiplier: 1.5, minThreshold: 0.05 },
+                SNOW: { multiplier: 3.35, minThreshold: 0.08 },
+                SLEET: { multiplier: 1.75, minThreshold: 0.08 },
+                HAIL: { multiplier: 1.5, minThreshold: 0.08 },
             };
             const { multiplier, minThreshold } = PHASE_CURVE[ForecastNextHour.NormalizePrecipitationType(precipitationType)];
             if (precipitationIntensity >= minThreshold) {
