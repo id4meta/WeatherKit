@@ -801,3 +801,40 @@ test("Hourly with 1 step does not overwrite the cached 273h series", async () =>
         globalThis.caches = originalCaches;
     }
 });
+
+// 第 67 轮：逐分钟通用「有降水」继承同点实况 skycon 相态。prefetchWeather 一次
+// /weather 回填 realtime（MODERATE_SNOW、-1°C）与 minutely（通用描述）后，
+// Minutely() 读实例缓存上下文判定为 SNOW，且不新增任何上游请求。
+test("Minutely inherits snow phase from prefetched realtime skycon without extra fetches", async () => {
+    const originalFetch = globalThis.fetch;
+    const originalCaches = globalThis.caches;
+    const mockCache = createMockCache();
+    globalThis.caches = { default: mockCache };
+    const router = createRoutingFetch([
+        {
+            match: url => url.includes("/weather?"),
+            body: () => {
+                const body = weatherResponse();
+                body.result.realtime.skycon = "MODERATE_SNOW";
+                body.result.realtime.temperature = -1;
+                body.result.minutely.description = "未来2小时有降水";
+                body.result.minutely.precipitation_2h = Array.from({ length: 120 }, () => 0.5);
+                body.result.minutely.probability = [60, 60, 60, 60];
+                return body;
+            },
+        },
+    ]);
+    globalThis.fetch = router.fetch;
+    try {
+        const cc = newInstance();
+        await cc.prefetchWeather({ begin: undefined, needRealtime: true, needMinutely: true, needHourly: true, needDaily: true });
+        assert.equal(router.calls.length, 1, `one /weather fetch expected, got ${router.calls.length}`);
+        const minutely = await cc.Minutely();
+        assert.equal(router.calls.length, 1, `Minutely must not add upstream fetches, got ${router.calls.join(", ")}`);
+        assert.equal(minutely.summary[0].clear, false);
+        assert.equal(minutely.summary[0].condition, "SNOW", "generic precipitation wording must inherit the realtime snow phase");
+    } finally {
+        globalThis.fetch = originalFetch;
+        globalThis.caches = originalCaches;
+    }
+});

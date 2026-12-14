@@ -527,8 +527,10 @@ export function adaptWK3PrecipitationAmount(patch) {
 }
 
 /**
- * 当逐分钟雷达确认当前正在有效降雨时，将无雨实况天况同步为对应雨况，
+ * 当逐分钟雷达确认当前正在有效降水时，将无降水实况天况同步为对应雨/雪况，
  * 并将实况降水强度/体感降水强度向上对齐至首分钟数值，避免 Slot 1 与 Slot 5 跨槽位失步。
+ * 单向同步：不因逐分钟无降水而回退已有降水实况（第 13 轮撤回结论），
+ * 也不用逐分钟相态覆盖已降水实况的相态。
  * @param {any} currentWeather - 当前天气数据对象
  * @param {any} forecastNextHour - 未来一小时降水数据对象
  * @returns {boolean} 是否改写了 conditionCode / precipitationIntensity / perceivedPrecipitationIntensity 任一字段
@@ -543,17 +545,51 @@ export function syncCurrentConditionWithNextHour(currentWeather, forecastNextHou
     const firstPerceived = Number(firstMinute?.perceivedPrecipitationIntensity);
     const firstSummary = Array.isArray(forecastNextHour.summary) ? forecastNextHour.summary[0] : undefined;
     const summaryConditions = Array.isArray(firstSummary?.condition) ? firstSummary.condition : firstSummary?.condition == null ? [] : [firstSummary.condition];
-    const summaryRaining = firstSummary?.clear === false && summaryConditions.some(condition => RAIN_SUMMARY_CONDITIONS.has(condition));
-    const rainingNow = (Number.isFinite(firstPerceived) && firstPerceived >= 0.1) || summaryRaining;
-    if (!rainingNow) return false;
+    const summaryPrecipitating = firstSummary?.clear === false && summaryConditions.some(condition => PRECIP_SUMMARY_CONDITIONS.has(condition));
+    const precipitatingNow = (Number.isFinite(firstPerceived) && firstPerceived >= 0.1) || summaryPrecipitating;
+    if (!precipitatingNow) return false;
 
     let changed = false;
 
     if (NO_RAIN_CONDITIONS.has(currentCondition)) {
+        // 原始相态优先取首分钟 condition，其次 summary 条件，最后 summary.maxCondition；
+        // 写入实况前必须映射为合法 WeatherCondition：POSSIBLE_* 与 SLEET/HAIL 不是合法实况枚举。
+        const rawCondition =
+            typeof firstMinute?.condition === "string" && firstMinute.condition && firstMinute.condition !== "CLEAR"
+                ? firstMinute.condition
+                : (summaryConditions.find(condition => PRECIP_SUMMARY_CONDITIONS.has(condition)) ?? firstSummary?.maxCondition);
         let nextCondition;
-        if (typeof firstMinute?.condition === "string" && firstMinute.condition && firstMinute.condition !== "CLEAR") {
-            nextCondition = firstMinute.condition;
-        } else if (Number.isFinite(firstPerceived)) {
+        switch (rawCondition) {
+            case "SLEET":
+            case "POSSIBLE_SLEET":
+            case "HAIL":
+            case "POSSIBLE_HAIL":
+                nextCondition = "FREEZING_DRIZZLE";
+                break;
+            case "SNOW":
+            case "FLURRIES":
+            case "HEAVY_SNOW":
+            case "POSSIBLE_FLURRIES":
+                if (Number.isFinite(firstPerceived) && firstPerceived > 2) nextCondition = "HEAVY_SNOW";
+                else if (Number.isFinite(firstPerceived) && firstPerceived > 1) nextCondition = "SNOW";
+                else if (Number.isFinite(firstPerceived) && firstPerceived >= 0.1) nextCondition = "FLURRIES";
+                else nextCondition = rawCondition === "FLURRIES" ? "FLURRIES" : "SNOW";
+                break;
+            case "POSSIBLE_DRIZZLE":
+                nextCondition = "DRIZZLE";
+                break;
+            case "RAIN":
+            case "DRIZZLE":
+            case "HEAVY_RAIN":
+            case "THUNDERSTORMS":
+            case "FREEZING_DRIZZLE":
+            case "BLIZZARD":
+                nextCondition = rawCondition;
+                break;
+            default:
+                break;
+        }
+        if (nextCondition === undefined && Number.isFinite(firstPerceived)) {
             if (firstPerceived > 2) nextCondition = "HEAVY_RAIN";
             else if (firstPerceived > 1) nextCondition = "RAIN";
             else if (firstPerceived >= 0.1) nextCondition = "DRIZZLE";
@@ -619,7 +655,19 @@ export function resolveCountryForResponse(url, parameters) {
 const APPLE_ATTRIBUTION_URL = "https://developer.apple.com/weatherkit/data-source-attribution/";
 const THIRD_PARTY_ATTRIBUTION_PATTERN = /qweather\.com|caiyunapp\.com/i;
 const NO_RAIN_CONDITIONS = new Set(["CLEAR", "MOSTLY_CLEAR", "PARTLY_CLOUDY", "MOSTLY_CLOUDY", "CLOUDY", "HAZE", "FOGGY", "WINDY", "BREEZY"]);
-const RAIN_SUMMARY_CONDITIONS = new Set(["RAIN", "DRIZZLE", "HEAVY_RAIN", "THUNDERSTORMS", "FREEZING_DRIZZLE", "POSSIBLE_DRIZZLE"]);
+const PRECIP_SUMMARY_CONDITIONS = new Set([
+    "RAIN",
+    "DRIZZLE",
+    "HEAVY_RAIN",
+    "THUNDERSTORMS",
+    "FREEZING_DRIZZLE",
+    "POSSIBLE_DRIZZLE",
+    "SNOW",
+    "FLURRIES",
+    "HEAVY_SNOW",
+    "SLEET",
+    "POSSIBLE_SLEET",
+]);
 const SANITIZE_SKIP_KEYS = new Set(["hours", "minutes", "summary", "condition", "pollutants", "parameters"]);
 
 /**
@@ -773,6 +821,12 @@ async function InjectForecastNextHour(forecastNextHour, Settings, enviroments) {
     Console.info("☑️ InjectForecastNextHour");
 
     if (forecastNextHour) {
+        // 苹果原版下发非空 forecastNextHour 时静默保留原版、跳过彩云；
+        // 打一行 WARN 留痕（不含 Token），区分苹果原版保留与彩云快照振荡。
+        Console.warn(
+            "InjectForecastNextHour",
+            `upstream present, skipped provider: coord=${forecastNextHour?.metadata?.latitude ?? ""},${forecastNextHour?.metadata?.longitude ?? ""} provider=${forecastNextHour?.metadata?.providerName ?? ""} clear=${forecastNextHour?.summary?.[0]?.clear} cond=${JSON.stringify(forecastNextHour?.summary?.[0]?.condition ?? null)}`,
+        );
         Console.info("✅ InjectForecastNextHour");
         return forecastNextHour;
     }

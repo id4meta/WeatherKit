@@ -645,7 +645,11 @@ export default class ColorfulClouds {
                             forecastNextHour.metadata.reportedTime = minuteStemp;
                             forecastNextHour.minutes.length = Math.min(85, forecastNextHour.minutes.length);
                             forecastNextHour.forecastEnd = minuteStemp + 60 * forecastNextHour.minutes.length;
-                            forecastNextHour.minutes = ForecastNextHour.Minute(forecastNextHour.minutes, body?.result?.minutely?.description, "mmph");
+                            // 同点实况上下文供逐分钟相态判定（通用「降水」继承 skycon、气温兜底）：
+                            // 只读实例缓存与 L1 热缓存，零额外网络请求；并发下读不到时字段为 undefined，走兜底链。
+                            const realtimeData = this.#cache.realtime?.result?.realtime ?? l1Get(this.#BuildCacheKey("realtime", "", 2))?.body?.result?.realtime;
+                            const precipContext = { skycon: realtimeData?.skycon, temperature: realtimeData?.temperature };
+                            forecastNextHour.minutes = ForecastNextHour.Minute(forecastNextHour.minutes, body?.result?.minutely?.description, "mmph", precipContext);
                             forecastNextHour.summary = ForecastNextHour.Summary(forecastNextHour.minutes, this.version);
                             forecastNextHour.condition = ForecastNextHour.Condition(forecastNextHour.summary, this.version);
                             // 苹果原厂动态两档有效期：summary 含有效降水（clear === false）时 300 秒，
@@ -654,6 +658,20 @@ export default class ColorfulClouds {
                             const hasPrecipitation = forecastNextHour.summary.some(item => item.clear === false);
                             forecastNextHour.metadata.expireTime = timeStamp + (hasPrecipitation ? ForecastNextHour.ExpirationInterval : ForecastNextHour.ClearExpirationInterval);
                             if (forecastNextHour.forecastEnd > timeStamp) forecastNextHour.metadata.expireTime = Math.min(forecastNextHour.metadata.expireTime, forecastNextHour.forecastEnd);
+                            // 低温或实况/逐分钟相态冲突时打一行诊断日志（常温与晴天零日志，不含 Token），
+                            // 用于区分彩云快照振荡与苹果原版保留两类雨雪判读不一致。
+                            const firstSummary = forecastNextHour.summary[0];
+                            const firstSummaryCond = Array.isArray(firstSummary?.condition) ? firstSummary.condition[0] : firstSummary?.condition;
+                            const skyconCond = Weather.ConvertWeatherCode(precipContext.skycon);
+                            const skyconGroup = skyconCond && ["FLURRIES", "SNOW", "HEAVY_SNOW", "BLIZZARD"].includes(skyconCond) ? "SNOW" : skyconCond && ["DRIZZLE", "RAIN", "HEAVY_RAIN", "THUNDERSTORMS"].includes(skyconCond) ? "RAIN" : null;
+                            const minGroup = firstSummaryCond === "SNOW" || firstSummaryCond === "RAIN" ? firstSummaryCond : null;
+                            const temp = precipContext.temperature;
+                            if (hasPrecipitation && ((typeof temp === "number" && temp <= 4) || (skyconGroup && minGroup && skyconGroup !== minGroup))) {
+                                Console.warn(
+                                    "MinutelyDiag",
+                                    `coord=${this.latitude},${this.longitude} temp=${temp ?? "na"} skycon=${precipContext.skycon ?? "na"} desc=${String(body?.result?.minutely?.description ?? "").slice(0, 40)} minType=${firstSummaryCond ?? "na"} maxCond=${firstSummary?.maxCondition ?? "na"} int0=${forecastNextHour.minutes[0]?.precipitationIntensity ?? 0} srvTime=${body?.server_time ?? 0}`,
+                                );
+                            }
                             break;
                         }
                         case "error":

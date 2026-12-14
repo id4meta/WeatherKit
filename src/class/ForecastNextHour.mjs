@@ -1,5 +1,6 @@
 import { Console } from "@nsnanocat/util";
 import { WK2 } from "@nsringo/weatherkit";
+import Weather from "./Weather.mjs";
 
 // 真实 WK2 schema（生产 @nsringo/weatherkit，第 15 轮记录）不含
 // FLURRIES / POSSIBLE_FLURRIES / HAIL / POSSIBLE_HAIL；Minute() 在
@@ -61,6 +62,7 @@ export default class ForecastNextHour {
             大雪: "HEAVY_SNOW",
             冰雹: "HAIL",
         },
+        // 显式相态词表：完整短语排在通用词前，首次命中即可，避免“雨夹雪”又被“雪”覆盖。
         PrecipitationType: {
             晴朗: "CLEAR",
             雨夹雪: "SLEET",
@@ -69,11 +71,11 @@ export default class ForecastNextHour {
             snow: "SNOW",
             雪: "SNOW",
             冰雹: "HAIL",
-            // 通用“降水”描述无雨/雪/冰雹关键词时兜底为 RAIN，不回退为 CLEAR
-            //（分钟数组里有有效降水时 Minute() 另有守卫，见下）。
-            precipitation: "RAIN",
-            降水: "RAIN",
         },
+        // 通用降水词：彩云 minutely.description 常只写“未来2小时有降水”，不区分相态。
+        // 命中通用词时依次继承实况 skycon 相态、按干球气温双阈值兜底，最后才回退 RAIN
+        //（不回退 CLEAR；分钟数组里有有效降水时 Minute() 另有守卫，见下）。
+        GenericPrecipitation: ["precipitation", "降水"],
         Precipitation: {
             Level: {
                 INVALID: -1,
@@ -120,22 +122,62 @@ export default class ForecastNextHour {
         return weatherCondition;
     }
 
-    // 根据描述文本猜测降水类型
-    static PrecipitationType(sentence) {
+    // 实况 skycon 相态：彩云模型已判定的雨/雪/雨夹雪枚举直接继承，
+    // 非降水 skycon（多云、雾霾等）与未知值返回 null，交由下一级兜底。
+    static #SkyconPrecipitationType(skycon) {
+        const code = Weather.ConvertWeatherCode(skycon);
+        if (code === "FLURRIES" || code === "SNOW" || code === "HEAVY_SNOW" || code === "BLIZZARD") return "SNOW";
+        if (code === "FREEZING_DRIZZLE") return "SLEET";
+        if (code === "DRIZZLE" || code === "RAIN" || code === "HEAVY_RAIN" || code === "THUNDERSTORMS") return "RAIN";
+        return null;
+    }
+
+    // 干球气温双阈值兜底：仅在文案与实况均无明确相态时触发。
+    // 不得用体感温度（风寒不改变降水相态）；0.5–2.5°C 为雨夹雪过渡带，
+    // 避免把 0°C 附近的冻雨一刀切误报成雪。
+    static #TemperaturePrecipitationType(temperature) {
+        if (typeof temperature !== "number" || !Number.isFinite(temperature)) return null;
+        if (temperature <= 0.5) return "SNOW";
+        if (temperature <= 2.5) return "SLEET";
+        return "RAIN";
+    }
+
+    /**
+     * 三级相态判定：显式文案优先；通用「降水」继承实况 skycon 相态；
+     * 两者皆无明确相态时按干球气温双阈值兜底，最后回退 RAIN。
+     * 已明确的 skycon 或含明确雨/雪词的 description 不被气温硬覆盖。
+     * @param {string} sentence - 逐分钟描述文本 / Minutely description text.
+     * @param {{ skycon?: string, temperature?: number }} [context] - 同点实况上下文（可缺省）/ Same-point realtime context (optional).
+     * @returns {string} 降水类型 / Precipitation type.
+     */
+    static ResolvePrecipitationType(sentence, context = {}) {
         Console.info("☑️ PrecipitationType", `sentence: ${sentence}`);
         const normalizedSentence = String(sentence ?? "").replace(/(?:不会(?:下|有)|无|没有)降?[雨雪水冰雹]+/g, "");
-        const precipitationType = Object.entries(ForecastNextHour.#Configs.PrecipitationType).find(([key]) => normalizedSentence.includes(key))?.[1] ?? "CLEAR";
+        const explicitType = Object.entries(ForecastNextHour.#Configs.PrecipitationType).find(([key]) => normalizedSentence.includes(key))?.[1];
+        let precipitationType = explicitType;
+        if (precipitationType === undefined && ForecastNextHour.#Configs.GenericPrecipitation.some(word => normalizedSentence.includes(word))) {
+            precipitationType =
+                ForecastNextHour.#SkyconPrecipitationType(context?.skycon) ?? ForecastNextHour.#TemperaturePrecipitationType(context?.temperature) ?? "RAIN";
+        }
+        precipitationType ??= "CLEAR";
         Console.info(`✅ PrecipitationType: ${precipitationType}`);
         return precipitationType;
     }
 
-    static Minute(minutes = [], description = "", units = "mmph") {
+    // 根据描述文本猜测降水类型；不传 context 时与旧版返回值一致。
+    static PrecipitationType(sentence, context = {}) {
+        return ForecastNextHour.ResolvePrecipitationType(sentence, context);
+    }
+
+    static Minute(minutes = [], description = "", units = "mmph", context = {}) {
         Console.info("☑️ Minute");
-        let precipitationType = ForecastNextHour.PrecipitationType(description);
+        let precipitationType = ForecastNextHour.ResolvePrecipitationType(description, context);
         // 描述未指明降水类型（如仅含“降水”、或无描述）时，若分钟数组里存在
-        // 有效非零降水，不得回退为 CLEAR，否则 summary 会写 CLEAR、卡片被隐藏。
+        // 有效非零降水，不得回退为 CLEAR，否则 summary 会写 CLEAR、卡片被隐藏；
+        // 相态同样依次继承实况 skycon、按气温兜底，最后回退 RAIN。
         if (precipitationType === "CLEAR" && minutes.some(minute => minute.precipitationIntensity > 0)) {
-            precipitationType = "RAIN";
+            precipitationType =
+                ForecastNextHour.#SkyconPrecipitationType(context?.skycon) ?? ForecastNextHour.#TemperaturePrecipitationType(context?.temperature) ?? "RAIN";
         }
         // refer: https://docs.caiyunapp.com/weather-api/v2/v2.6/tables/precip.html
 

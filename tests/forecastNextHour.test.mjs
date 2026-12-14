@@ -451,3 +451,64 @@ test("PrecipitationType returns CLEAR for a negated snow phrase using 没有", (
 test("PrecipitationType returns RAIN for a positive precipitation phrase", () => {
     assert.equal(ForecastNextHour.PrecipitationType("未来一小时有降水"), "RAIN");
 });
+
+// 第 67 轮三级相态判定：通用「降水」先继承实况 skycon 相态，其次干球气温双阈值兜底；
+// 显式雨/雪词不被 skycon 与气温覆盖；不传 context 时与旧版一致（见上方既有用例）。
+test("PrecipitationType inherits snow phase from realtime skycon for a generic precipitation phrase", () => {
+    assert.equal(ForecastNextHour.PrecipitationType("未来2小时有降水", { skycon: "MODERATE_SNOW", temperature: 1.38 }), "SNOW");
+    assert.equal(ForecastNextHour.ResolvePrecipitationType("未来2小时有降水", { skycon: "MODERATE_SNOW", temperature: 1.38 }), "SNOW");
+});
+
+test("PrecipitationType inherits rain phase from realtime skycon for a generic precipitation phrase", () => {
+    assert.equal(ForecastNextHour.PrecipitationType("未来2小时有降水", { skycon: "MODERATE_RAIN", temperature: 1.38 }), "RAIN");
+});
+
+test("PrecipitationType falls back to SNOW at or below 0.5C when skycon has no phase", () => {
+    assert.equal(ForecastNextHour.PrecipitationType("未来2小时有降水", { skycon: "CLOUDY", temperature: 0.2 }), "SNOW");
+});
+
+test("PrecipitationType falls back to SLEET in the 0.5-2.5C transition band and Condition stays in the real WK2 table", () => {
+    assert.equal(ForecastNextHour.PrecipitationType("未来2小时有降水", { skycon: "CLOUDY", temperature: 1.5 }), "SLEET");
+
+    const minutes = Array.from({ length: 85 }, (_, index) => {
+        const precipitating = index < 43 || (index >= 59 && index < 65);
+        return {
+            precipitationChance: precipitating ? 100 : 0,
+            precipitationIntensity: precipitating ? 1.0 : 0,
+            startTime: BASE_TIME + index * 60,
+        };
+    });
+    const normalized = ForecastNextHour.Minute(minutes, "未来2小时有降水", "mmph", { skycon: "CLOUDY", temperature: 1.5 });
+    const summaries = ForecastNextHour.Summary(normalized, "v3");
+    assert.deepEqual(
+        summaries.map(summary => summary.clear),
+        [false, true, false],
+    );
+    assert.deepEqual(summaries[0].condition, ["SLEET"]);
+    const conditions = ForecastNextHour.Condition(summaries, "v3");
+    assert.equal(conditions.length, 3);
+    for (const condition of conditions) {
+        assert.ok(REAL_WK2_CONDITION_TYPES.has(condition.beginCondition), `beginCondition ${condition.beginCondition} is not in the real WK2 table`);
+        assert.ok(REAL_WK2_CONDITION_TYPES.has(condition.endCondition), `endCondition ${condition.endCondition} is not in the real WK2 table`);
+    }
+});
+
+test("PrecipitationType falls back to RAIN above 2.5C when skycon has no phase", () => {
+    assert.equal(ForecastNextHour.PrecipitationType("未来2小时有降水", { skycon: "CLOUDY", temperature: 3.0 }), "RAIN");
+});
+
+test("PrecipitationType keeps explicit snow wording over rain skycon and warm temperature", () => {
+    assert.equal(ForecastNextHour.PrecipitationType("未来2小时有小雪", { skycon: "MODERATE_RAIN", temperature: 3.0 }), "SNOW");
+});
+
+test("Minute inherits snow phase from context when the description has no phase word", () => {
+    const minutes = Array.from({ length: 85 }, (_, index) => ({
+        precipitationChance: 100,
+        precipitationIntensity: index < 60 ? 1.0 : 0,
+        startTime: BASE_TIME + index * 60,
+    }));
+    const normalized = ForecastNextHour.Minute(minutes, "未来2小时有降水", "mmph", { skycon: "MODERATE_SNOW", temperature: -1 });
+    const summaries = ForecastNextHour.Summary(normalized, "v3");
+    assert.deepEqual(summaries[0].condition, ["SNOW"]);
+    assert.equal(summaries[0].clear, false);
+});

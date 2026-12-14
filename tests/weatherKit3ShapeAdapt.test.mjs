@@ -266,3 +266,52 @@ test("Request drops country=CN for open-ocean coordinates while keeping HK/MO/TW
         assert.equal(new URL(await requestUrl(Request, "22.522", "114.059")).searchParams.get("country"), "CN");
     }
 });
+
+// 第 67 轮：单向同步补齐雪与雨夹雪。summary 仅雪条件、无 firstPerceived 时
+// 旧 RAIN_SUMMARY_CONDITIONS 会漏同步并硬编码回退 RAIN，现应同步为 SNOW。
+test("syncCurrentConditionWithNextHour syncs cloudy current weather to SNOW from a snow-only summary", () => {
+    const snowing = { summary: [{ clear: false, condition: ["SNOW"], maxCondition: "SNOW" }] };
+    const currentWeather = { conditionCode: ["CLOUDY"] };
+    assert.equal(syncCurrentConditionWithNextHour(currentWeather, snowing), true);
+    assert.deepEqual(currentWeather.conditionCode, ["SNOW"]);
+});
+
+test("syncCurrentConditionWithNextHour maps SLEET and POSSIBLE_SLEET to FREEZING_DRIZZLE", () => {
+    for (const condition of ["SLEET", "POSSIBLE_SLEET"]) {
+        const sleeting = { summary: [{ clear: false, condition: [condition], maxCondition: condition }] };
+        const currentWeather = { conditionCode: "CLOUDY" };
+        assert.equal(syncCurrentConditionWithNextHour(currentWeather, sleeting), true, condition);
+        assert.equal(currentWeather.conditionCode, "FREEZING_DRIZZLE", condition);
+    }
+});
+
+test("syncCurrentConditionWithNextHour tiers snow condition by first perceived intensity", () => {
+    const cases = [
+        [2.2, "HEAVY_SNOW"],
+        [1.37, "SNOW"],
+        [0.5, "FLURRIES"],
+    ];
+    for (const [perceived, expected] of cases) {
+        const currentWeather = { conditionCode: "CLOUDY" };
+        const forecastNextHour = {
+            minutes: [{ condition: "SNOW", precipitationIntensity: perceived, perceivedPrecipitationIntensity: perceived }],
+            summary: [{ clear: false, condition: ["SNOW"], maxCondition: "SNOW" }],
+        };
+        assert.equal(syncCurrentConditionWithNextHour(currentWeather, forecastNextHour), true);
+        assert.equal(currentWeather.conditionCode, expected);
+    }
+});
+
+test("syncCurrentConditionWithNextHour does not overwrite a rainy current condition with snow phase", () => {
+    const snowing = { summary: [{ clear: false, condition: ["SNOW"], maxCondition: "SNOW" }] };
+    const currentWeather = { conditionCode: ["RAIN"] };
+    assert.equal(syncCurrentConditionWithNextHour(currentWeather, snowing), false);
+    assert.deepEqual(currentWeather.conditionCode, ["RAIN"]);
+});
+
+test("syncCurrentConditionWithNextHour does not fall back a rainy current condition on a clear next hour", () => {
+    const clear = { minutes: [{ precipitationIntensity: 0, perceivedPrecipitationIntensity: 0 }], summary: [{ clear: true, condition: ["CLEAR"], maxCondition: "CLEAR" }] };
+    const currentWeather = { conditionCode: ["RAIN"] };
+    assert.equal(syncCurrentConditionWithNextHour(currentWeather, clear), false);
+    assert.deepEqual(currentWeather.conditionCode, ["RAIN"]);
+});
