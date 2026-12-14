@@ -729,7 +729,7 @@ export default class ColorfulClouds {
                             // 只读实例缓存与 L1 热缓存，零额外网络请求；并发下读不到时字段为 undefined，走兜底链。
                             const realtimeData = this.#cache.realtime?.result?.realtime ?? l1Get(this.#BuildCacheKey("realtime", "", 2))?.body?.result?.realtime;
                             const precipContext = { skycon: realtimeData?.skycon, temperature: realtimeData?.temperature };
-                            forecastNextHour.minutes = ForecastNextHour.SmoothMinutes(ForecastNextHour.Minute(forecastNextHour.minutes, body?.result?.minutely?.description, "mmph", precipContext));
+                            forecastNextHour.minutes = ForecastNextHour.Minute(forecastNextHour.minutes, body?.result?.minutely?.description, "mmph", precipContext);
                             forecastNextHour.summary = ForecastNextHour.Summary(forecastNextHour.minutes, this.version);
 
                             // 停雨驻留：当前有效降水时记录状态（L1 + Edge Cache 双写，Edge 60 秒节流）；
