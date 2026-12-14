@@ -157,11 +157,13 @@ export async function Request($request) {
                                     } else if (resolvedCountry === undefined && currentCountry === "CN") {
                                         url.searchParams.delete("country");
                                     }
+                                    // 海面/境外坐标已剥离错误 country=CN 时，macOS gcc 兜底不得再把 CN 写回。
+                                    const strippedInvalidCN = resolvedCountry === undefined && currentCountry === "CN";
                                     // 解决 macOS 天气 app 如果使用国际版 Maps 时，country 丢失不显示未来一小时降水的问题
                                     switch (true) {
                                         case $request.headers["User-Agent"]?.startsWith("WeatherKit_Weather_macOS_Version"):
                                         case $request.headers["user-agent"]?.startsWith("WeatherKit_Weather_macOS_Version"):
-                                            if (url.searchParams.has("country")) {
+                                            if (url.searchParams.has("country") || strippedInvalidCN) {
                                             } else {
                                                 const gcc = Storage.getItem("@iRingo.Location.Caches")?.pep?.gcc;
                                                 if (gcc) url.searchParams.set("country", gcc);

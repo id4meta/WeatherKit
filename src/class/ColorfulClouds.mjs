@@ -147,12 +147,17 @@ export default class ColorfulClouds {
                 17: "春季沙尘天气趋势预警",
                 18: "沙尘",
             },
-            Severities: {
+            // v2.6 字符串键与 v3 CAP 数字键方向相反，必须拆表：
+            // 混表时数值 code 丢前导零（如 204）切出 "4" 会命中 CAP 的 minor，
+            // 把红色最高级预警反转成蓝色最低级。
+            SeveritiesV2: {
                 "00": "unknown",
                 "01": "minor",
                 "02": "moderate",
                 "03": "severe",
                 "04": "extreme",
+            },
+            SeveritiesV3CAP: {
                 1: "extreme",
                 2: "severe",
                 3: "moderate",
@@ -662,7 +667,7 @@ export default class ColorfulClouds {
                 case "ok":
                     switch (body?.result?.minutely?.status) {
                         case "ok": {
-                            const timeStamp = (Date.now() / 1000) | 0;
+                            const timeStamp = Math.trunc(Date.now() / 1000);
                             const metadata = {
                                 attributionUrl: "https://developer.apple.com/weatherkit/data-source-attribution/",
                                 expireTime: timeStamp + ForecastNextHour.ExpirationInterval,
@@ -682,22 +687,26 @@ export default class ColorfulClouds {
                             const isPercentScale = this.#IsPercentProbabilityScale(rawProbability);
                             const normalizedProbability = rawProbability.map(probability => this.#NormalizeProbability(probability, isPercentScale));
                             const minuteStemp = Math.floor((body?.server_time ?? timeStamp) / 60) * 60;
+                            // precipitation_2h 非数组（对象/字符串等畸形上游）时按空数组处理，不抛错丢整包；
+                            // rawProbability 短于 4 段或元素缺失时概率兜底 0，避免 undefined 进入
+                            // Summary() 的 Math.max 产出 NaN。
+                            const precipitation2h = Array.isArray(body?.result?.minutely?.precipitation_2h) ? body.result.minutely.precipitation_2h : [];
                             forecastNextHour = {
                                 metadata: metadata,
                                 condition: [],
                                 forecastEnd: 0,
                                 forecastStart: minuteStemp,
-                                minutes: body?.result?.minutely?.precipitation_2h?.map((precipitationIntensity, index) => {
+                                minutes: precipitation2h.map((precipitationIntensity, index) => {
                                     const minute = {
                                         perceivedPrecipitationIntensity: 0,
                                         precipitationChance: 0,
                                         precipitationIntensity: precipitationIntensity,
                                         startTime: minuteStemp + 60 * index,
                                     };
-                                    if (index < 30) minute.precipitationChance = normalizedProbability[0];
-                                    else if (index < 60) minute.precipitationChance = normalizedProbability[1];
-                                    else if (index < 90) minute.precipitationChance = normalizedProbability[2];
-                                    else minute.precipitationChance = normalizedProbability[3];
+                                    if (index < 30) minute.precipitationChance = normalizedProbability[0] ?? 0;
+                                    else if (index < 60) minute.precipitationChance = normalizedProbability[1] ?? 0;
+                                    else if (index < 90) minute.precipitationChance = normalizedProbability[2] ?? 0;
+                                    else minute.precipitationChance = normalizedProbability[3] ?? 0;
                                     return minute;
                                 }),
                                 summary: [],
@@ -814,11 +823,13 @@ export default class ColorfulClouds {
         let weatherAlerts = failedWeatherAlerts;
         try {
             const response = await this.#FetchWithTimeout(request, FETCH_TIMEOUT_MS.LIGHT);
-            const body = JSON.parse(response?.body ?? "{}");
-            if (response?.ok === false) {
+            // 先查状态码再 JSON.parse：上游错误页常为非 JSON，先解析会抛错掩盖真实状态码。
+            const status = Number(response?.statusCode ?? response?.status);
+            if (response?.ok === false || (Number.isFinite(status) && (status < 200 || status >= 300))) {
                 Console.warn("WeatherAlertV3CAP", `upstreamStatus: ${response.statusCode ?? response.status}`);
                 return failedWeatherAlerts;
             }
+            const body = JSON.parse(response?.body ?? "{}");
             if (!Array.isArray(body?.alerts)) throw Error(JSON.stringify(body?.error ?? body?.reason ?? body?.code ?? body));
             weatherAlerts = { ...failedWeatherAlerts, ...this.#CreateWeatherAlertsV3CAP(body) };
         } catch (error) {
@@ -899,7 +910,7 @@ export default class ColorfulClouds {
         const dayCount = Math.min(dailysteps, Array.isArray(body?.result?.daily?.skycon) ? body.result.daily.skycon.length : 0);
         const days = [];
         for (let i = 0; i < dayCount; i++) {
-            const timeStamp = (Date.parse(body?.result?.daily?.skycon?.[i]?.date) / 1000) | 0;
+            const timeStamp = Math.trunc(Date.parse(body?.result?.daily?.skycon?.[i]?.date) / 1000);
             days.push({
                 forecastStart: timeStamp,
                 forecastEnd: timeStamp + 24 * 3600, // 24 hours
@@ -990,7 +1001,7 @@ export default class ColorfulClouds {
 
     #DailyFromCache(dailysteps) {
         const cachedDaily = this.#cache.daily;
-        const timeStamp = (Date.now() / 1000) | 0;
+        const timeStamp = Math.trunc(Date.now() / 1000);
         const metadata = {
             attributionUrl: "https://developer.apple.com/weatherkit/data-source-attribution/",
             expireTime: timeStamp + 60 * 60,
@@ -1045,7 +1056,7 @@ export default class ColorfulClouds {
                     switch (body?.result?.daily?.status) {
                         case "ok": {
                             this.#cache.daily = body;
-                            const timeStamp = (Date.now() / 1000) | 0;
+                            const timeStamp = Math.trunc(Date.now() / 1000);
                             const metadata = {
                                 attributionUrl: "https://developer.apple.com/weatherkit/data-source-attribution/",
                                 expireTime: timeStamp + 60 * 60,
@@ -1415,7 +1426,7 @@ export default class ColorfulClouds {
                 // cloudCoverMidAltPct: 0, // Not given
                 ...Weather.ConvertWeatherCodeField(skyconList[i]?.value),
                 // daylight: false, // Not given
-                forecastStart: (Date.parse(skyconList[i]?.datetime) / 1000) | 0,
+                forecastStart: Math.trunc(Date.parse(skyconList[i]?.datetime) / 1000),
                 humidity: scaleFinite(h.humidity?.[i]?.value, 100, true),
                 // perceivedPrecipitationIntensity: "", // Not given
                 precipitationAmount: precipList[i]?.value,
@@ -1445,7 +1456,10 @@ export default class ColorfulClouds {
                 const issuedTime = this.#DateISOString(alert?.pubtimestamp);
                 if (!issuedTime) return undefined;
                 const code = String(alert?.code ?? "").trim();
-                const eventName = this.#Config.WeatherAlert.Events[code.slice(0, 2)] ?? "";
+                // 数值 code 会丢前导零（如 204），统一 padStart(4, "0") 后再切事件/严重度段；
+                // token 仍用原始 code，空 code 不因补零变成 "0000"。
+                const paddedCode = code.padStart(4, "0");
+                const eventName = this.#Config.WeatherAlert.Events[paddedCode.slice(0, 2)] ?? "";
                 const source = String(alert?.source ?? "").trim();
                 return {
                     ...(alert?.adcode ? { areaId: String(alert.adcode).trim() } : {}),
@@ -1461,7 +1475,7 @@ export default class ColorfulClouds {
                     message: String(alert?.description ?? alert?.title ?? "").trim(),
                     phenomenon: eventName || "Other",
                     reportedAt: issuedTime,
-                    severity: this.#Config.WeatherAlert.Severities[code.slice(2, 4)] || "unknown",
+                    severity: this.#Config.WeatherAlert.SeveritiesV2[paddedCode.slice(2, 4)] || "unknown",
                     ...(source ? { source } : {}),
                     standard: "",
                     ...(code ? { token: code } : {}),
@@ -1505,7 +1519,7 @@ export default class ColorfulClouds {
                     message: String(alert?.description ?? alert?.headline ?? "").trim(),
                     phenomenon: (Array.isArray(alert?.categories) ? alert.categories : []).map(category => this.#Config.WeatherAlert.Categories[Number(category)]).find(Boolean) || eventName || "Other",
                     reportedAt: issuedTime,
-                    severity: this.#Config.WeatherAlert.Severities[Number(alert?.severity)] || "unknown",
+                    severity: this.#Config.WeatherAlert.SeveritiesV3CAP[Number(alert?.severity)] || "unknown",
                     ...(source ? { source } : {}),
                     standard: "",
                     urgency: this.#Config.WeatherAlert.Urgencies[Number(alert?.urgency)] || "unknown",
@@ -1520,10 +1534,22 @@ export default class ColorfulClouds {
         };
     }
 
+    // 兼容三种入参形态：Unix 秒、>= 1e11 的毫秒值、ISO 日期字符串
+    //（含数字字符串）；无法解析时返回空字符串，调用方据此丢弃或回退。
     #DateISOString(value) {
-        const seconds = Number(value);
-        if (!Number.isFinite(seconds) || seconds <= 0) return "";
-        return new Date(seconds * 1000).toISOString();
+        if (typeof value === "string") {
+            const trimmed = value.trim();
+            if (!trimmed) return "";
+            if (!/^[+-]?\d+(?:\.\d+)?$/.test(trimmed)) {
+                const parsed = Date.parse(trimmed);
+                return Number.isFinite(parsed) ? new Date(parsed).toISOString() : "";
+            }
+            value = trimmed;
+        }
+        const numeric = Number(value);
+        if (!Number.isFinite(numeric) || numeric <= 0) return "";
+        const date = new Date(numeric >= 1e11 ? numeric : numeric * 1000);
+        return Number.isNaN(date.getTime()) ? "" : date.toISOString();
     }
 
     #SplitWeatherAlertGuidelines(instruction) {

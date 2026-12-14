@@ -151,9 +151,12 @@ export default class HonoWorkerAdapter {
     static writeResponse(c, $response = {}) {
         const headers = HonoWorkerAdapter.cleanupResponseHeaders($response.headers ?? {});
         const status = $response.status ?? $response.statusCode ?? 200;
-        const body = $response.body ?? $response.bodyBytes ?? null;
+        // 101/204/205/304 为 null-body 状态，HEAD 亦不得带 body：传非 null body（含空 Uint8Array/空字符串）
+        // 会触发 Workers 规范 TypeError 并返回 500，统一置 null 且跳过 gzip。
+        const isNullBodyStatus = status === 101 || status === 204 || status === 205 || status === 304;
+        const body = isNullBodyStatus || c.req?.method === "HEAD" ? null : ($response.body ?? $response.bodyBytes ?? null);
         const acceptEncoding = c.req?.header?.("accept-encoding") || "";
-        if (body && typeof CompressionStream === "function" && /\bgzip\b/i.test(acceptEncoding) && status !== 204 && status !== 304 && c.req?.method !== "HEAD") {
+        if (body && typeof CompressionStream === "function" && /\bgzip\b/i.test(acceptEncoding)) {
             const rawBytes =
                 body instanceof Uint8Array
                     ? body

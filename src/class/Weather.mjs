@@ -27,27 +27,57 @@ export default class Weather {
      * @param {{ mutate?: boolean }} [options] - mutate 为 true（默认）时原地合并并返回 to；为 false 时不修改 to 并返回合并后的新数组
      * @returns {array} 合并后的气象数组
      */
+    // 只赋非 undefined 值：彩云缺失字段产出的 { key: undefined } 不得覆盖苹果原版有效值。
+    static #AssignDefined(target, source) {
+        if (!source || typeof source !== "object") return target;
+        for (const key of Object.keys(source)) {
+            const value = source[key];
+            if (value !== undefined) target[key] = value;
+        }
+        return target;
+    }
+
+    // 嵌套 forecast 合并到新对象，绝不原地改写 source 的嵌套引用；
+    // source 嵌套为 undefined/null 时保留 target 嵌套（拷贝一份，避免与 target 共享引用）。
+    static #MergeNestedForecast(targetObj, sourceObj) {
+        if (sourceObj === undefined || sourceObj === null) {
+            return targetObj && typeof targetObj === "object" ? { ...targetObj } : targetObj;
+        }
+        const base = targetObj && typeof targetObj === "object" ? { ...targetObj } : {};
+        return Weather.#AssignDefined(base, sourceObj);
+    }
+
     static mergeForecast(to = [], from = [], { mutate = true } = {}) {
-        const result = mutate ? to : new Array(to.length);
+        const targetList = Array.isArray(to) ? to : [];
+        const sourceList = Array.isArray(from) ? from : [];
+        const result = mutate ? targetList : new Array(targetList.length);
         let i = 0;
         let j = 0;
-        while (i < to.length) {
-            const target = to[i];
-            const forecastStart = target.forecastStart;
-            const newForecastStart = j < from.length ? from[j].forecastStart : Number.POSITIVE_INFINITY;
+        while (i < targetList.length) {
+            const target = targetList[i];
+            const forecastStart = target?.forecastStart;
+            // 跳过 forecastStart 非有限值（NaN/缺失）的 source 项，避免指针永不推进、后续全部失配。
+            while (j < sourceList.length && !Number.isFinite(sourceList[j]?.forecastStart)) {
+                j++;
+            }
+            const newForecastStart = j < sourceList.length ? sourceList[j].forecastStart : Number.POSITIVE_INFINITY;
 
-            if (forecastStart === newForecastStart) {
-                const source = from[j];
+            if (Number.isFinite(forecastStart) && forecastStart === newForecastStart) {
+                const source = sourceList[j];
+                const mergedDaytime = Object.hasOwn(source, "daytimeForecast") ? Weather.#MergeNestedForecast(target.daytimeForecast, source.daytimeForecast) : target.daytimeForecast;
+                const mergedOvernight = Object.hasOwn(source, "overnightForecast") ? Weather.#MergeNestedForecast(target.overnightForecast, source.overnightForecast) : target.overnightForecast;
+                const mergedRestOfDay = Object.hasOwn(source, "restOfDayForecast") ? Weather.#MergeNestedForecast(target.restOfDayForecast, source.restOfDayForecast) : target.restOfDayForecast;
+
                 if (mutate) {
-                    if (Object.hasOwn(source, "daytimeForecast")) source.daytimeForecast = { ...target.daytimeForecast, ...source.daytimeForecast };
-                    if (Object.hasOwn(source, "overnightForecast")) source.overnightForecast = { ...target.overnightForecast, ...source.overnightForecast };
-                    if (Object.hasOwn(source, "restOfDayForecast")) source.restOfDayForecast = { ...target.restOfDayForecast, ...source.restOfDayForecast };
-                    Object.assign(target, source);
+                    Weather.#AssignDefined(target, source);
+                    if (mergedDaytime !== undefined) target.daytimeForecast = mergedDaytime;
+                    if (mergedOvernight !== undefined) target.overnightForecast = mergedOvernight;
+                    if (mergedRestOfDay !== undefined) target.restOfDayForecast = mergedRestOfDay;
                 } else {
-                    const item = { ...target, ...source };
-                    if (Object.hasOwn(source, "daytimeForecast")) item.daytimeForecast = { ...target.daytimeForecast, ...source.daytimeForecast };
-                    if (Object.hasOwn(source, "overnightForecast")) item.overnightForecast = { ...target.overnightForecast, ...source.overnightForecast };
-                    if (Object.hasOwn(source, "restOfDayForecast")) item.restOfDayForecast = { ...target.restOfDayForecast, ...source.restOfDayForecast };
+                    const item = Weather.#AssignDefined({ ...target }, source);
+                    if (mergedDaytime !== undefined) item.daytimeForecast = mergedDaytime;
+                    if (mergedOvernight !== undefined) item.overnightForecast = mergedOvernight;
+                    if (mergedRestOfDay !== undefined) item.restOfDayForecast = mergedRestOfDay;
                     result[i] = item;
                 }
                 i++;

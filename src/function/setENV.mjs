@@ -11,7 +11,7 @@ import getStorage from "@nsnanocat/util/getStorage.mjs";
  */
 
 // 模块级默认环境记忆化：无 $argument 覆盖且无持久存储覆盖时，复用首次解析的默认 Settings/Configs。
-// 每次返回浅拷贝外壳与全新的 Caches: {}，避免跨请求共享可变状态。
+// 每次返回深拷贝与全新的 Caches: {}，避免跨请求共享可变状态。
 let cachedDefaultEnv = null;
 
 // 对象形式 $argument（单测/Surge）取全部键；字符串形式（Cloudflare Pages 路由传入 url.search.slice(1)）
@@ -29,8 +29,22 @@ const argumentOverrideKeys = argument => {
     return ["$argument"];
 };
 
-// 记忆化返回：浅拷贝 Settings 外壳、全新 Caches: {} 与独立浅拷贝 Configs（含 Locale/i18n 的 Map 副本）。
+// 持久化覆盖检查：getStorage 实际读取 @<name>.<platform>.Settings/Caches/Configs 等键，
+// 只查 Storage.getItem(name) 会漏检 Surge 持久存储中的 Settings/Caches 覆盖，
+// 导致记忆化返回过期 Settings 且丢弃已存 Caches。任一键存在即禁用记忆化；
+// Worker 无持久存储时全部为空，记忆化照常启用。
+const hasPersistentOverride = (name, platforms) =>
+    [name, `@${name}.${platforms}.Settings`, `@${name}.${platforms}.Caches`, `@${name}.${platforms}.Configs`].some(key => Storage.getItem(key));
+
+// 记忆化返回：深拷贝 Settings/Configs（structuredClone 可克隆 Map，含 Locale/i18n），
+// 避免嵌套对象跨请求共享可变引用；全新 Caches: {}。运行环境无 structuredClone
+// 或克隆失败（如含函数值）时回退浅拷贝外壳 + Map 副本。
 const buildMemoizedReturn = cached => {
+    if (typeof structuredClone === "function") {
+        try {
+            return { Settings: structuredClone(cached.Settings), Caches: {}, Configs: structuredClone(cached.Configs) };
+        } catch {}
+    }
     const memoizedConfigs = { ...cached.Configs };
     if (memoizedConfigs.Locale) memoizedConfigs.Locale = new Map(memoizedConfigs.Locale);
     if (memoizedConfigs.i18n) {
@@ -50,7 +64,7 @@ export default function setENV(name, platforms, database, argumentOverride = und
         cachedDefaultEnv.platforms === platforms &&
         cachedDefaultEnv.database === database &&
         !hasOverride &&
-        !Storage.getItem(name)
+        !hasPersistentOverride(name, platforms)
     ) {
         Console.info("✅ Set Environment Variables");
         return buildMemoizedReturn(cachedDefaultEnv);
@@ -73,7 +87,7 @@ export default function setENV(name, platforms, database, argumentOverride = und
     if (Configs.Locale) Configs.Locale = new Map(Configs.Locale);
     if (Configs.i18n) for (const type in Configs.i18n) Configs.i18n[type] = new Map(Configs.i18n[type]);
     Console.info("✅ Set Environment Variables");
-    if (!hasOverride && !Storage.getItem(name)) {
+    if (!hasOverride && !hasPersistentOverride(name, platforms)) {
         cachedDefaultEnv = { name, platforms, database, Settings, Configs };
         return buildMemoizedReturn(cachedDefaultEnv);
     }

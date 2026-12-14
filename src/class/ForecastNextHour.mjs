@@ -63,9 +63,16 @@ export default class ForecastNextHour {
             冰雹: "HAIL",
         },
         // 显式相态词表：完整短语排在通用词前，首次命中即可，避免“雨夹雪”又被“雪”覆盖。
+        // 英文键一律小写，ResolvePrecipitationType 匹配前先 toLowerCase；
+        // drizzle/flurries 归入基础相态 RAIN/SNOW，轻档由 Minute() 按感知强度分出
+        // DRIZZLE/FLURRIES，与中文「小雨/小雪」不入本表、只靠「雨/雪」命中的口径一致。
         PrecipitationType: {
             晴朗: "CLEAR",
             雨夹雪: "SLEET",
+            sleet: "SLEET",
+            hail: "HAIL",
+            drizzle: "RAIN",
+            flurries: "SNOW",
             rain: "RAIN",
             雨: "RAIN",
             snow: "SNOW",
@@ -152,7 +159,14 @@ export default class ForecastNextHour {
      */
     static ResolvePrecipitationType(sentence, context = {}) {
         Console.info("☑️ PrecipitationType", `sentence: ${sentence}`);
-        const normalizedSentence = String(sentence ?? "").replace(/(?:不会(?:下|有)|无|没有)降?[雨雪水冰雹]+/g, "");
+        // 英文大小写不敏感：先整体小写（中文不受影响），再剥离中英文否定短语，
+        // 避免 "No rain" / "won't snow" 被误判为降水；三级相态判定顺序不变。
+        const normalizedSentence = String(sentence ?? "")
+            .toLowerCase()
+            .replace(/(?:不会(?:下|有)|无|没有)降?[雨雪水冰雹]+/g, "")
+            .replace(/\b(?:no|not|never|without)\s+(?:more\s+)?(?:rain|snow|sleet|hail|drizzle|flurries|precipitation|raining|snowing)\b/g, "")
+            .replace(/\b(?:won't|will not|isn't|is not|aren't|are not|don't|doesn't|do not|does not)\s+(?:be\s+)?(?:rain|snow|sleet|hail|drizzle|flurries|precipitation|raining|snowing)\b/g, "")
+            .replace(/\b(?:rain|snow|sleet|hail|drizzle|flurries)[-\s]?free\b/g, "");
         const explicitType = Object.entries(ForecastNextHour.#Configs.PrecipitationType).find(([key]) => normalizedSentence.includes(key))?.[1];
         let precipitationType = explicitType;
         if (precipitationType === undefined && ForecastNextHour.#Configs.GenericPrecipitation.some(word => normalizedSentence.includes(word))) {
@@ -456,19 +470,21 @@ export default class ForecastNextHour {
     static ConvertPrecipitationIntensity(precipitationIntensity, units = "mmph") {
         //Console.info("☑️ ConvertPrecipitationIntensity");
         //Console.debug(`precipitationIntensity: ${precipitationIntensity}`, `units: ${units}`);
-        const Range = ForecastNextHour.#Configs.Precipitation.Range[units];
+        // 入口防 NaN/负值/无穷大，未知 units 回退 mmph 口径，避免 Range 为 undefined 抛错。
+        if (!Number.isFinite(precipitationIntensity) || precipitationIntensity <= 0) return 0;
+        const effectiveUnits = Object.hasOwn(ForecastNextHour.#Configs.Precipitation.Range, units) ? units : "mmph";
+        const Range = ForecastNextHour.#Configs.Precipitation.Range[effectiveUnits];
         let perceivedPrecipitationIntensity = 0;
 
-        if (precipitationIntensity === 0) {
-            // 无降水
-            perceivedPrecipitationIntensity = 0;
-        } else if (precipitationIntensity > Range.NO[0] && precipitationIntensity < Range.NO[1]) {
+        if (precipitationIntensity > Range.NO[0] && precipitationIntensity < Range.NO[1]) {
             // 轻微降水，可能感知不到
             perceivedPrecipitationIntensity = 0; // 轻微降水通常感知不到
-        } else if (units === "mmph" && precipitationIntensity >= Range.NO[1]) {
+        } else if (effectiveUnits === "mmph" && precipitationIntensity >= Range.NO[1]) {
             const raw = 3 * (1 - Math.exp(-0.17117 * (precipitationIntensity ** 0.74272)));
             perceivedPrecipitationIntensity = Math.min(3, Math.max(0.1, raw));
-        } else if (precipitationIntensity > Range.LIGHT[0] && precipitationIntensity <= Range.LIGHT[1]) {
+        } else if (precipitationIntensity >= Range.LIGHT[0] && precipitationIntensity <= Range.LIGHT[1]) {
+            // LIGHT 下限含边界：radar=0.031 / precipitation=0.01 恰等于 NO 上限，
+            // 用 > 会漏档落回 0；>= 时 lightProgress=0，感知强度取可见下限 0.1。
             // 小雨，可以感知到；把 LIGHT 段映射到苹果天气可见区间 [0.1, 1.0]。
             // 旧的 [0, 1] 线性缩放会把 0.08–0.419mm/h 的有效小雨压进不可见区间（< 0.1），
             // 导致微雨/小雨时逐分钟卡片被苹果隐藏（上游 Issue 82）。

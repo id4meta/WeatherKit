@@ -4,7 +4,14 @@ export default class SimplePrecisionMath {
      * 获取数字的小数位数
      */
     static getDecimalLength(num) {
-        const str = String(num);
+        if (!Number.isFinite(num)) return 0;
+        const str = num.toString().toLowerCase();
+        if (str.includes("e")) {
+            const [coeff, expStr] = str.split("e");
+            const exp = Number.parseInt(expStr, 10);
+            const fracLen = coeff.includes(".") ? coeff.length - coeff.indexOf(".") - 1 : 0;
+            return Math.max(0, fracLen - exp);
+        }
         const decimalIndex = str.indexOf(".");
         return decimalIndex === -1 ? 0 : str.length - decimalIndex - 1;
     }
@@ -12,47 +19,20 @@ export default class SimplePrecisionMath {
     /**
      * 乘法
      */
-    static multiply(a, b, decimals = 15) {
-        const numA = Number(a.toFixed(decimals));
-        const numB = Number(b.toFixed(decimals));
-
-        const lenA = SimplePrecisionMath.getDecimalLength(numA);
-        const lenB = SimplePrecisionMath.getDecimalLength(numB);
-
-        const factorA = 10 ** lenA;
-        const factorB = 10 ** lenB;
-
-        const intA = Math.round(numA * factorA);
-        const intB = Math.round(numB * factorB);
-
-        const result = (intA * intB) / (factorA * factorB);
-
-        return Number(result.toFixed(decimals));
+    static multiply(a, b, decimals = 12) {
+        const result = Number(a) * Number(b);
+        return Number.isFinite(result) ? Number(result.toFixed(decimals)) : result;
     }
 
     /**
      * 除法
      */
-    static divide(a, b, decimals = 15) {
-        if (b === 0) {
+    static divide(a, b, decimals = 12) {
+        if (Number(b) === 0) {
             throw new Error("除数不能为0");
         }
-
-        const numA = Number(a.toFixed(decimals));
-        const numB = Number(b.toFixed(decimals));
-
-        const lenA = SimplePrecisionMath.getDecimalLength(numA);
-        const lenB = SimplePrecisionMath.getDecimalLength(numB);
-
-        const factorA = 10 ** lenA;
-        const factorB = 10 ** lenB;
-
-        const intA = Math.round(numA * factorA);
-        const intB = Math.round(numB * factorB);
-
-        const result = (intA / intB) * (factorB / factorA);
-
-        return Number(result.toFixed(decimals));
+        const result = Number(a) / Number(b);
+        return Number.isFinite(result) ? Number(result.toFixed(decimals)) : result;
     }
 
     /**

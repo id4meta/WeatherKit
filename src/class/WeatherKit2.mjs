@@ -37,7 +37,7 @@ function encodeAirQuality(builder, data) {
     const metadataOffset = encodeMetadata(builder, data.metadata);
     const pollutantsOffset = WK2.AirQuality.createPollutantsVector(
         builder,
-        data.pollutants.map(p => WK2.Pollutant.createPollutant(builder, WK2.PollutantType[p.pollutantType], p.amount, WK2.UnitType[p.units])),
+        (data.pollutants ?? []).map(p => WK2.Pollutant.createPollutant(builder, WK2.PollutantType[p.pollutantType], p.amount, WK2.UnitType[p.units])),
     );
     const scaleOffset = builder.createString(data.scale);
     return WK2.AirQuality.createAirQuality(builder, metadataOffset, data.categoryIndex, data.index, data.isSignificant, pollutantsOffset, WK2.ComparisonTrend[data.previousDayComparison], WK2.PollutantType[data.primaryPollutant], scaleOffset);
@@ -53,27 +53,27 @@ function encodeCurrentWeather(builder, data) {
     const metadataOffset = encodeMetadata(builder, data.metadata);
     const precipitationAmountNext1hByTypeOffset = WK2.CurrentWeatherData.createPrecipitationAmountNext1hByTypeVector(
         builder,
-        data.precipitationAmountNext1hByType.map(p => WK2.PrecipitationAmountByType.createPrecipitationAmountByType(builder, WK2.PrecipitationType[p.precipitationType], p.expected, p.minimumSnow, p.maximumSnow, p.expectedSnow)),
+        (data.precipitationAmountNext1hByType ?? []).map(p => WK2.PrecipitationAmountByType.createPrecipitationAmountByType(builder, WK2.PrecipitationType[p.precipitationType], p.expected, p.minimumSnow, p.maximumSnow, p.expectedSnow)),
     );
     const precipitationAmountNext24hByTypeOffset = WK2.CurrentWeatherData.createPrecipitationAmountNext24hByTypeVector(
         builder,
-        data.precipitationAmountNext24hByType.map(p => WK2.PrecipitationAmountByType.createPrecipitationAmountByType(builder, WK2.PrecipitationType[p.precipitationType], p.expected, p.minimumSnow, p.maximumSnow, p.expectedSnow)),
+        (data.precipitationAmountNext24hByType ?? []).map(p => WK2.PrecipitationAmountByType.createPrecipitationAmountByType(builder, WK2.PrecipitationType[p.precipitationType], p.expected, p.minimumSnow, p.maximumSnow, p.expectedSnow)),
     );
     const precipitationAmountNext6hByTypeOffset = WK2.CurrentWeatherData.createPrecipitationAmountNext6hByTypeVector(
         builder,
-        data.precipitationAmountNext6hByType.map(p => WK2.PrecipitationAmountByType.createPrecipitationAmountByType(builder, WK2.PrecipitationType[p.precipitationType], p.expected, p.minimumSnow, p.maximumSnow, p.expectedSnow)),
+        (data.precipitationAmountNext6hByType ?? []).map(p => WK2.PrecipitationAmountByType.createPrecipitationAmountByType(builder, WK2.PrecipitationType[p.precipitationType], p.expected, p.minimumSnow, p.maximumSnow, p.expectedSnow)),
     );
     const precipitationAmountPrevious1hByTypeOffset = WK2.CurrentWeatherData.createPrecipitationAmountPrevious1hByTypeVector(
         builder,
-        data.precipitationAmountPrevious1hByType.map(p => WK2.PrecipitationAmountByType.createPrecipitationAmountByType(builder, WK2.PrecipitationType[p.precipitationType], p.expected, p.minimumSnow, p.maximumSnow, p.expectedSnow)),
+        (data.precipitationAmountPrevious1hByType ?? []).map(p => WK2.PrecipitationAmountByType.createPrecipitationAmountByType(builder, WK2.PrecipitationType[p.precipitationType], p.expected, p.minimumSnow, p.maximumSnow, p.expectedSnow)),
     );
     const precipitationAmountPrevious24hByTypeOffset = WK2.CurrentWeatherData.createPrecipitationAmountPrevious24hByTypeVector(
         builder,
-        data.precipitationAmountPrevious24hByType.map(p => WK2.PrecipitationAmountByType.createPrecipitationAmountByType(builder, WK2.PrecipitationType[p.precipitationType], p.expected, p.minimumSnow, p.maximumSnow, p.expectedSnow)),
+        (data.precipitationAmountPrevious24hByType ?? []).map(p => WK2.PrecipitationAmountByType.createPrecipitationAmountByType(builder, WK2.PrecipitationType[p.precipitationType], p.expected, p.minimumSnow, p.maximumSnow, p.expectedSnow)),
     );
     const precipitationAmountPrevious6hByTypeOffset = WK2.CurrentWeatherData.createPrecipitationAmountPrevious6hByTypeVector(
         builder,
-        data.precipitationAmountPrevious6hByType.map(p => WK2.PrecipitationAmountByType.createPrecipitationAmountByType(builder, WK2.PrecipitationType[p.precipitationType], p.expected, p.minimumSnow, p.maximumSnow, p.expectedSnow)),
+        (data.precipitationAmountPrevious6hByType ?? []).map(p => WK2.PrecipitationAmountByType.createPrecipitationAmountByType(builder, WK2.PrecipitationType[p.precipitationType], p.expected, p.minimumSnow, p.maximumSnow, p.expectedSnow)),
     );
     return WK2.CurrentWeatherData.createCurrentWeatherData(
         builder,
@@ -128,16 +128,16 @@ function encodeCurrentWeather(builder, data) {
  */
 function encodeForecastDaily(builder, data) {
     const metadataOffset = encodeMetadata(builder, data.metadata);
-    const daysOffsets = data.days.map(day => {
+    const daysOffsets = (data.days ?? []).map(day => {
         const Offsets = {};
         Offsets.precipitationAmountByTypeOffest = WK2.DayWeatherConditions.createPrecipitationAmountByTypeVector(
             builder,
-            day.precipitationAmountByType.map(p => WK2.PrecipitationAmountByType.createPrecipitationAmountByType(builder, WK2.PrecipitationType[p.precipitationType], p.expected, p.minimumSnow, p.maximumSnow, p.expectedSnow)),
+            (day.precipitationAmountByType ?? []).map(p => WK2.PrecipitationAmountByType.createPrecipitationAmountByType(builder, WK2.PrecipitationType[p.precipitationType], p.expected, p.minimumSnow, p.maximumSnow, p.expectedSnow)),
         );
         if (day.daytimeForecast) {
             Offsets.daytimeForecastPrecipitationAmountByTypeOffest = WK2.DayPartForecast.createPrecipitationAmountByTypeVector(
                 builder,
-                day.daytimeForecast.precipitationAmountByType.map(p => WK2.PrecipitationAmountByType.createPrecipitationAmountByType(builder, WK2.PrecipitationType[p.precipitationType], p.expected, p.minimumSnow, p.maximumSnow, p.expectedSnow)),
+                (day.daytimeForecast.precipitationAmountByType ?? []).map(p => WK2.PrecipitationAmountByType.createPrecipitationAmountByType(builder, WK2.PrecipitationType[p.precipitationType], p.expected, p.minimumSnow, p.maximumSnow, p.expectedSnow)),
             );
             Offsets.daytimeForecastOffset = WK2.DayPartForecast.createDayPartForecast(
                 builder,
@@ -176,7 +176,7 @@ function encodeForecastDaily(builder, data) {
         if (day.overnightForecast) {
             Offsets.overnightForecastPrecipitationAmountByTypeOffest = WK2.DayPartForecast.createPrecipitationAmountByTypeVector(
                 builder,
-                day.overnightForecast.precipitationAmountByType.map(p => WK2.PrecipitationAmountByType.createPrecipitationAmountByType(builder, WK2.PrecipitationType[p.precipitationType], p.expected, p.minimumSnow, p.maximumSnow, p.expectedSnow)),
+                (day.overnightForecast.precipitationAmountByType ?? []).map(p => WK2.PrecipitationAmountByType.createPrecipitationAmountByType(builder, WK2.PrecipitationType[p.precipitationType], p.expected, p.minimumSnow, p.maximumSnow, p.expectedSnow)),
             );
             Offsets.overnightForecastOffset = WK2.DayPartForecast.createDayPartForecast(
                 builder,
@@ -215,7 +215,7 @@ function encodeForecastDaily(builder, data) {
         if (day.restOfDayForecast) {
             Offsets.restOfDayForecastPrecipitationAmountByTypeOffest = WK2.DayPartForecast.createPrecipitationAmountByTypeVector(
                 builder,
-                day.restOfDayForecast.precipitationAmountByType.map(p => WK2.PrecipitationAmountByType.createPrecipitationAmountByType(builder, WK2.PrecipitationType[p.precipitationType], p.expected, p.minimumSnow, p.maximumSnow, p.expectedSnow)),
+                (day.restOfDayForecast.precipitationAmountByType ?? []).map(p => WK2.PrecipitationAmountByType.createPrecipitationAmountByType(builder, WK2.PrecipitationType[p.precipitationType], p.expected, p.minimumSnow, p.maximumSnow, p.expectedSnow)),
             );
             Offsets.restOfDayForecastOffset = WK2.DayPartForecast.createDayPartForecast(
                 builder,
@@ -302,7 +302,7 @@ function encodeForecastDaily(builder, data) {
  */
 function encodeForecastHourly(builder, data) {
     const metadataOffset = encodeMetadata(builder, data.metadata);
-    const hoursOffsets = data.hours.map(hour =>
+    const hoursOffsets = (data.hours ?? []).map(hour =>
         WK2.HourWeatherConditions.createHourWeatherConditions(
             builder,
             hour.forecastStart,
@@ -347,17 +347,17 @@ function encodeForecastNextHour(builder, data) {
     const metadataOffset = encodeMetadata(builder, data.metadata);
     // 防御第三方数据：未知枚举传给 FlatBuffer 会静默编码为 CLEAR。
     // Defend against third-party data: unknown enums would otherwise be silently encoded as CLEAR.
-    const conditionOffsets = data.condition
+    const conditionOffsets = (data.condition ?? [])
         .filter(condition => [condition.beginCondition, condition.endCondition].every(value => typeof WK2.ConditionType[value] === "number"))
         .map(condition => {
-            const parametersOffsets = condition.parameters.map(parameter => WK2.Parameter.createParameter(builder, WK2.ParameterType[parameter.type], parameter.date));
+            const parametersOffsets = (condition.parameters ?? []).map(parameter => WK2.Parameter.createParameter(builder, WK2.ParameterType[parameter.type], parameter.date));
             const parametersOffset = WK2.Condition.createParametersVector(builder, parametersOffsets);
             return WK2.Condition.createCondition(builder, condition.startTime, condition.endTime, WK2.ForecastToken[condition.forecastToken], WK2.ConditionType[condition.beginCondition], WK2.ConditionType[condition.endCondition], parametersOffset);
         });
     const conditionOffset = WK2.NextHourForecastData.createConditionVector(builder, conditionOffsets);
-    const summaryOffsets = data.summary.map(summary => WK2.ForecastPeriodSummary.createForecastPeriodSummary(builder, summary.startTime, summary.endTime, WK2.PrecipitationType[summary.condition], summary.precipitationChance, summary.precipitationIntensity));
+    const summaryOffsets = (data.summary ?? []).map(summary => WK2.ForecastPeriodSummary.createForecastPeriodSummary(builder, summary.startTime, summary.endTime, WK2.PrecipitationType[summary.condition], summary.precipitationChance, summary.precipitationIntensity));
     const summaryOffset = WK2.NextHourForecastData.createSummaryVector(builder, summaryOffsets);
-    const minutesOffsets = data.minutes.map(minute => WK2.Common.ForecastMinute.createForecastMinute(builder, minute.startTime, minute.precipitationChance, minute.precipitationIntensity, minute.perceivedPrecipitationIntensity));
+    const minutesOffsets = (data.minutes ?? []).map(minute => WK2.Common.ForecastMinute.createForecastMinute(builder, minute.startTime, minute.precipitationChance, minute.precipitationIntensity, minute.perceivedPrecipitationIntensity));
     const minutesOffset = WK2.NextHourForecastData.createMinutesVector(builder, minutesOffsets);
     return WK2.NextHourForecastData.createNextHourForecastData(builder, metadataOffset, conditionOffset, summaryOffset, data.forecastStart, data.forecastEnd, minutesOffset);
 }
@@ -370,20 +370,20 @@ function encodeForecastNextHour(builder, data) {
  */
 function encodeNews(builder, data) {
     const metadataOffset = encodeMetadata(builder, data.metadata);
-    const placementsOffsets = data.placements.map(placement => {
-        const articlesOffsets = placement.articles.map(article => {
-            const alertIdsOffsets = article.alertIds.map(alertId => createUuidOffset(builder, alertId)).filter(Boolean);
+    const placementsOffsets = (data.placements ?? []).map(placement => {
+        const articlesOffsets = (placement.articles ?? []).map(article => {
+            const alertIdsOffsets = (article.alertIds ?? []).map(alertId => createUuidOffset(builder, alertId)).filter(Boolean);
             const alertIdsOffset = WK2.Articles.createAlertIdsVector(builder, alertIdsOffsets);
             const headlineOverrideOffset = builder.createString(article.headlineOverride);
             const idOffset = builder.createString(article.id);
             const localeOffset = builder.createString(article.locale);
             const phenomenaOffset = WK2.Articles.createPhenomenaVector(
                 builder,
-                article.phenomena.map(phenomena => builder.createString(phenomena)),
+                (article.phenomena ?? []).map(phenomena => builder.createString(phenomena)),
             );
             const supportedStorefrontsOffset = WK2.Articles.createSupportedStorefrontsVector(
                 builder,
-                article.supportedStorefronts.map(supportedStorefront => builder.createString(supportedStorefront)),
+                (article.supportedStorefronts ?? []).map(supportedStorefront => builder.createString(supportedStorefront)),
             );
             return WK2.Articles.createArticles(builder, idOffset, supportedStorefrontsOffset, alertIdsOffset, phenomenaOffset, headlineOverrideOffset, localeOffset);
         });
@@ -402,8 +402,8 @@ function encodeNews(builder, data) {
  */
 function encodeWeatherAlerts(builder, data) {
     const metadataOffset = encodeMetadata(builder, data.metadata);
-    const alertsOffsets = data.alerts.map(alert => {
-        const responsesOffsets = alert.responses.map(response => WK2.ResponseType[response]);
+    const alertsOffsets = (data.alerts ?? []).map(alert => {
+        const responsesOffsets = (alert.responses ?? []).map(response => WK2.ResponseType[response]);
         const responsesOffset = WK2.WeatherAlertSummary.createResponsesVector(builder, responsesOffsets);
         const idOffset = createUuidOffset(builder, alert.id);
         const areaIdOffset = builder.createString(alert.areaId);
@@ -459,7 +459,7 @@ function encodeWeatherAlerts(builder, data) {
  */
 function encodeWeatherChanges(builder, data) {
     const metadataOffset = encodeMetadata(builder, data.metadata);
-    const changesOffsets = data.changes.map(change => WK2.Change.createChange(builder, change.forecastStart, change.forecastEnd, WK2.Direction[change.maxTemperatureChange], WK2.Direction[change.minTemperatureChange], WK2.Direction[change.dayPrecipitationChange], WK2.Direction[change.nightPrecipitationChange]));
+    const changesOffsets = (data.changes ?? []).map(change => WK2.Change.createChange(builder, change.forecastStart, change.forecastEnd, WK2.Direction[change.maxTemperatureChange], WK2.Direction[change.minTemperatureChange], WK2.Direction[change.dayPrecipitationChange], WK2.Direction[change.nightPrecipitationChange]));
     const changesOffset = WK2.WeatherChanges.createChangesVector(builder, changesOffsets);
     return WK2.WeatherChanges.createWeatherChanges(builder, metadataOffset, data.forecastStart, data.forecastEnd, changesOffset);
 }
@@ -472,7 +472,7 @@ function encodeWeatherChanges(builder, data) {
  */
 function encodeHistoricalComparisons(builder, data) {
     const metadataOffset = encodeMetadata(builder, data.metadata);
-    const comparisonsOffsets = data.comparisons.map(comparison => WK2.Comparison.createComparison(builder, WK2.ComparisonType[comparison.condition], comparison.currentValue, comparison.baselineValue, WK2.Deviation[comparison.deviation], comparison.baselineType, comparison.baselineStartDate));
+    const comparisonsOffsets = (data.comparisons ?? []).map(comparison => WK2.Comparison.createComparison(builder, WK2.ComparisonType[comparison.condition], comparison.currentValue, comparison.baselineValue, WK2.Deviation[comparison.deviation], comparison.baselineType, comparison.baselineStartDate));
     const comparisonsOffset = WK2.HistoricalComparison.createComparisonsVector(builder, comparisonsOffsets);
     return WK2.HistoricalComparison.createHistoricalComparison(builder, metadataOffset, comparisonsOffset);
 }
@@ -1094,6 +1094,13 @@ function decodeMetadata(data) {
         reportedTime: data.reportedTime(),
         temporarilyUnavailable: data.temporarilyUnavailable(),
         sourceType: WK2.SourceType[data.sourceType()],
+        // 与 encodeMetadata 回写的 unknown11–unknown15 对齐，避免解码后编码静默归零；
+        // 可选调用兼容不含这些字段的生成代码。
+        unknown11: data.unknown11?.(),
+        unknown12: data.unknown12?.(),
+        unknown13: data.unknown13?.(),
+        unknown14: data.unknown14?.(),
+        unknown15: data.unknown15?.(),
     };
     return data;
 }

@@ -106,7 +106,7 @@ export default class WeatherAlerts {
         const usedSourceAlertIndexes = new Set();
         for (let appleAlertIndex = 0; appleAlertIndex < to.length; appleAlertIndex++) {
             const appleAlert = to[appleAlertIndex];
-            const sourceAlertIndex = WeatherAlerts.#FindSourceAlert(appleAlert, from, usedSourceAlertIndexes, appleAlertIndex);
+            const sourceAlertIndex = WeatherAlerts.#FindSourceAlert(appleAlert, from, usedSourceAlertIndexes);
             WeatherAlerts.#LogMergeAlertMatch(appleAlert, from, usedSourceAlertIndexes, appleAlertIndex, sourceAlertIndex);
             if (!appleAlert || sourceAlertIndex < 0 || !from[sourceAlertIndex]) {
                 WeatherAlerts.#LogMergeAlertSkip(appleAlertIndex);
@@ -198,20 +198,21 @@ export default class WeatherAlerts {
         return responses;
     }
 
-    static #FindSourceAlert(appleAlert, sourceAlerts, usedSourceAlertIndexes, appleAlertIndex) {
+    // 地区分（areaId/areaName）只作同事件消歧，事件分不足 30 时不允许匹配，
+    // 避免同城多预警仅凭同地区交叉错配；无事件证据时宁可不补，也不按同索引强配。
+    static #FindSourceAlert(appleAlert, sourceAlerts, usedSourceAlertIndexes) {
         let bestIndex = -1;
-        let bestScore = 0;
+        let bestTotalScore = 0;
         for (let index = 0; index < sourceAlerts.length; index++) {
             if (usedSourceAlertIndexes.has(index)) continue;
-            const score = WeatherAlerts.#ScoreSourceAlert(appleAlert, sourceAlerts[index]);
-            if (score > bestScore) {
-                bestScore = score;
+            const { eventScore, totalScore } = WeatherAlerts.#ScoreSourceAlertBreakdown(appleAlert, sourceAlerts[index]);
+            if (eventScore < 30) continue;
+            if (totalScore > bestTotalScore) {
+                bestTotalScore = totalScore;
                 bestIndex = index;
             }
         }
-        if (bestScore >= 30) return bestIndex;
-        if (appleAlertIndex < sourceAlerts.length && !usedSourceAlertIndexes.has(appleAlertIndex)) return appleAlertIndex;
-        return -1;
+        return bestIndex;
     }
 
     static #IsDebug() {
@@ -247,8 +248,7 @@ export default class WeatherAlerts {
                 "mergeAlerts",
                 `appleAlertIndex: ${appleAlertIndex}`,
                 `selectedSourceAlertIndex: ${sourceAlertIndex}`,
-                `selectedScore: ${candidates[0]?.score ?? 0}`,
-                `usedSameIndexFallback: ${sourceAlertIndex === appleAlertIndex && (candidates[0]?.score ?? 0) < 30}`,
+                `selectedScore: ${candidates.find(candidate => candidate.index === sourceAlertIndex)?.score ?? 0}`,
                 `candidates: ${JSON.stringify(candidates, null, 2)}`,
                 `appleAlert: ${JSON.stringify(WeatherAlerts.#WeatherAlertDebugSnapshot(appleAlert, appleAlertIndex), null, 2)}`,
                 `sourceAlert: ${JSON.stringify(sourceAlertIndex >= 0 ? WeatherAlerts.#WeatherAlertDebugSnapshot(sourceAlerts[sourceAlertIndex], sourceAlertIndex) : undefined, null, 2)}`,
@@ -271,17 +271,22 @@ export default class WeatherAlerts {
         const candidates = [];
         for (let index = 0; index < sourceAlerts.length; index++) {
             if (usedSourceAlertIndexes.has(index)) continue;
+            const { areaScore, eventScore, totalScore } = WeatherAlerts.#ScoreSourceAlertBreakdown(appleAlert, sourceAlerts[index]);
             candidates.push({
                 index,
-                score: WeatherAlerts.#ScoreSourceAlert(appleAlert, sourceAlerts[index]),
+                score: totalScore,
+                areaScore,
+                eventScore,
+                eligible: eventScore >= 30,
                 sourceAlert: WeatherAlerts.#WeatherAlertDebugSnapshot(sourceAlerts[index], index),
             });
         }
-        return candidates.sort((a, b) => b.score - a.score);
+        return candidates.sort((a, b) => Number(b.eligible) - Number(a.eligible) || b.score - a.score);
     }
 
-    static #ScoreSourceAlert(appleAlert, sourceAlert) {
-        let score = 0;
+    static #ScoreSourceAlertBreakdown(appleAlert, sourceAlert) {
+        let areaScore = 0;
+        let eventScore = 0;
         const appleAreaId = WeatherAlerts.#NormalizeAlertMatchText(appleAlert?.areaId);
         const sourceAreaId = WeatherAlerts.#NormalizeAlertMatchText(sourceAlert?.areaId);
         const appleAreaName = WeatherAlerts.#NormalizeAlertMatchText(appleAlert?.areaName);
@@ -297,16 +302,25 @@ export default class WeatherAlerts {
         const appleSeverity = WeatherAlerts.#NormalizeAlertMatchText(appleAlert?.severity);
         const sourceSeverity = WeatherAlerts.#NormalizeAlertMatchText(sourceAlert?.severity);
 
-        if (appleAreaId && sourceAreaId && appleAreaId === sourceAreaId) score += 60;
-        if (appleAreaName && sourceAreaName && appleAreaName === sourceAreaName) score += 40;
-        if (appleToken && sourceToken && appleToken === sourceToken) score += 50;
-        if (appleDescription && sourceEventName && appleDescription === sourceEventName) score += 50;
-        if (appleDescription && sourcePhenomenon && appleDescription === sourcePhenomenon) score += 50;
-        if (appleDescription && sourceDescription && sourceDescription.includes(appleDescription)) score += 40;
-        if (appleDescription && sourceMessage && sourceMessage.includes(appleDescription)) score += 30;
-        if (applePhenomenon && sourcePhenomenon && (applePhenomenon === sourcePhenomenon || sourcePhenomenon.includes(applePhenomenon))) score += 30;
-        if (appleSeverity && sourceSeverity && appleSeverity === sourceSeverity && appleSeverity !== "unknown") score += 10;
-        return score;
+        if (appleAreaId && sourceAreaId && appleAreaId === sourceAreaId) areaScore += 60;
+        if (appleAreaName && sourceAreaName && appleAreaName === sourceAreaName) areaScore += 40;
+        if (appleToken && sourceToken && appleToken === sourceToken) eventScore += 50;
+        if (appleDescription && sourceEventName && appleDescription === sourceEventName) eventScore += 50;
+        if (appleDescription && sourcePhenomenon && appleDescription === sourcePhenomenon) eventScore += 50;
+        if (appleDescription && sourceDescription && (sourceDescription.includes(appleDescription) || appleDescription.includes(sourceDescription))) eventScore += 40;
+        if (appleDescription && sourceMessage && sourceMessage.includes(appleDescription)) eventScore += 30;
+        const genericPhenomena = new Set(["met", "other", "unknown", "weather"]);
+        if (
+            applePhenomenon &&
+            sourcePhenomenon &&
+            !genericPhenomena.has(applePhenomenon) &&
+            !genericPhenomena.has(sourcePhenomenon) &&
+            (applePhenomenon === sourcePhenomenon || sourcePhenomenon.includes(applePhenomenon))
+        ) {
+            eventScore += 30;
+        }
+        if (appleSeverity && sourceSeverity && appleSeverity === sourceSeverity && appleSeverity !== "unknown") eventScore += 10;
+        return { areaScore, eventScore, totalScore: eventScore + areaScore };
     }
 
     static #NormalizeAlertMatchText(value) {
@@ -356,7 +370,7 @@ export default class WeatherAlerts {
      * 将提取后的来源记录构造成 WeatherKit REST WeatherAlert 数组。
      * Build the /api/v1/weatherAlerts JSON array consumed by Apple alertDetails.
      * @param {ExtractedWeatherAlerts} extracted 标准化后的来源数据；alert.source 映射官方页面“签发者”，areaName 映射“受影响区域”。
-     * @param {WeatherAlertContext} context 构造上下文；identifier 用于稳定 UUID/areaId，attributionUrl 用于“查看警报来源”链接。
+     * @param {WeatherAlertContext} context 构造上下文；identifier 用于稳定 UUID/areaId。attributionURL 固定为空字符串以隐藏“查看警报源”蓝字（删键会黑屏），不恢复 context.attributionUrl。
      * @returns {WeatherAlert[]} WeatherAlert 数组 / WeatherAlert array.
      */
     static Build(extracted, context) {
@@ -428,7 +442,7 @@ export default class WeatherAlerts {
      * 根据 Apple 官方样例中的 importance 分层，从来源严重度推导重要性。
      * Derive WeatherKit importance from source severity when upstream does not provide it.
      * @param {string} severity 预警严重度 / Alert severity.
-     * @returns {"high" | "normal" | "low"} Apple WeatherAlert importance.
+     * @returns {"high" | "normal" | "low" | undefined} Apple WeatherAlert importance；severity 未知时返回 undefined，不覆盖已有 importance。
      */
     static #ImportanceFromSeverity(severity) {
         switch (
@@ -442,8 +456,9 @@ export default class WeatherAlerts {
             case "minor":
                 return "low";
             case "moderate":
-            default:
                 return "normal";
+            default:
+                return undefined;
         }
     }
 
@@ -653,7 +668,7 @@ export default class WeatherAlerts {
         const fallback = WeatherAlerts.#TrimWeatherAlertTitle(eventName);
         if (!title) return fallback;
 
-        const chinese = title.match(/^.+?(?:发布|更新|变更)\s*[:：]?\s*(.+)$/);
+        const chinese = title.match(/^.+?(?:发布|更新|变更|發布|變更)\s*[:：]?\s*(.+)$/);
         if (chinese?.[1]) return WeatherAlerts.#TrimWeatherAlertTitle(chinese[1]);
 
         const issued = title.match(/^(.+?)\s+issued\b\s*[:：]?\s*(.+)$/i);

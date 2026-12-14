@@ -33,11 +33,23 @@ export default new Hono()
                         params.country = country;
                         const { Settings } = wkContext?.env ?? setENV("iRingo", "WeatherKit", database, $request?._argument);
                         const token = Settings?.API?.ColorfulClouds?.Token || "Y2FpeXVuX25vdGlmeQ==";
-                        const ds = new Set(params.dataSets);
+                        // 预热前按 Settings.DataSets 过滤请求数据集，并按各产品实际注入条件分流：
+                        // 实况/逐日/逐小时需 Weather.Provider 为彩云且 Weather.Replace 含 CN，
+                        // 逐分钟需 NextHour.Provider 为彩云，空气质量需污染物或指数供应商为彩云。
+                        // 未预热时 Response 仍会按需新建实例拉取，过滤只省无用预取、不影响正确性。
+                        const enabledDataSets = new Set(Array.isArray(Settings?.DataSets) ? Settings.DataSets : []);
+                        const ds = new Set((params.dataSets ?? []).filter(dataSet => enabledDataSets.has(dataSet)));
+                        const weatherColorfulClouds = Settings?.Weather?.Provider === "ColorfulClouds" && (Settings?.Weather?.Replace?.includes?.("CN") ?? false);
+                        const nextHourColorfulClouds = Settings?.NextHour?.Provider === "ColorfulClouds";
+                        const airQualityColorfulClouds =
+                            Settings?.AirQuality?.Current?.Pollutants?.Provider === "ColorfulClouds" || String(Settings?.AirQuality?.Current?.Index?.Provider ?? "").startsWith("ColorfulClouds");
+                        const needWeather = weatherColorfulClouds && (ds.has("forecastHourly") || ds.has("forecastDaily"));
+                        const needRealtime = (weatherColorfulClouds && ds.has("currentWeather")) || (airQualityColorfulClouds && ds.has("airQuality"));
+                        const needMinutely = nextHourColorfulClouds && ds.has("forecastNextHour");
                         if (country === "CN") {
-                            if (Settings?.Weather?.Provider === "ColorfulClouds" || Settings?.NextHour?.Provider === "ColorfulClouds") {
+                            if (needWeather || needRealtime || needMinutely) {
                                 const cc = new ColorfulClouds(params, token, waitUntil);
-                                if ((ds.has("forecastHourly") || ds.has("forecastDaily")) && Settings?.Weather?.Provider === "ColorfulClouds") {
+                                if (needWeather) {
                                     let begin;
                                     const rawDailyStart = reqUrl.searchParams.get("dailyStart");
                                     if (rawDailyStart) {
@@ -53,14 +65,14 @@ export default new Hono()
                                     }
                                     cc.prefetchWeather({
                                         begin,
-                                        needRealtime: ds.has("currentWeather") || ds.has("airQuality"),
-                                        needMinutely: ds.has("forecastNextHour"),
+                                        needRealtime,
+                                        needMinutely,
                                         needHourly: ds.has("forecastHourly"),
                                         needDaily: ds.has("forecastDaily"),
                                     });
                                 } else {
-                                    if (ds.has("currentWeather") || ds.has("airQuality")) cc.prefetchRealTime();
-                                    if (ds.has("forecastNextHour")) cc.prefetchMinutely();
+                                    if (needRealtime) cc.prefetchRealTime();
+                                    if (needMinutely) cc.prefetchMinutely();
                                 }
                                 $request._prefetchedColorfulClouds = cc;
                             }

@@ -445,19 +445,19 @@ export default class QWeather {
             if (nearby !== -1 && nearby < end) end = nearby;
             const block = sourceHtml.slice(start.contentStart, end);
             const description = QWeather.#FirstWeatherAlertPageMatch(block, /<h3[^>]*>([\s\S]*?)<\/h3>/i);
-            const issueText = QWeather.#FirstWeatherAlertPageMatch(block, /<p[^>]*>\s*((?:Issue\s+date|发布\s*日期)\s*[:：][\s\S]*?)<\/p>/i)
-                .replace(/^(?:Issue\s+date|发布\s*日期)\s*[:：]\s*/i, "")
+            const issueText = QWeather.#FirstWeatherAlertPageMatch(block, /<p[^>]*>\s*((?:Issue\s+date|发布\s*日期|發布\s*日期)\s*[:：][\s\S]*?)<\/p>/i)
+                .replace(/^(?:Issue\s+date|发布\s*日期|發布\s*日期)\s*[:：]\s*/i, "")
                 .trim();
             const message = QWeather.#FirstWeatherAlertPageMatch(block, /<p[^>]*class=["'][^"']*warning-events__txt[^"']*["'][^>]*>([\s\S]*?)<\/p>/i);
-            const standardBlock = block.match(/<div[^>]*class=["'][^"']*warning-explain[^"']*["'][^>]*>([\s\S]*?)<\/div>/i)?.[1] ?? "";
-            const standard = QWeather.#FirstWeatherAlertPageMatch(standardBlock, /<h4[^>]*>[\s\S]*?<\/h4>\s*<p[^>]*>([\s\S]*?)<\/p>/i);
-            const guideBlock = block.match(/<div[^>]*class=["'][^"']*warning-defense__txt[^"']*["'][^>]*>([\s\S]*?)<\/div>/i)?.[1] ?? "";
+            const standardBlock = QWeather.#ExtractWeatherAlertPageDivBlock(block, "warning-explain");
+            const standard = QWeather.#FirstWeatherAlertPageMatch(standardBlock, /<h4[^>]*>[\s\S]*?<\/h4>[\s\S]*?<p[^>]*>([\s\S]*?)<\/p>/i);
+            const guideBlock = QWeather.#ExtractWeatherAlertPageDivBlock(block, "warning-defense__txt");
             const guidelines = Array.from(guideBlock.matchAll(/<p[^>]*>([\s\S]*?)<\/p>/gi), match =>
                 QWeather.#DecodeWeatherAlertPageHTML(match[1])
                     .replace(/^\s*\d+[.、]\s*/, "")
                     .trim(),
             ).filter(Boolean);
-            const normalizedIssueText = issueText && !/(?:Z|[+-]\d{2}:?\d{2})$/i.test(issueText) ? `${issueText.replace(" ", "T")}+08:00` : issueText;
+            const normalizedIssueText = QWeather.#NormalizeWeatherAlertPageIssueText(issueText);
             const issueDate = new Date(normalizedIssueText);
             if ((!description && !message) || Number.isNaN(issueDate.getTime())) continue;
             const headline = description || message;
@@ -466,17 +466,24 @@ export default class QWeather {
 
             const severitySource = `${start.className} ${description}`.toLowerCase();
             let severity = "unknown";
+            // 港澳暴雨黑色为最高级，广东白色为最低级；繁体紅/黃/藍与简体同级。
             switch (true) {
-                case /warning--red|红色|\bred\b/.test(severitySource):
+                case /warning--black|黑色|\bblack\b/.test(severitySource):
+                    severity = "extreme";
+                    break;
+                case /warning--red|红色|紅色|\bred\b/.test(severitySource):
                     severity = "extreme";
                     break;
                 case /warning--orange|橙色|\borange\b/.test(severitySource):
                     severity = "severe";
                     break;
-                case /warning--yellow|黄色|\byellow\b/.test(severitySource):
+                case /warning--yellow|黄色|黃色|\byellow\b/.test(severitySource):
                     severity = "moderate";
                     break;
-                case /warning--blue|蓝色|\bblue\b/.test(severitySource):
+                case /warning--blue|蓝色|藍色|\bblue\b/.test(severitySource):
+                    severity = "minor";
+                    break;
+                case /warning--white|白色|\bwhite\b/.test(severitySource):
                     severity = "minor";
                     break;
             }
@@ -567,10 +574,17 @@ export default class QWeather {
             },
             4500,
         );
-        const contentType = sourceResponse.headers?.["Content-Type"] ?? sourceResponse.headers?.["content-type"] ?? "";
-        Console.info("QWeather.FetchWeatherAlertPage", `status: ${sourceResponse.statusCode ?? sourceResponse.status}`, `contentType: ${contentType || "undefined"}`);
-        if (!sourceResponse.ok) {
-            Console.warn("QWeather.FetchWeatherAlertPage", `upstreamStatus: ${sourceResponse.statusCode ?? sourceResponse.status}`);
+        const status = sourceResponse.statusCode ?? sourceResponse.status;
+        const headerEntries = Object.entries(sourceResponse.headers ?? {});
+        const contentType = String(
+            headerEntries.find(([key]) => key.toLowerCase() === "content-type")?.[1] ??
+                (typeof sourceResponse.headers?.get === "function" ? sourceResponse.headers.get("content-type") : undefined) ??
+                "",
+        );
+        Console.info("QWeather.FetchWeatherAlertPage", `status: ${status}`, `contentType: ${contentType || "undefined"}`);
+        // 部分客户端运行时不提供 .ok：只有 ok 明确为 false 或状态码非 2xx 才判失败。
+        if (sourceResponse.ok === false || (Number.isFinite(status) && (status < 200 || status >= 300))) {
+            Console.warn("QWeather.FetchWeatherAlertPage", `upstreamStatus: ${status}`);
             return { alerts: [], areaName: "", source: "QWeather" };
         }
         if (!contentType.toLowerCase().includes("text/html")) {
@@ -596,8 +610,7 @@ export default class QWeather {
                 ...(extracted.areaName && !alert.areaName ? { areaName: extracted.areaName } : {}),
             })),
         };
-        const httpStatus = sourceResponse.status ?? sourceResponse.statusCode;
-        if (httpStatus === 200) {
+        if (status === 200) {
             // 非空结果缓存 180 秒，空结果 60 秒负缓存；L1 同步写入，L2 经 waitUntil 非阻塞写入。
             const hasAlerts = Array.isArray(result.alerts) && result.alerts.length > 0;
             const ttlSeconds = hasAlerts ? 180 : 60;
@@ -678,11 +691,12 @@ export default class QWeather {
         let weatherAlerts = failedWeatherAlerts;
         try {
             const response = await QWeather.#FetchWithTimeout(request, 3500);
-            const body = JSON.parse(response?.body ?? "{}");
-            if (response?.ok === false) {
-                Console.warn("WeatherAlert", `upstreamStatus: ${response.statusCode ?? response.status}`);
+            const status = response?.statusCode ?? response?.status;
+            if (response?.ok === false || (Number.isFinite(status) && (status < 200 || status >= 300))) {
+                Console.warn("WeatherAlert", `upstreamStatus: ${status}`);
                 return failedWeatherAlerts;
             }
+            const body = JSON.parse(response?.body ?? "{}");
             if (!body?.metadata || !Array.isArray(body?.alerts)) throw Error(JSON.stringify(body?.error ?? body?.code ?? body));
             weatherAlerts = { ...failedWeatherAlerts, ...this.#CreateWeatherAlerts(body) };
         } catch (error) {
@@ -1622,12 +1636,47 @@ export default class QWeather {
         return match ? QWeather.#DecodeWeatherAlertPageHTML(match[1]) : fallback;
     }
 
+    // 按 div 嵌套深度提取指定 class 的块内容，避免内层 </div> 截断标准/防御指南。
+    static #ExtractWeatherAlertPageDivBlock(block, className) {
+        const openingPattern = new RegExp(`<div[^>]*class=["'][^"']*${className}[^"']*["'][^>]*>`, "i");
+        const opening = block.match(openingPattern);
+        if (!opening) return "";
+        const contentStart = opening.index + opening[0].length;
+        const tagPattern = /<\/?div\b[^>]*>/gi;
+        tagPattern.lastIndex = contentStart;
+        let depth = 1;
+        let tag;
+        while ((tag = tagPattern.exec(block)) !== null) {
+            depth += tag[0].startsWith("</") ? -1 : 1;
+            if (depth === 0) return block.slice(contentStart, tag.index);
+        }
+        return block.slice(contentStart);
+    }
+
+    // 规范化发布日期：兼容多空格、斜杠/点分隔与无时区（默认 +08:00），其余形态原样交给 Date。
+    static #NormalizeWeatherAlertPageIssueText(issueText) {
+        const text = String(issueText ?? "").trim();
+        if (!text) return text;
+        const match = text.match(/^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})(?:[T\s]+(\d{1,2}):(\d{2})(?::(\d{2})(\.\d+)?)?)?\s*(Z|[+-]\d{2}:?\d{2})?$/i);
+        if (!match) return text;
+        const [, year, month, day, hour = "0", minute = "0", second = "0", fraction = "", zone] = match;
+        const pad = value => String(value).padStart(2, "0");
+        let offset = "+08:00";
+        if (zone) offset = /^z$/i.test(zone) ? "Z" : `${zone.slice(0, 3)}:${zone.slice(-2)}`;
+        return `${year}-${pad(month)}-${pad(day)}T${pad(hour)}:${pad(minute)}:${pad(second)}${fraction}${offset}`;
+    }
+
     static #ParseWeatherAlertPageHeadline(description) {
         const title = String(description ?? "").trim();
-        const chinese = title.match(/^(.+?)发布\s*[:：]?\s*(.+)$/);
-        if (chinese?.[1] && chinese?.[2]) return { eventName: chinese[2].trim(), source: chinese[1].trim() };
+        const chinese = title.match(/^(.+?)(?:继续|繼續)?(?:发布|更新|变更|發布|變更)\s*[:：]?\s*(.+)$/);
+        if (chinese?.[1] && chinese?.[2]) {
+            // 签发者后常跟发布时间戳（如“气象台2026年08月13日20时45分变更…”），剥离尾部时间。
+            const source = chinese[1].trim().replace(/(?:\d{4}年)?\d{1,2}月\d{1,2}日(?:\d{1,2}[时時]\d{1,2}分)?$/, "").trim();
+            return { eventName: chinese[2].trim(), source: source || chinese[1].trim() };
+        }
 
-        const cap = title.match(/^(.+?)\s+issued\b[\s\S]*\s+by\s+(.+)$/i);
+        // 中段限长且不跨句，避免长标题无 by 时 [\s\S]* 回溯。
+        const cap = title.match(/^(.+?)\s+issued\s+(?:[^.]{1,160}?\s+)?by\s+(.+)$/i);
         if (cap?.[1] && cap?.[2]) return { eventName: cap[1].trim(), source: cap[2].trim() };
 
         const issued = title.match(/^(.+?)\s+issued\b\s*[:：]?\s*(.+)$/i);

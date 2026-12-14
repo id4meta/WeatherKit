@@ -25,6 +25,18 @@ function tightenCacheHeaders($response) {
 }
 
 export async function Response($request, $response) {
+    // 非 200 响应原样透传，不进入注入/解码/JSON 解析：上游 304（非 CN 保留 If-None-Match 后
+    // 的原生缓存命中）为空体，旧路径会在 JSON 分支 JSON.parse("") 或二进制分支写回空
+    // Uint8Array 并最终触发 Workers null-body 500。null-body 状态统一清空 body/bodyBytes。
+    // Non-200 responses pass through untouched; null-body statuses get an explicit null body.
+    const responseStatus = $response?.status ?? $response?.statusCode ?? 200;
+    if (responseStatus !== 200) {
+        if (responseStatus === 101 || responseStatus === 204 || responseStatus === 205 || responseStatus === 304) {
+            $response.body = null;
+            delete $response.bodyBytes;
+        }
+        return $response;
+    }
     // 解构URL
     const url = new URL($request.url);
     Console.info(`url: ${url.toJSON()}`);
@@ -200,7 +212,10 @@ export async function Response($request, $response) {
         case "application/grpc+proto":
         case "application/octet-stream": {
             //Console.debug(`$response: ${JSON.stringify($response, null, 2)}`);
-            let rawBody = $response.bodyBytes ? new Uint8Array($response.bodyBytes) : ($response.body ?? new Uint8Array());
+            let rawBody = $response.bodyBytes ? new Uint8Array($response.bodyBytes) : $response.body instanceof ArrayBuffer ? new Uint8Array($response.body) : ($response.body ?? new Uint8Array());
+            let rawBodyModified = false;
+            // 空体/非字节体短接：不进入 FlatBuffer 解码，也不写回空 Uint8Array 覆盖原始 body。
+            if (!(rawBody instanceof Uint8Array) || rawBody.byteLength === 0) break;
             //Console.debug(`isBuffer? ${ArrayBuffer.isView(rawBody)}: ${JSON.stringify(rawBody)}`);
             switch (FORMAT) {
                 case "application/vnd.apple.flatbuffer": {
@@ -256,15 +271,27 @@ export async function Response($request, $response) {
                                                         matchEnum.weatherCondition();
                                                         matchEnum.pressureTrend();
                                                     }
-                                                    body.currentWeather = await InjectCurrentWeather(body.currentWeather, Settings, enviroments);
+                                                    try {
+                                                        body.currentWeather = await InjectCurrentWeather(body.currentWeather, Settings, enviroments);
+                                                    } catch (error) {
+                                                        Console.warn("WeatherKit.api.v2.weather", `preserved currentWeather: ${error?.name ?? "Error"}`);
+                                                    }
                                                     break;
                                                 }
                                                 case "forecastDaily": {
-                                                    body.forecastDaily = await InjectForecastDaily(body.forecastDaily, Settings, enviroments);
+                                                    try {
+                                                        body.forecastDaily = await InjectForecastDaily(body.forecastDaily, Settings, enviroments);
+                                                    } catch (error) {
+                                                        Console.warn("WeatherKit.api.v2.weather", `preserved forecastDaily: ${error?.name ?? "Error"}`);
+                                                    }
                                                     break;
                                                 }
                                                 case "forecastHourly": {
-                                                    body.forecastHourly = await InjectForecastHourly(body.forecastHourly, Settings, enviroments);
+                                                    try {
+                                                        body.forecastHourly = await InjectForecastHourly(body.forecastHourly, Settings, enviroments);
+                                                    } catch (error) {
+                                                        Console.warn("WeatherKit.api.v2.weather", `preserved forecastHourly: ${error?.name ?? "Error"}`);
+                                                    }
                                                     break;
                                                 }
                                                 case "forecastNextHour": {
@@ -273,7 +300,11 @@ export async function Response($request, $response) {
                                                         matchEnum.conditionType();
                                                         matchEnum.forecastToken();
                                                     }
-                                                    body.forecastNextHour = await InjectForecastNextHour(body.forecastNextHour, Settings, enviroments);
+                                                    try {
+                                                        body.forecastNextHour = await InjectForecastNextHour(body.forecastNextHour, Settings, enviroments);
+                                                    } catch (error) {
+                                                        Console.warn("WeatherKit.api.v2.weather", `preserved forecastNextHour: ${error?.name ?? "Error"}`);
+                                                    }
                                                     break;
                                                 }
                                                 case "news": {
@@ -292,7 +323,11 @@ export async function Response($request, $response) {
                                                         matchEnum.importanceType();
                                                         matchEnum.responseType();
                                                     }
-                                                    body.weatherAlerts = await InjectWeatherAlerts(body.weatherAlerts, Settings, enviroments);
+                                                    try {
+                                                        body.weatherAlerts = await InjectWeatherAlerts(body.weatherAlerts, Settings, enviroments);
+                                                    } catch (error) {
+                                                        Console.warn("WeatherKit.api.v2.weather", `preserved weatherAlerts: ${error?.name ?? "Error"}`);
+                                                    }
                                                     if (Console.logLevel === "DEBUG" || Console.logLevel === "ALL") Console.debug(`body.weatherAlerts: ${JSON.stringify(body?.weatherAlerts, null, 2)}`);
                                                     break;
                                                 }
@@ -308,6 +343,7 @@ export async function Response($request, $response) {
                                     syncCurrentConditionWithNextHour(body.currentWeather, body.forecastNextHour);
                                     sanitizeResponseMetadata(body);
                                     rawBody = WeatherKit2.encode(ByteBuffer, body);
+                                    rawBodyModified = true;
                                     if (dataSets.length > 0) tightenCacheHeaders($response);
                                     break;
                                 }
@@ -319,10 +355,11 @@ export async function Response($request, $response) {
                                     // 其余根产品保持原始 arena；解码失败的产品保留原始 arena，不参与注入与重写。
                                     const dataSets = parameters.dataSets.filter(dataSet => Settings.DataSets.includes(dataSet) && ["airQuality", "currentWeather", "forecastDaily", "forecastHourly", "forecastNextHour", "weatherAlerts"].includes(dataSet));
                                     if (parameters.country !== "CN") break;
-                                    const sweepDataSets =
-                                        parameters.country === "CN"
-                                            ? parameters.dataSets.filter(dataSet => ["dataNotice", "forecastPeriodic", "historicalComparisons", "weatherChanges", "news"].includes(dataSet))
-                                            : [];
+                                    // URL 参数实际取值为 weatherChange/trendComparison（Configs.DataSets 映射为根名
+                                    // weatherChanges/historicalComparisons），与根名一并纳入归属清理，避免逃逸 sanitize。
+                                    const sweepDataSets = parameters.dataSets.filter(dataSet =>
+                                        ["dataNotice", "forecastPeriodic", "historicalComparisons", "weatherChanges", "news", "weatherChange", "trendComparison"].includes(dataSet),
+                                    );
                                     if (dataSets.length === 0 && sweepDataSets.length === 0) break;
                                     const rootNames = [...dataSets, ...sweepDataSets].map(dataSet => Configs.DataSets[dataSet] ?? dataSet);
                                     const { json, failures } = WeatherKit3.decodeWithReport(ByteBuffer, rootNames);
@@ -455,6 +492,7 @@ export async function Response($request, $response) {
                                     adaptWK3PrecipitationAmount(patch);
                                     if (Object.keys(patch).length > 0) {
                                         rawBody = WeatherKit3.encode(ByteBuffer, patch);
+                                        rawBodyModified = true;
                                         tightenCacheHeaders($response);
                                     }
                                     break;
@@ -474,8 +512,9 @@ export async function Response($request, $response) {
                 case "application/octet-stream":
                     break;
             }
-            // 写入二进制数据
-            $response.body = rawBody;
+            // 写入二进制数据：仅实际改写（重编码）或原 body 缺失时写回，
+            // 未改写时保留原始 body 引用与形态（bodyBytes 仍在，writeResponse 会兜底取用）。
+            if (rawBodyModified || $response.body == null) $response.body = rawBody;
             break;
         }
     }
@@ -510,7 +549,7 @@ async function InjectCurrentWeather(currentWeather, Settings, enviroments) {
             break;
         }
     }
-    if (newCurrentWeather?.metadata) {
+    if (newCurrentWeather?.metadata && newCurrentWeather.metadata.temporarilyUnavailable !== true) {
         newCurrentWeather.metadata = { ...currentWeather?.metadata, ...newCurrentWeather.metadata };
         currentWeather = { ...currentWeather, ...newCurrentWeather };
         currentWeather.metadata.providerLogo ||= providerNameToLogo(currentWeather.metadata.providerName);
@@ -855,6 +894,32 @@ function sanitizeResponseMetadata(body, patch) {
     return changed;
 }
 
+// 第三方 Daily 不产出 restOfDayForecast（今日剩余时段），不合并时该字段停留在苹果原版值，
+// 与已注入的当日预报不一致。将供应商当日（同 forecastStart）已定义字段合并进苹果
+// restOfDayForecast，保留苹果的剩余时段窗口与供应商未提供的字段；无 restOfDay 时不新增。
+// 降水/降雪总量为全天累计口径、与剩余时段口径不同，不纳入合并。
+const REST_OF_DAY_FIELDS = ["conditionCode", "temperatureMax", "temperatureMin", "precipitationChance", "precipitationType", "cloudCover", "humidity", "humidityMax", "humidityMin", "windDirection", "windSpeed", "windSpeedMax"];
+function mergeRestOfDayForecast(days, providerDays) {
+    if (!Array.isArray(days) || !Array.isArray(providerDays) || providerDays.length === 0) return days;
+    return days.map(day => {
+        const restOfDay = day?.restOfDayForecast;
+        if (!restOfDay || typeof restOfDay !== "object") return day;
+        const providerDay = providerDays.find(item => Number.isFinite(item?.forecastStart) && item.forecastStart === day.forecastStart);
+        if (!providerDay) return day;
+        // 剩余时段起点落入的昼/夜分段作次选来源（cloudCover/windSpeed 等全天层缺失时取分段值）。
+        const restStart = Number(restOfDay.forecastStart);
+        const segment = [providerDay.daytimeForecast, providerDay.overnightForecast].find(
+            part => part && Number.isFinite(restStart) && restStart >= part.forecastStart && restStart < part.forecastEnd,
+        );
+        const mergedRestOfDay = { ...restOfDay };
+        for (const field of REST_OF_DAY_FIELDS) {
+            const value = providerDay[field] ?? segment?.[field];
+            if (value !== undefined) mergedRestOfDay[field] = value;
+        }
+        return { ...day, restOfDayForecast: mergedRestOfDay };
+    });
+}
+
 /**
  * 注入每日天气预报数据
  * @param {any} forecastDaily - 每日预报数据对象
@@ -886,11 +951,16 @@ async function InjectForecastDaily(forecastDaily, Settings, enviroments) {
             break;
         }
     }
-    if (newForecastDaily?.metadata) {
+    if (newForecastDaily?.metadata && newForecastDaily.metadata.temporarilyUnavailable !== true) {
+        // 苹果 days 为空数组/缺失时 mergeForecast 只能返回空数组，此时直接使用第三方 days；
+        // 苹果非空时按 forecastStart 合并（第三方缺失字段不覆盖苹果值，见 Weather.mergeForecast）。
+        const appleDays = forecastDaily?.days;
+        const providerDays = Array.isArray(newForecastDaily?.days) ? newForecastDaily.days : [];
+        const days = Array.isArray(appleDays) && appleDays.length > 0 ? Weather.mergeForecast(appleDays, providerDays, { mutate: false }) : providerDays.length > 0 ? providerDays : appleDays;
         forecastDaily = {
             ...forecastDaily,
             metadata: { ...forecastDaily?.metadata, ...newForecastDaily.metadata },
-            days: Weather.mergeForecast(forecastDaily?.days, newForecastDaily?.days, { mutate: false }),
+            days: mergeRestOfDayForecast(days, providerDays),
         };
         forecastDaily.metadata.providerLogo ||= providerNameToLogo(forecastDaily.metadata.providerName);
     }
@@ -929,11 +999,14 @@ async function InjectForecastHourly(forecastHourly, Settings, enviroments) {
             break;
         }
     }
-    if (newForecastHourly?.metadata) {
+    if (newForecastHourly?.metadata && newForecastHourly.metadata.temporarilyUnavailable !== true) {
+        // 苹果 hours 为空数组/缺失时直接使用第三方 hours，否则按 forecastStart 合并。
+        const appleHours = forecastHourly?.hours;
+        const providerHours = Array.isArray(newForecastHourly?.hours) ? newForecastHourly.hours : [];
         forecastHourly = {
             ...forecastHourly,
             metadata: { ...forecastHourly?.metadata, ...newForecastHourly.metadata },
-            hours: Weather.mergeForecast(forecastHourly?.hours, newForecastHourly?.hours, { mutate: false }),
+            hours: Array.isArray(appleHours) && appleHours.length > 0 ? Weather.mergeForecast(appleHours, providerHours, { mutate: false }) : providerHours.length > 0 ? providerHours : appleHours,
         };
         forecastHourly.metadata.providerLogo ||= providerNameToLogo(forecastHourly.metadata.providerName);
     }
@@ -976,7 +1049,7 @@ async function InjectForecastNextHour(forecastNextHour, Settings, enviroments) {
             break;
         }
     }
-    if (newForecastNextHour?.metadata) {
+    if (newForecastNextHour?.metadata && newForecastNextHour.metadata.temporarilyUnavailable !== true) {
         newForecastNextHour.metadata = { ...forecastNextHour?.metadata, ...newForecastNextHour.metadata };
         forecastNextHour = { ...forecastNextHour, ...newForecastNextHour };
         forecastNextHour.metadata.providerLogo ||= providerNameToLogo(forecastNextHour.metadata.providerName);
@@ -1018,7 +1091,7 @@ async function InjectWeatherAlerts(weatherAlerts, Settings, enviroments) {
             break;
         }
     }
-    if (newWeatherAlerts?.metadata) {
+    if (newWeatherAlerts?.metadata && newWeatherAlerts.metadata.temporarilyUnavailable !== true) {
         weatherAlerts.metadata = { ...weatherAlerts?.metadata, ...newWeatherAlerts.metadata };
         weatherAlerts.detailsUrl = newWeatherAlerts.detailsUrl ?? weatherAlerts.detailsUrl;
         weatherAlerts.alerts = WeatherAlerts.mergeAlerts(weatherAlerts?.alerts, newWeatherAlerts?.alerts);
@@ -1088,6 +1161,11 @@ async function InjectAirQuality(airQuality, Settings, Caches, enviroments) {
     };
     // 展开后显式删除透传进来的 providerLogo（苹果原厂元数据可能自带第三方图标链接）
     delete airQuality.metadata.providerLogo;
+    // 苹果无 airQuality、污染物注入成功但指数注入失败时，输出缺 scale/index/categoryIndex，
+    // 不得标记可用；苹果原版指数仍可用时（指数注入失败但原版保留）不强制不可用。
+    const indexUnavailable = !injectedIndex?.metadata || injectedIndex.metadata.temporarilyUnavailable === true;
+    const hasUsableIndex = Number.isFinite(airQuality.index) && typeof airQuality.scale === "string" && airQuality.scale !== "" && Number.isFinite(airQuality.categoryIndex);
+    if (indexUnavailable && !hasUsableIndex) airQuality.metadata.temporarilyUnavailable = true;
     if (Console.logLevel === "DEBUG" || Console.logLevel === "ALL") Console.debug(`airQuality: ${JSON.stringify(airQuality, null, 2)}`);
     return airQuality;
 }
@@ -1274,8 +1352,9 @@ async function InjectComparison(airQuality, currentIndexProvider, Settings, Cach
         });
 
         if (!yesterdayQWeather.metadata.temporarilyUnavailable) {
-            const airQualityFromPollutants = pollutantsToAirQuality(yesterdayQWeather);
-            const yesterdayAirQuality = pollutantsToAirQuality
+            // IndexProvider 为 QWeather 时不传 pollutantsToAirQuality，必须先判类型再调用。
+            const airQualityFromPollutants = typeof pollutantsToAirQuality === "function" ? pollutantsToAirQuality(yesterdayQWeather) : undefined;
+            const yesterdayAirQuality = airQualityFromPollutants
                 ? {
                       ...airQualityFromPollutants,
                       metadata: {
@@ -1300,7 +1379,8 @@ async function InjectComparison(airQuality, currentIndexProvider, Settings, Cach
                 Console.info("✅ qweatherComparison");
                 return comparisonAirQuality;
             } else {
-                const qweatherCurrent = await enviroments.qWeather.CurrentAirQuality(locationInfo);
+                // CurrentAirQuality 签名为 (forcePrimaryPollutant = true)，locationInfo 仅供 YesterdayAirQuality 使用，不得错位传入。
+                const qweatherCurrent = await enviroments.qWeather.CurrentAirQuality(Settings?.AirQuality?.Current?.Index?.ForceCNPrimaryPollutants ?? true);
                 if (!qweatherCurrent.metadata.temporarilyUnavailable) {
                     Console.debug(`qweatherCurrent?.index: ${qweatherCurrent?.index}`);
 

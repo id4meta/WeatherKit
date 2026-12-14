@@ -462,6 +462,11 @@ export default class AirQuality {
             return -1;
         }
 
+        if (!Number.isFinite(pollutant?.amount)) {
+            Console.error("PollutantsToIndexes", `${pollutantType}的含量无效（非有限数值）：${pollutant?.amount}`);
+            return -1;
+        }
+
         const { add, subtract, multiply, divide } = SimplePrecisionMath;
 
         Console.debug(`${pollutantType}: ${pollutant.amount} ${friendlyUnits[pollutant.units] ?? pollutant.units}`);
@@ -478,17 +483,24 @@ export default class AirQuality {
             Console.warn("PollutantsToIndexes", "注意身体！");
         }
 
-        const { indexes, amounts } = isOverRange
+        const matchedRange = isOverRange
             ? pollutantScale.ranges.max
             : pollutantScale.ranges.value.find(({ amounts }) => {
                   const [minAmount, maxAmount] = amounts;
                   return AirQuality.#CeilByPrecision(pollutant.amount, minAmount) >= minAmount && AirQuality.#CeilByPrecision(pollutant.amount, maxAmount) <= maxAmount;
               });
+        if (!matchedRange) {
+            Console.error("PollutantsToIndexes", `${pollutantType}未命中任何浓度区间：${pollutant.amount}`);
+            return -1;
+        }
+        const { indexes, amounts } = matchedRange;
         if (Console.logLevel === "DEBUG" || Console.logLevel === "ALL") Console.debug(`indexes: ${JSON.stringify(indexes)}`, `amounts: ${JSON.stringify(amounts)}`);
 
         const [minIndex, maxIndex] = indexes;
         const [minAmount, maxAmount] = amounts;
-        const index = add(multiply(divide(subtract(maxIndex, minIndex), subtract(maxAmount, minAmount)), subtract(pollutant.amount, minAmount)), pollutant.amount > maxAmount ? maxIndex : minIndex);
+        const slope = divide(subtract(maxIndex, minIndex), subtract(maxAmount, minAmount));
+        // 爆表外推以 maxAmount/maxIndex 为基准，避免误加整段区间高度造成跳变。
+        const index = isOverRange ? add(multiply(slope, subtract(pollutant.amount, maxAmount)), maxIndex) : add(multiply(slope, subtract(pollutant.amount, minAmount)), minIndex);
         return index;
     }
 
@@ -615,10 +627,7 @@ export default class AirQuality {
             return { metadata: { providerName: "iRingo", temporarilyUnavailable: true } };
         }
 
-        let newPollutants = [];
-        if (stpConversionFactors) {
-            newPollutants = AirQuality.ConvertUnits(pollutants, stpConversionFactors, scale.pollutants);
-        }
+        let newPollutants = stpConversionFactors ? AirQuality.ConvertUnits(pollutants, stpConversionFactors, scale.pollutants) : pollutants;
 
         newPollutants = AirQuality.#PollutantsToIndexes(newPollutants, scale.pollutants);
         if (Console.logLevel === "DEBUG" || Console.logLevel === "ALL") Console.debug("PollutantsToAirQuality", `convertedPollutants: ${JSON.stringify(newPollutants)}`);
@@ -2249,6 +2258,10 @@ export default class AirQuality {
         Console.info("☑️ ConvertUnit");
         const friendlyUnits = AirQuality.Config.Units.Friendly;
         Console.info(`Convert ${amount} from ${friendlyUnits[from]} with ${fromStpConversionFactor} to ${friendlyUnits[to]} with ${toStpConversionFactor}`);
+        if (!Number.isFinite(amount)) {
+            Console.error("ConvertUnit", `Amount ${amount} is not finite`);
+            return -1;
+        }
         if (amount < 0) {
             Console.error("ConvertUnit", `Amount ${amount} < 0`);
             return -1;
