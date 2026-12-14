@@ -772,6 +772,8 @@ export default class QWeather {
                     const timeStamp = (Date.now() / 1000) | 0;
                     const rawPrecip = Number.parseFloat(body?.now?.precip);
                     const precipitationIntensity = Number.isFinite(rawPrecip) && rawPrecip >= 0 ? rawPrecip : 0;
+                    const weatherCodeField = Weather.ConvertWeatherCodeField(body?.now?.text);
+                    const precipitationPhase = ForecastNextHour.NormalizePrecipitationType(weatherCodeField?.conditionCode ?? body?.now?.text);
                     currentWeather = {
                         metadata: {
                             attributionUrl: body?.fxLink,
@@ -787,10 +789,10 @@ export default class QWeather {
                             sourceType: "STATION",
                         },
                         cloudCover: Number.parseInt(body?.now?.cloud, 10),
-                        ...Weather.ConvertWeatherCodeField(body?.now?.text),
+                        ...weatherCodeField,
                         humidity: Number.parseInt(body?.now?.humidity, 10),
                         precipitationIntensity,
-                        perceivedPrecipitationIntensity: ForecastNextHour.ConvertPrecipitationIntensity(precipitationIntensity, "mmph"),
+                        perceivedPrecipitationIntensity: ForecastNextHour.ConvertPrecipitationIntensity(precipitationIntensity, "mmph", precipitationPhase),
                         pressure: Number.parseFloat(body?.now?.pressure),
                         temperature: Number.parseFloat(body?.now?.temp),
                         temperatureApparent: Number.parseFloat(body?.now?.feelsLike),
@@ -953,6 +955,7 @@ export default class QWeather {
                                     perceivedPrecipitationIntensity: 0,
                                     precipitationChance: 0,
                                     precipitationIntensity: Number.parseFloat(minutely.precip) * 12,
+                                    precipitationType: minutely.type,
                                     startTime: new Date(minutely.fxTime) / 1000,
                                 };
                                 let minutes = [{ ...minute }, { ...minute }, { ...minute }, { ...minute }, { ...minute }];

@@ -185,6 +185,18 @@ export default class ForecastNextHour {
         return ForecastNextHour.ResolvePrecipitationType(sentence, context);
     }
 
+    // 相态归一化：把 skycon / conditionCode / 和风 type / 中文文案统一到
+    // RAIN / SNOW / SLEET / HAIL 四类，供分相态雨强曲线选取乘数与归零下限。
+    // 顺序要点：雨夹雪/冻雨先于雪判定，避免含「雪」被误判 SNOW。
+    static NormalizePrecipitationType(rawType) {
+        const normalized = String(rawType ?? "").trim().toUpperCase();
+        if (!normalized) return "RAIN";
+        if (normalized.includes("雨夹雪") || normalized.includes("冻雨") || normalized.includes("SLEET") || normalized.includes("FREEZING") || normalized === "MIXED" || normalized === "POSSIBLE_MIXED") return "SLEET";
+        if (normalized.includes("冰雹") || normalized.includes("HAIL")) return "HAIL";
+        if (normalized.includes("雪") || normalized.includes("SNOW") || normalized.includes("FLURR") || normalized.includes("BLIZZARD")) return "SNOW";
+        return "RAIN";
+    }
+
     static Minute(minutes = [], description = "", units = "mmph", context = {}) {
         Console.info("☑️ Minute");
         let precipitationType = ForecastNextHour.ResolvePrecipitationType(description, context);
@@ -198,13 +210,15 @@ export default class ForecastNextHour {
         // refer: https://docs.caiyunapp.com/weather-api/v2/v2.6/tables/precip.html
 
         minutes = minutes.map((minute, i) => {
-            // 根据precipitationIntensity来猜测生成perceivedPrecipitationIntensity
+            // 单分钟相态（和风 minutely.type）优先于整段判定；无则用三级判定结果。
+            const minutePhase = minute.precipitationType ? ForecastNextHour.NormalizePrecipitationType(minute.precipitationType) : precipitationType;
+            // 根据precipitationIntensity与相态来猜测生成perceivedPrecipitationIntensity
             minute.precipitationIntensity = Math.trunc(minute.precipitationIntensity * 1000000) / 1000000;
-            minute.perceivedPrecipitationIntensity = ForecastNextHour.ConvertPrecipitationIntensity(minute.precipitationIntensity, units);
+            minute.perceivedPrecipitationIntensity = ForecastNextHour.ConvertPrecipitationIntensity(minute.precipitationIntensity, units, minutePhase);
             // 然后根据perceivedPrecipitationIntensity和precipitationChance来猜测生成condition和summaryCondition
             if (minute.perceivedPrecipitationIntensity > 2) {
                 // 大雨，强烈感知
-                switch (precipitationType) {
+                switch (minutePhase) {
                     case "RAIN":
                         minute.condition = "HEAVY_RAIN";
                         break;
@@ -212,15 +226,15 @@ export default class ForecastNextHour {
                         minute.condition = "HEAVY_SNOW";
                         break;
                     default:
-                        minute.condition = precipitationType;
+                        minute.condition = minutePhase;
                         break;
                 }
 
-                minute.summaryCondition = precipitationType;
+                minute.summaryCondition = minutePhase;
                 minute.clear = false;
             } else if (minute.perceivedPrecipitationIntensity > 1) {
                 // 中雨，明显感知
-                switch (precipitationType) {
+                switch (minutePhase) {
                     case "RAIN":
                         minute.condition = "RAIN";
                         break;
@@ -228,16 +242,16 @@ export default class ForecastNextHour {
                         minute.condition = "SNOW";
                         break;
                     default:
-                        minute.condition = precipitationType;
+                        minute.condition = minutePhase;
                         break;
                 }
-                minute.summaryCondition = precipitationType;
+                minute.summaryCondition = minutePhase;
                 minute.clear = false;
             } else if (minute.perceivedPrecipitationIntensity >= 0.1) {
                 // ❓ perceivedPrecipitationIntensity 小于 0.1, 苹果天气显示为无降水；
                 // 边界值 0.1 已属可见轻雨（LIGHT 段下限即 0.1），须落入 DRIZZLE 而非隐藏。
                 // 小雨，可以感知到
-                switch (precipitationType) {
+                switch (minutePhase) {
                     case "RAIN":
                         minute.condition = "DRIZZLE";
                         break;
@@ -245,14 +259,14 @@ export default class ForecastNextHour {
                         minute.condition = "FLURRIES";
                         break;
                     default:
-                        minute.condition = precipitationType;
+                        minute.condition = minutePhase;
                         break;
                 }
-                minute.summaryCondition = precipitationType;
+                minute.summaryCondition = minutePhase;
                 minute.clear = false;
             } else if (minute.perceivedPrecipitationIntensity > 0) {
                 // 可能降水
-                switch (precipitationType) {
+                switch (minutePhase) {
                     case "RAIN":
                         minute.condition = "POSSIBLE_DRIZZLE";
                         break;
@@ -260,16 +274,17 @@ export default class ForecastNextHour {
                         minute.condition = "POSSIBLE_FLURRIES";
                         break;
                     default:
-                        minute.condition = `POSSIBLE_${precipitationType}`;
+                        minute.condition = `POSSIBLE_${minutePhase}`;
                         break;
                 }
-                minute.summaryCondition = precipitationType;
+                minute.summaryCondition = minutePhase;
                 minute.clear = false;
             } else {
                 minute.condition = "CLEAR";
                 minute.summaryCondition = "CLEAR";
                 minute.clear = true;
             }
+            delete minute.precipitationType;
             //Console.debug(`minutes[${i}]`, JSON.stringify(minute, null, 2));
             return minute;
         });
@@ -469,7 +484,7 @@ export default class ForecastNextHour {
         return safeConditions;
     }
 
-    static ConvertPrecipitationIntensity(precipitationIntensity, units = "mmph") {
+    static ConvertPrecipitationIntensity(precipitationIntensity, units = "mmph", precipitationType = "RAIN") {
         //Console.info("☑️ ConvertPrecipitationIntensity");
         //Console.debug(`precipitationIntensity: ${precipitationIntensity}`, `units: ${units}`);
         // 入口防 NaN/负值/无穷大，未知 units 回退 mmph 口径，避免 Range 为 undefined 抛错。
@@ -478,12 +493,27 @@ export default class ForecastNextHour {
         const Range = ForecastNextHour.#Configs.Precipitation.Range[effectiveUnits];
         let perceivedPrecipitationIntensity = 0;
 
-        if (precipitationIntensity > Range.NO[0] && precipitationIntensity < Range.NO[1]) {
+        if (effectiveUnits !== "mmph" && precipitationIntensity > Range.NO[0] && precipitationIntensity < Range.NO[1]) {
             // 轻微降水，可能感知不到
             perceivedPrecipitationIntensity = 0; // 轻微降水通常感知不到
-        } else if (effectiveUnits === "mmph" && precipitationIntensity >= Range.NO[1]) {
-            const raw = 3 * (1 - Math.exp(-0.17117 * (precipitationIntensity ** 0.74272)));
-            perceivedPrecipitationIntensity = Math.min(3, Math.max(0.1, raw));
+        } else if (effectiveUnits === "mmph") {
+            // 苹果原厂曲线（2026-12-15 散点抓包反演，用户选纯对齐原厂）：
+            // RAIN 82 点 Weibull a=0.42809063、b=0.51650744，maxerr 0.000487；
+            // SNOW/SLEET/HAIL 以等效乘数 k 放大强度后共用同一核，归零下限分相态。
+            // 不引入 precipitationChance 门控（彩云概率为粗粒度桶，会误杀阵雨）。
+            const PHASE_CURVE = {
+                RAIN: { multiplier: 1.0, minThreshold: 0.08 },
+                SNOW: { multiplier: 3.35, minThreshold: 0.03 },
+                SLEET: { multiplier: 1.75, minThreshold: 0.05 },
+                HAIL: { multiplier: 1.5, minThreshold: 0.05 },
+            };
+            const { multiplier, minThreshold } = PHASE_CURVE[ForecastNextHour.NormalizePrecipitationType(precipitationType)];
+            if (precipitationIntensity >= minThreshold) {
+                const raw = 3 * (1 - Math.exp(-0.42809063 * ((precipitationIntensity * multiplier) ** 0.51650744)));
+                // 原厂量化为三位小数四舍五入。
+                return Math.round(Math.min(3, Math.max(0.1, raw)) * 1000) / 1000;
+            }
+            return 0;
         } else if (precipitationIntensity >= Range.LIGHT[0] && precipitationIntensity <= Range.LIGHT[1]) {
             // LIGHT 下限含边界：radar=0.031 / precipitation=0.01 恰等于 NO 上限，
             // 用 > 会漏档落回 0；>= 时 lightProgress=0，感知强度取可见下限 0.1。

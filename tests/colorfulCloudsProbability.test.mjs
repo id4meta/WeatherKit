@@ -184,14 +184,14 @@ function realtimeResponse(intensity) {
     };
 }
 
-test("CurrentWeather converts a 15.0 mm/h local intensity to the Weibull perceived scale", async () => {
+test("CurrentWeather converts a 15.0 mm/h local intensity to the Apple native Weibull perceived scale", async () => {
     const originalFetch = globalThis.fetch;
     globalThis.fetch = async () => new Response(JSON.stringify(realtimeResponse(15.0)));
     try {
         const colorfulClouds = new ColorfulClouds({ country: "CN", language: "zh-CN", latitude: "22.54", longitude: "114.06" }, "test-token");
         const result = await colorfulClouds.CurrentWeather();
         assert.equal(result.precipitationIntensity, 15);
-        assert.ok(result.perceivedPrecipitationIntensity > 2.1 && result.perceivedPrecipitationIntensity < 2.25, `perceivedPrecipitationIntensity must be a Weibull value in (2.1, 2.25), got ${result.perceivedPrecipitationIntensity}`);
+        assert.equal(result.perceivedPrecipitationIntensity, 2.47);
         assert.notEqual(result.perceivedPrecipitationIntensity, 15);
     } finally {
         globalThis.fetch = originalFetch;

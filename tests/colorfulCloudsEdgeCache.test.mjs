@@ -890,7 +890,7 @@ test("CurrentWeather self-calibrates conditionCode from local intensity when sky
     const originalCaches = globalThis.caches;
     globalThis.caches = undefined;
     try {
-        for (const [temperature, expected] of [[10, "DRIZZLE"], [0, "FLURRIES"]]) {
+        for (const [temperature, expected] of [[10, "DRIZZLE"], [0, "SNOW"]]) {
             const body = realtimeResponse(temperature, 0.5);
             body.result.realtime.skycon = "CLOUDY";
             globalThis.fetch = async () => new Response(JSON.stringify(body));

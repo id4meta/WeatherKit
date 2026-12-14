@@ -163,7 +163,7 @@ test("ConvertPrecipitationIntensity 防 NaN/负值/无穷大/未知 units", () =
 test("ConvertPrecipitationIntensity LIGHT 边界含下限", () => {
     assert.equal(ForecastNextHour.ConvertPrecipitationIntensity(0.031, "radar"), 0.1);
     assert.equal(ForecastNextHour.ConvertPrecipitationIntensity(0.01, "precipitation"), 0.1);
-    assert.equal(ForecastNextHour.ConvertPrecipitationIntensity(0.08, "mmph"), 0.1);
+    assert.equal(ForecastNextHour.ConvertPrecipitationIntensity(0.08, "mmph"), 0.329);
     assert.equal(ForecastNextHour.ConvertPrecipitationIntensity(0.03, "radar"), 0);
 });
 

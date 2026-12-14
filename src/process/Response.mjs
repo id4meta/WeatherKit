@@ -628,7 +628,8 @@ export function syncCurrentConditionWithNextHour(currentWeather, forecastNextHou
     const summaries = Array.isArray(forecastNextHour.summary) ? forecastNextHour.summary : [];
 
     // 按当前 readTime 定位客户端正在展示的「现在」分钟与摘要段，而非死板读可能已过期 1–2 分钟的 minutes[0]
-    const readTime = Number(currentWeather?.metadata?.readTime ?? forecastNextHour?.metadata?.readTime);
+    const rawReadTime = Number(currentWeather?.metadata?.readTime ?? forecastNextHour?.metadata?.readTime);
+    const readTime = Number.isFinite(rawReadTime) && rawReadTime > 0 ? rawReadTime : Math.floor(Date.now() / 1000);
     const forecastStart = Number(forecastNextHour?.forecastStart ?? minutes[0]?.startTime);
     let activeIndex = 0;
     if (minutes.length > 0 && Number.isFinite(readTime) && Number.isFinite(forecastStart) && readTime > forecastStart) {
@@ -688,8 +689,9 @@ export function syncCurrentConditionWithNextHour(currentWeather, forecastNextHou
             return LEGAL_CURRENT_MAP[raw] ?? raw;
         }
         if (hasPerceived) {
-            const isSnow = summaryConditions.includes("SNOW") || summaryConditions.includes("FLURRIES") || summaryConditions.includes("HEAVY_SNOW");
-            const isSleet = summaryConditions.includes("SLEET") || summaryConditions.includes("HAIL");
+            const phaseTokens = [...summaryConditions, activeSummary?.maxCondition].filter(Boolean);
+            const isSnow = phaseTokens.some(token => ["SNOW", "FLURRIES", "HEAVY_SNOW", "POSSIBLE_FLURRIES", "POSSIBLE_SNOW", "BLIZZARD"].includes(token));
+            const isSleet = phaseTokens.some(token => ["SLEET", "POSSIBLE_SLEET", "HAIL", "POSSIBLE_HAIL", "MIXED", "FREEZING_RAIN"].includes(token));
             if (isSleet) return "FREEZING_DRIZZLE";
             if (activePerceived > 2) return isSnow ? "HEAVY_SNOW" : "HEAVY_RAIN";
             if (activePerceived > 1) return isSnow ? "SNOW" : "RAIN";
@@ -831,7 +833,7 @@ export function resolveCountryForResponse(url, parameters) {
 
 const APPLE_ATTRIBUTION_URL = "https://developer.apple.com/weatherkit/data-source-attribution/";
 const THIRD_PARTY_ATTRIBUTION_PATTERN = /qweather\.com|caiyunapp\.com/i;
-const NO_RAIN_CONDITIONS = new Set(["CLEAR", "MOSTLY_CLEAR", "PARTLY_CLOUDY", "MOSTLY_CLOUDY", "CLOUDY", "HAZE", "FOGGY", "WINDY", "BREEZY"]);
+const NO_RAIN_CONDITIONS = new Set(["CLEAR", "MOSTLY_CLEAR", "PARTLY_CLOUDY", "MOSTLY_CLOUDY", "CLOUDY", "HAZE", "FOGGY", "WINDY", "BREEZY", "SMOKY", "BLOWING_DUST", "DUST", "HOT", "FRIGID"]);
 const PRECIP_SUMMARY_CONDITIONS = new Set([
     "RAIN",
     "DRIZZLE",
@@ -845,6 +847,11 @@ const PRECIP_SUMMARY_CONDITIONS = new Set([
     "POSSIBLE_FLURRIES",
     "SLEET",
     "POSSIBLE_SLEET",
+    "FREEZING_RAIN",
+    "BLIZZARD",
+    "MIXED",
+    "HAIL",
+    "POSSIBLE_HAIL",
 ]);
 const PRECIP_PHASE_GROUP = {
     DRIZZLE: "RAIN",

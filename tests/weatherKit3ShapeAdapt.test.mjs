@@ -530,3 +530,68 @@ test("syncCurrentConditionWithNextHour does not zero intensity when the active m
     assert.equal(storm.precipitationIntensity, 12);
     assert.equal(storm.perceivedPrecipitationIntensity, 2.4);
 });
+
+test("syncCurrentConditionWithNextHour aligns to the active minute when forecastStart lags readTime", () => {
+    const base = 1765700000;
+    const currentWeather = {
+        metadata: { readTime: base + 125 },
+        conditionCode: ["CLOUDY"],
+        precipitationIntensity: 0,
+        perceivedPrecipitationIntensity: 0,
+    };
+    const forecastNextHour = {
+        forecastStart: base,
+        minutes: [
+            { startTime: base, precipitationIntensity: 0, perceivedPrecipitationIntensity: 0, condition: "CLEAR" },
+            { startTime: base + 60, precipitationIntensity: 0, perceivedPrecipitationIntensity: 0, condition: "CLEAR" },
+            { startTime: base + 120, precipitationIntensity: 0.45, perceivedPrecipitationIntensity: 0.74, condition: "DRIZZLE" },
+        ],
+        summary: [
+            { startTime: base, endTime: base + 120, clear: true, condition: ["CLEAR"], maxCondition: "CLEAR" },
+            { startTime: base + 120, clear: false, condition: ["RAIN"], maxCondition: "DRIZZLE" },
+        ],
+    };
+    assert.equal(syncCurrentConditionWithNextHour(currentWeather, forecastNextHour), true);
+    assert.deepEqual(currentWeather.conditionCode, ["DRIZZLE"]);
+    assert.equal(currentWeather.precipitationIntensity, 0.45);
+    assert.equal(currentWeather.perceivedPrecipitationIntensity, 0.74);
+});
+
+test("syncCurrentConditionWithNextHour falls back to SNOW/HEAVY_SNOW when minute.condition is absent", () => {
+    const currentWeather = { conditionCode: ["CLOUDY"] };
+    const snowing = {
+        minutes: [{ precipitationIntensity: 0.6, perceivedPrecipitationIntensity: 1.38 }],
+        summary: [{ clear: false, condition: ["SNOW"], maxCondition: "SNOW" }],
+    };
+    assert.equal(syncCurrentConditionWithNextHour(currentWeather, snowing), true);
+    assert.deepEqual(currentWeather.conditionCode, ["SNOW"]);
+
+    const heavySnowCurrent = { conditionCode: "SMOKY" };
+    const heavySnow = {
+        minutes: [{ precipitationIntensity: 2.2, perceivedPrecipitationIntensity: 2.11 }],
+        summary: [{ clear: false, condition: ["SNOW"], maxCondition: "HEAVY_SNOW" }],
+    };
+    assert.equal(syncCurrentConditionWithNextHour(heavySnowCurrent, heavySnow), true);
+    assert.equal(heavySnowCurrent.conditionCode, "HEAVY_SNOW");
+});
+
+test("syncCurrentConditionWithNextHour keeps CLOUDY when rain only starts in future minutes", () => {
+    const base = 1765700000;
+    const currentWeather = {
+        metadata: { readTime: base + 10 },
+        conditionCode: ["CLOUDY"],
+    };
+    const futureRain = {
+        forecastStart: base,
+        minutes: [
+            { startTime: base, precipitationIntensity: 0, perceivedPrecipitationIntensity: 0, condition: "CLEAR" },
+            { startTime: base + 60, precipitationIntensity: 0.5, perceivedPrecipitationIntensity: 0.78, condition: "DRIZZLE" },
+        ],
+        summary: [
+            { startTime: base, endTime: base + 60, clear: true, condition: ["CLEAR"], maxCondition: "CLEAR" },
+            { startTime: base + 60, clear: false, condition: ["RAIN"], maxCondition: "DRIZZLE" },
+        ],
+    };
+    assert.equal(syncCurrentConditionWithNextHour(currentWeather, futureRain), false);
+    assert.deepEqual(currentWeather.conditionCode, ["CLOUDY"]);
+});
