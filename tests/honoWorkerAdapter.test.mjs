@@ -39,9 +39,3 @@ test("cleanupResponseHeaders removes hop-by-hop headers regardless of casing", (
     });
     assert.deepEqual(cleaned, { "Content-Type": "application/json", "X-Custom": "keep" });
 });
-
-test("routeRewrite maps pages.dev api/ rest path to weatherkit.apple.com", () => {
-    const url = HonoWorkerAdapter.routeRewrite(new URL("https://demo.pages.dev/api/v3/weather/zh-CN/29.37/113.13"), "api/v3/weather/zh-CN/29.37/113.13");
-    assert.equal(url.hostname, "weatherkit.apple.com");
-    assert.equal(url.pathname, "/api/v3/weather/zh-CN/29.37/113.13");
-});

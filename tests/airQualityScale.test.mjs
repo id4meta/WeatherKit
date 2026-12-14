@@ -156,3 +156,38 @@ test("air-quality comparison rejects unavailable category sentinels", () => {
         assert.equal(AirQuality.CompareCategoryIndexes(...pair), UNKNOWN, JSON.stringify(pair));
     }
 });
+
+test("QWeather YesterdayAirQuality matches the CN hour by pubTime, not array index", async () => {
+    const cnHour = new Date(Date.now() + 8 * 3600 * 1000).getUTCHours();
+    const otherHour = (cnHour + 5) % 24;
+    const pad = n => String(n).padStart(2, "0");
+    // 故意把匹配小时放在下标 0（与 cnHour 不一致时下标法会取错），
+    // 另一条放后面；按 pubTime 东八区小时精确匹配应取 aqi 88。
+    const airHourly = [
+        { pubTime: `2026-12-14T${pad(cnHour)}:00+08:00`, aqi: "88", level: "2", primary: "pm25", pm25: "60" },
+        { pubTime: `2026-12-14T${pad(otherHour)}:00+08:00`, aqi: "30", level: "1", primary: "pm10", pm10: "20" },
+    ];
+    globalThis.$httpClient = {
+        get(request, callback) {
+            callback(null, { headers: {}, status: 200 }, JSON.stringify({ code: "200", fxLink: "https://www.qweather.com/", airHourly }));
+        },
+    };
+    const provider = new QWeather({ country: "CN", language: "zh-Hans", latitude: 39.9, longitude: 116.4, version: "v2" }, "test-token", "abc.qweatherapi.com");
+    const result = await provider.YesterdayAirQuality({ id: "101010100", iso: "CN" });
+    assert.equal(result.index, 88);
+    assert.equal(result.categoryIndex, 2);
+
+    // 有 pubTime 但无匹配小时：返回失败态，不静默回退 airHourly[0]
+    globalThis.$httpClient = {
+        get(request, callback) {
+            callback(
+                null,
+                { headers: {}, status: 200 },
+                JSON.stringify({ code: "200", fxLink: "https://www.qweather.com/", airHourly: [airHourly[1]] }),
+            );
+        },
+    };
+    const missing = await provider.YesterdayAirQuality({ id: "101010100", iso: "CN" });
+    assert.equal(missing.categoryIndex, -1);
+    assert.deepEqual(missing.pollutants, []);
+});

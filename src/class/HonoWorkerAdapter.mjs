@@ -71,15 +71,7 @@ export default class HonoWorkerAdapter {
             default:
             case url.hostname.endsWith(".pages.dev"):
             case url.hostname.endsWith(".workers.dev"): {
-                const normalizedRest = `${restPath}`.replace(/^\/+/, "");
-                if (normalizedRest.startsWith("api/")) {
-                    url.protocol = "https:";
-                    url.hostname = "weatherkit.apple.com";
-                    url.port = "443";
-                    url.pathname = `/${normalizedRest}`;
-                    break;
-                }
-                const [host, ...path] = normalizedRest.split("/");
+                const [host, ...path] = `${restPath}`.split("/");
                 if (!host) break;
                 url.protocol = "https:";
                 url.hostname = host;

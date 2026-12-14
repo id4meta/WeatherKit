@@ -11,9 +11,7 @@ export async function onRequest(context) {
 
   // 苹果天气预警详情页用内置 Safari WebView 打开 /api/v1/weatherAlerts：
   // 该请求不带天气 App 的 UA，改为校验 AppleWebKit + weatherkit.apple.com 来源头。
-  const isAlertsPage =
-    url.pathname === "/api/v1/weatherAlerts" ||
-    url.pathname === "/weatherkit.apple.com/api/v1/weatherAlerts";
+  const isAlertsPage = url.pathname === "/api/v1/weatherAlerts";
   const origin = context.request.headers.get("origin") || "";
   const referer = context.request.headers.get("referer") || "";
   const alertsOriginOk = (value) => value === ALERTS_ORIGIN || value.startsWith(`${ALERTS_ORIGIN}/`);

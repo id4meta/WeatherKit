@@ -685,7 +685,7 @@ export default class QWeather {
                 case "200": {
                     const timeStamp = (Date.now() / 1000) | 0;
                     const rawPrecip = Number.parseFloat(body?.now?.precip);
-                    const precipitationIntensity = Number.isFinite(rawPrecip) ? rawPrecip : 0;
+                    const precipitationIntensity = Number.isFinite(rawPrecip) && rawPrecip >= 0 ? rawPrecip : 0;
                     currentWeather = {
                         metadata: {
                             attributionUrl: body?.fxLink,
@@ -1023,18 +1023,19 @@ export default class QWeather {
                     forecastDaily = {
                         metadata: metadata,
                         days: body?.daily?.map(daily => {
-                            const timeStamp = Math.trunc(Date.parse(`${daily?.fxDate}T00:00:00${tzOffset}`) / 1000);
+                            const parsedMs = Date.parse(`${daily?.fxDate}T00:00:00${tzOffset}`);
+                            const timeStamp = Number.isFinite(parsedMs) ? Math.trunc(parsedMs / 1000) : undefined;
                             return {
                                 forecastStart: timeStamp,
-                                forecastEnd: timeStamp + 24 * 3600, // 24 hours
+                                forecastEnd: timeStamp === undefined ? undefined : timeStamp + 24 * 3600, // 24 hours
                                 // conditionCode: Weather.ConvertWeatherCode(daily?.textDay), // Not given (用白天数据代替)
                                 // humidity 用一整天的数据代替
                                 // humidityMax: daily?.humidity, // Not Accurate
                                 // humidityMin: daily?.humidity, // Not Accurate
                                 maxUvIndex: Number.parseInt(daily?.uvIndex, 10),
                                 moonPhase: Weather.ConvertMoonPhase(daily?.moonPhase),
-                                moonrise: this.#ConvertTimeStamp(daily?.fxDate, daily?.moonrise),
-                                moonset: this.#ConvertTimeStamp(daily?.fxDate, daily?.moonset),
+                                moonrise: this.#ConvertTimeStamp(daily?.fxDate, daily?.moonrise, tzOffset),
+                                moonset: this.#ConvertTimeStamp(daily?.fxDate, daily?.moonset, tzOffset),
                                 // QWeather does not provide WeatherKit's paired by-type totals.
                                 // Keep Apple's scalar/by-type amount pair atomic during the merge.
                                 // precipitationAmountByType: [], // Not given
@@ -1043,11 +1044,11 @@ export default class QWeather {
                                 // snowfallAmount: 0, // Not given
                                 // solarMidnight: 0, // Not given
                                 // solarNoon: 0, // Not given
-                                sunrise: this.#ConvertTimeStamp(daily?.fxDate, daily?.sunrise),
+                                sunrise: this.#ConvertTimeStamp(daily?.fxDate, daily?.sunrise, tzOffset),
                                 // sunriseAstronomical: 0, // Not given
                                 // sunriseCivil: 0, // Not given
                                 // sunriseNautical: 0, // Not given
-                                sunset: this.#ConvertTimeStamp(daily?.fxDate, daily?.sunset),
+                                sunset: this.#ConvertTimeStamp(daily?.fxDate, daily?.sunset, tzOffset),
                                 // sunsetAstronomical: 0, // Not given
                                 // sunsetCivil: 0, // Not given
                                 // sunsetNautical: 0, // Not given
@@ -1061,8 +1062,8 @@ export default class QWeather {
                                 windSpeedAvg: (Number.parseFloat(daily?.windSpeedDay) * 7 + Number.parseFloat(daily?.windSpeedNight) * 17) / 24, // 加权平均：白天7小时，晚上17小时
                                 // windSpeedMax: 0, // Not given
                                 daytimeForecast: {
-                                    forecastStart: timeStamp + 7 * 3600, // 7 hours
-                                    forecastEnd: timeStamp + 7 * 3600 + 12 * 3600, // 7 + 12 hours
+                                    forecastStart: timeStamp === undefined ? undefined : timeStamp + 7 * 3600, // 7 hours
+                                    forecastEnd: timeStamp === undefined ? undefined : timeStamp + 7 * 3600 + 12 * 3600, // 7 + 12 hours
                                     // cloudCover: 0, // Not given
                                     // cloudCoverHighAltPct: 0, // Not given
                                     // cloudCoverLowAltPct: 0, // Not given
@@ -1087,8 +1088,8 @@ export default class QWeather {
                                     // windSpeedMax: 0, // Not given
                                 },
                                 overnightForecast: {
-                                    forecastStart: timeStamp + 19 * 3600, // 19 hours
-                                    forecastEnd: timeStamp + 19 * 3600 + 12 * 3600, // 19 + 12 hours
+                                    forecastStart: timeStamp === undefined ? undefined : timeStamp + 19 * 3600, // 19 hours
+                                    forecastEnd: timeStamp === undefined ? undefined : timeStamp + 19 * 3600 + 12 * 3600, // 19 + 12 hours
                                     // cloudCover: 0, // Not given
                                     // cloudCoverHighAltPct: 0, // Not given
                                     // cloudCoverLowAltPct: 0, // Not given
@@ -1483,10 +1484,19 @@ export default class QWeather {
             return failedAirQuality;
         }
 
-        const cnHour = (new Date().getUTCHours() + 8) % 24;
-        const hourlyEntry = historicalAir.airHourly[cnHour] ?? historicalAir.airHourly[0];
+        const cnHour = new Date(Date.now() + 8 * 3600 * 1000).getUTCHours();
+        const airHourly = Array.isArray(historicalAir.airHourly) ? historicalAir.airHourly : [];
+        let hourlyEntry = airHourly.find(item => {
+            if (!item?.pubTime) return false;
+            const ms = Date.parse(item.pubTime);
+            if (!Number.isFinite(ms)) return false;
+            return new Date(ms + 8 * 3600 * 1000).getUTCHours() === cnHour;
+        });
+        if (!hourlyEntry && airHourly.length > cnHour && !airHourly.some(item => item?.pubTime)) {
+            hourlyEntry = airHourly[cnHour];
+        }
         if (!hourlyEntry) {
-            Console.error("YesterdayAirQuality", `Empty airHourly(${locationInfo.id})`);
+            Console.warn("YesterdayAirQuality", `No matching hourly record for CN hour ${cnHour}`);
             return failedAirQuality;
         }
         const categoryIndex = Number.parseInt(hourlyEntry.level, 10);
@@ -1505,9 +1515,10 @@ export default class QWeather {
         };
     }
 
-    #ConvertTimeStamp(fxDate, time) {
-        const dateTime = `${fxDate}T${time}:00+08:00`;
-        return (new Date(dateTime).getTime() / 1000) | 0;
+    #ConvertTimeStamp(fxDate, time, tzOffset = "+08:00") {
+        if (!fxDate || !time) return undefined;
+        const ms = Date.parse(`${fxDate}T${time}:00${tzOffset}`);
+        return Number.isFinite(ms) ? Math.trunc(ms / 1000) : undefined;
     }
 
     #DateISOString(value) {

@@ -337,17 +337,25 @@ export async function Response($request, $response) {
                                     const replaceWeather = async (name, inject) => {
                                         const original = body[name];
                                         try {
-                                            const copy = name === "weatherAlerts" && Array.isArray(original?.alerts) && original.alerts.length > 0 ? structuredClone(original) : original;
+                                            // 非 weatherAlerts 注入成功必返回新对象、未注入原样返回 original 引用，
+                                            // 凭引用判异即可确认注入，不依赖 metadata 字段比对；
+                                            // weatherAlerts 经克隆后引用必异，保留 metadata + 深比较判定。
+                                            const isAlerts = name === "weatherAlerts";
+                                            const copy = isAlerts && Array.isArray(original?.alerts) && original.alerts.length > 0 ? structuredClone(original) : original;
                                             const result = await inject(copy, Settings, enviroments);
                                             if (!result || result === original) return;
                                             if (result?.metadata && result.metadata.temporarilyUnavailable !== true) {
+                                                if (!isAlerts) {
+                                                    patch[name] = result;
+                                                    return;
+                                                }
                                                 const metadataChanged =
                                                     !original ||
                                                     result.metadata.providerName !== original.metadata?.providerName ||
                                                     result.metadata.readTime !== original.metadata?.readTime ||
                                                     result.metadata.expireTime !== original.metadata?.expireTime ||
                                                     result.detailsUrl !== original.detailsUrl;
-                                                if (metadataChanged || (name === "weatherAlerts" && JSON.stringify(result) !== JSON.stringify(original))) patch[name] = result;
+                                                if (metadataChanged || JSON.stringify(result) !== JSON.stringify(original)) patch[name] = result;
                                             }
                                         } catch (error) {
                                             Console.warn("WeatherKit.api.v3.weather", `preserved ${name}: ${error?.name ?? "Error"}`);

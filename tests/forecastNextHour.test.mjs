@@ -513,53 +513,71 @@ test("Minute inherits snow phase from context when the description has no phase 
     assert.equal(summaries[0].clear, false);
 });
 
-test("ApplyStopDwell emits stopping-soon [STOP, CLEAR] within 2 minutes and historical dwell within 10 minutes", () => {
-    // BASE_TIME 非整分钟对齐（余 20 秒），驻留构造按整分钟 stopTime 计算，取对齐基准。
+test("ApplyStopDwell emits stage-1 [STOP, CLEAR] within 60s or on tail drizzle, and stays off beyond", () => {
     const dwellBase = BASE_TIME - (BASE_TIME % 60);
-    const dryMinutes = Array.from({ length: 60 }, (_, i) => ({
-        precipitationChance: 0,
-        precipitationIntensity: 0,
-        perceivedPrecipitationIntensity: 0,
-        startTime: dwellBase + i * 60,
-        condition: "CLEAR",
-        summaryCondition: "CLEAR",
-        clear: true,
-    }));
+    const dryNextHour = () => ({
+        forecastStart: dwellBase,
+        forecastEnd: dwellBase + 60 * 60,
+        minutes: Array.from({ length: 60 }, (_, i) => ({
+            precipitationChance: 0,
+            precipitationIntensity: 0,
+            perceivedPrecipitationIntensity: 0,
+            startTime: dwellBase + i * 60,
+            condition: "CLEAR",
+            summaryCondition: "CLEAR",
+            clear: true,
+        })),
+        summary: [{ clear: true, condition: ["CLEAR"], maxCondition: "CLEAR", startTime: dwellBase }],
+        condition: [],
+    });
 
-    // 阶段 1：刚停 60 秒
-    const stage1 = ForecastNextHour.ApplyStopDwell(dryMinutes, {
-        lastRainAt: dwellBase - 60,
-        precipitationType: "RAIN",
-        minuteStemp: dwellBase,
+    // 阶段 1：刚停 60 秒（窗口边界）
+    const stage1NextHour = dryNextHour();
+    const stage1 = ForecastNextHour.ApplyStopDwell(stage1NextHour, {
+        lastRainState: { lastRainAt: dwellBase - 60, precipitationType: "RAIN" },
         now: dwellBase,
+        version: "v3",
     });
     assert.equal(stage1.applied, true);
-    const s1Summaries = ForecastNextHour.Summary(stage1.minutes, "v3");
-    const s1Conditions = ForecastNextHour.Condition(s1Summaries, "v3");
-    assert.deepEqual(s1Conditions.map(c => c.forecastToken), ["STOP", "CLEAR"]);
-    assert.equal(s1Conditions[0].parameters[0].date, dwellBase + 60);
+    assert.equal(stage1.stage, 1);
+    assert.deepEqual(stage1NextHour.condition.map(c => c.forecastToken), ["STOP", "CLEAR"]);
+    assert.equal(stage1NextHour.condition[0].parameters[0].date, dwellBase + 60);
 
-    // 阶段 2：停雨 5 分钟（300 秒）
-    const stage2 = ForecastNextHour.ApplyStopDwell(dryMinutes, {
-        lastRainAt: dwellBase - 300,
-        precipitationType: "SNOW",
-        minuteStemp: dwellBase,
+    // 尾雨兜底：无停雨状态、isTailDrizzle 直接走阶段 1，雪相态不被默认判成雨
+    const tailNextHour = dryNextHour();
+    const tail = ForecastNextHour.ApplyStopDwell(tailNextHour, {
+        lastRainState: { precipitationType: "SNOW" },
+        isTailDrizzle: true,
         now: dwellBase,
+        version: "v3",
     });
-    assert.equal(stage2.applied, true);
-    assert.equal(stage2.forecastStart, dwellBase - 360);
-    const s2Summaries = ForecastNextHour.Summary(stage2.minutes, "v3");
-    const s2Conditions = ForecastNextHour.Condition(s2Summaries, "v3");
-    assert.deepEqual(s2Conditions.map(c => c.forecastToken), ["STOP", "CLEAR"]);
-    assert.equal(s2Conditions[0].beginCondition, "SNOW");
-    assert.equal(s2Conditions[0].endTime, dwellBase - 300);
+    assert.equal(tail.applied, true);
+    assert.equal(tail.stage, 1);
+    assert.equal(tailNextHour.minutes[0].condition, "FLURRIES");
+    assert.equal(tailNextHour.minutes[0].summaryCondition, "SNOW");
+    assert.deepEqual(tailNextHour.condition.map(c => c.forecastToken), ["STOP", "CLEAR"]);
 
-    // 超过 10 分钟驻留期后不再触发
-    const expired = ForecastNextHour.ApplyStopDwell(dryMinutes, {
-        lastRainAt: dwellBase - 660,
-        precipitationType: "RAIN",
-        minuteStemp: dwellBase,
+    // 停雨 120 秒：阶段 2 默认关闭，不触发
+    const stage2Off = ForecastNextHour.ApplyStopDwell(dryNextHour(), {
+        lastRainState: { lastRainAt: dwellBase - 120, precipitationType: "SNOW" },
         now: dwellBase,
+        version: "v3",
+    });
+    assert.equal(stage2Off.applied, false);
+
+    // 剩余驻留不足 60 秒（停雨 270 秒）：不触发，走全 CLEAR 自然退场
+    const expiringSoon = ForecastNextHour.ApplyStopDwell(dryNextHour(), {
+        lastRainState: { lastRainAt: dwellBase - 270, precipitationType: "RAIN" },
+        now: dwellBase,
+        version: "v3",
+    });
+    assert.equal(expiringSoon.applied, false);
+
+    // 超过 300 秒驻留窗口：不触发
+    const expired = ForecastNextHour.ApplyStopDwell(dryNextHour(), {
+        lastRainState: { lastRainAt: dwellBase - 300, precipitationType: "RAIN" },
+        now: dwellBase,
+        version: "v3",
     });
     assert.equal(expired.applied, false);
 });
