@@ -266,6 +266,60 @@ export default class ForecastNextHour {
     }
 
     /**
+     * 逐分钟极轻度防抖：填补 1 分钟孤立无雨空洞、滤除中间孤立 1 分钟极弱毛刺、
+     * 连续降水段内部 3 点轻平滑柱高。不移动起雨/停雨边界（首尾分钟不删），
+     * 不削平中大雨峰值分档。Minute() 之后、Summary() 之前调用。
+     */
+    static SmoothMinutes(minutes = []) {
+        if (!Array.isArray(minutes) || minutes.length < 3) return minutes;
+
+        // 1. 填补 1 分钟孤立无雨空洞（前后均为有效降水），防止误切 STOP_START
+        for (let i = 1; i < minutes.length - 1; i++) {
+            const prev = minutes[i - 1];
+            const curr = minutes[i];
+            const next = minutes[i + 1];
+            if (curr.clear && !prev.clear && !next.clear && prev.perceivedPrecipitationIntensity >= 0.1 && next.perceivedPrecipitationIntensity >= 0.1) {
+                curr.precipitationIntensity = Math.trunc(((prev.precipitationIntensity + next.precipitationIntensity) / 2) * 1000000) / 1000000;
+                curr.perceivedPrecipitationIntensity = Math.trunc(((prev.perceivedPrecipitationIntensity + next.perceivedPrecipitationIntensity) / 2) * 1000) / 1000;
+                curr.precipitationChance = Math.max(curr.precipitationChance || 0, Math.min(prev.precipitationChance || 0, next.precipitationChance || 0));
+                curr.condition = prev.condition;
+                curr.summaryCondition = prev.summaryCondition;
+                curr.clear = false;
+            }
+        }
+
+        // 2. 滤除中间孤立 1 分钟极弱毛刺（不处理索引 0 与末位，保护停雨驻留阶段 1）
+        for (let i = 1; i < minutes.length - 1; i++) {
+            const prev = minutes[i - 1];
+            const curr = minutes[i];
+            const next = minutes[i + 1];
+            if (!curr.clear && prev.clear && next.clear && curr.precipitationIntensity <= 0.15) {
+                curr.precipitationIntensity = 0;
+                curr.perceivedPrecipitationIntensity = 0;
+                curr.condition = "CLEAR";
+                curr.summaryCondition = "CLEAR";
+                curr.clear = true;
+            }
+        }
+
+        // 3. 连续降水段内部 3 点轻度加权平滑（[0.25, 0.5, 0.25]，不改变起止边界）；
+        // 平滑结果跨越 condition 分档（>2 / >1 / >=0.1）时保留原值，不削平中大雨峰值。
+        const band = value => (value > 2 ? 3 : value > 1 ? 2 : value >= 0.1 ? 1 : 0);
+        const smoothed = minutes.map(m => m.perceivedPrecipitationIntensity);
+        for (let i = 1; i < minutes.length - 1; i++) {
+            if (!minutes[i - 1].clear && !minutes[i].clear && !minutes[i + 1].clear) {
+                const val = 0.25 * minutes[i - 1].perceivedPrecipitationIntensity + 0.5 * minutes[i].perceivedPrecipitationIntensity + 0.25 * minutes[i + 1].perceivedPrecipitationIntensity;
+                const candidate = Math.trunc(Math.min(3, Math.max(0.1, val)) * 1000) / 1000;
+                if (band(candidate) === band(minutes[i].perceivedPrecipitationIntensity)) smoothed[i] = candidate;
+            }
+        }
+        for (let i = 1; i < minutes.length - 1; i++) {
+            minutes[i].perceivedPrecipitationIntensity = smoothed[i];
+        }
+        return minutes;
+    }
+
+    /**
      * 生成摘要列表；仅 condition 形态按目标协议版本分流：v2 标量字符串，v3 字符串数组（枚举向量），其余生成逻辑公共。
      * Generate the summary list; only the condition shape switches by target protocol version: scalar string for v2, string array (enum vector) for v3. All other generation logic is shared.
      * @param {Array} minutes - 分钟数组 / Minutes array.
