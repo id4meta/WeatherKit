@@ -295,3 +295,20 @@ test("ForecastHourly returns undefined for missing cloudrate/humidity/pressure/v
         globalThis.fetch = originalFetch;
     }
 });
+
+test("CurrentWeather upgrades LIGHT_RAIN to RAIN when perceived exceeds 1.0 and keeps STORM_RAIN intact", async () => {
+    const originalFetch = globalThis.fetch;
+    try {
+        globalThis.fetch = async () => new Response(JSON.stringify(realtimeResponse(1.5)));
+        const light = new ColorfulClouds({ country: "CN", language: "zh-CN", latitude: "18.80", longitude: "110.39" }, "test-token");
+        assert.equal((await light.CurrentWeather()).conditionCode, "RAIN");
+
+        const stormBody = realtimeResponse(1.5);
+        stormBody.result.realtime.skycon = "STORM_RAIN";
+        globalThis.fetch = async () => new Response(JSON.stringify(stormBody));
+        const storm = new ColorfulClouds({ country: "CN", language: "zh-CN", latitude: "18.81", longitude: "110.39" }, "test-token");
+        assert.equal((await storm.CurrentWeather()).conditionCode, "THUNDERSTORMS");
+    } finally {
+        globalThis.fetch = originalFetch;
+    }
+});

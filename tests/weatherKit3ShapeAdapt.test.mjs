@@ -595,3 +595,17 @@ test("syncCurrentConditionWithNextHour keeps CLOUDY when rain only starts in fut
     assert.equal(syncCurrentConditionWithNextHour(currentWeather, futureRain), false);
     assert.deepEqual(currentWeather.conditionCode, ["CLOUDY"]);
 });
+
+test("syncCurrentConditionWithNextHour upgrades DRIZZLE/FLURRIES tiers and preserves Apple native current weather", () => {
+    const drizzle = { metadata: { providerName: "彩云天气" }, conditionCode: ["DRIZZLE"], precipitationIntensity: 1.5, perceivedPrecipitationIntensity: 1.23 };
+    assert.equal(syncCurrentConditionWithNextHour(drizzle, { minutes: [{ condition: "RAIN", precipitationIntensity: 1.5, perceivedPrecipitationIntensity: 1.23 }] }), true);
+    assert.deepEqual(drizzle.conditionCode, ["RAIN"]);
+
+    const flurries = { metadata: { providerName: "彩云天气" }, conditionCode: ["FLURRIES"] };
+    assert.equal(syncCurrentConditionWithNextHour(flurries, { minutes: [{ condition: "SNOW", precipitationIntensity: 0.6, perceivedPrecipitationIntensity: 1.38 }] }), true);
+    assert.deepEqual(flurries.conditionCode, ["SNOW"]);
+
+    const appleNative = { metadata: { providerName: "Apple Weather" }, conditionCode: ["DRIZZLE"], precipitationIntensity: 0.78, perceivedPrecipitationIntensity: 1.465 };
+    assert.equal(syncCurrentConditionWithNextHour(appleNative, { minutes: [{ condition: "RAIN", precipitationIntensity: 0.78, perceivedPrecipitationIntensity: 1.465 }] }), false);
+    assert.deepEqual(appleNative.conditionCode, ["DRIZZLE"]);
+});

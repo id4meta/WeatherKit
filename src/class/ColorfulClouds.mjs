@@ -1408,6 +1408,18 @@ export default class ColorfulClouds {
                 weatherCodeField.conditionCode = perceivedIntensity > 2 ? "HEAVY_RAIN" : perceivedIntensity > 1 ? "RAIN" : "DRIZZLE";
             }
         }
+        // 同相态单向档位升格：skycon 档位粗于实况雨强时（如 LIGHT_RAIN 覆盖
+        // 0.08–3.44 mm/h），按自身 perceived 跨 1.0/2.0 分档升格，避免单刷
+        // 实况时显示微雨而逐分钟柱已过线。只升不降，特殊天况不改写。
+        if (precipitationPhase === "RAIN") {
+            if (weatherCodeField.conditionCode === "DRIZZLE" && perceivedIntensity > 2) weatherCodeField.conditionCode = "HEAVY_RAIN";
+            else if (weatherCodeField.conditionCode === "DRIZZLE" && perceivedIntensity > 1) weatherCodeField.conditionCode = "RAIN";
+            else if (weatherCodeField.conditionCode === "RAIN" && perceivedIntensity > 2) weatherCodeField.conditionCode = "HEAVY_RAIN";
+        } else if (precipitationPhase === "SNOW") {
+            if (weatherCodeField.conditionCode === "FLURRIES" && perceivedIntensity > 2) weatherCodeField.conditionCode = "HEAVY_SNOW";
+            else if (weatherCodeField.conditionCode === "FLURRIES" && perceivedIntensity > 1) weatherCodeField.conditionCode = "SNOW";
+            else if (weatherCodeField.conditionCode === "SNOW" && perceivedIntensity > 2) weatherCodeField.conditionCode = "HEAVY_SNOW";
+        }
         // 原始 skycon 与 server_time 供 CurrentSyncDiag 诊断日志读取，不污染返回对象
         this.#cacheMeta.lastRealtimeDiag = {
             skycon: rt.skycon ?? "",

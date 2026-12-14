@@ -621,6 +621,10 @@ export function adaptWK3PrecipitationAmount(patch) {
  */
 export function syncCurrentConditionWithNextHour(currentWeather, forecastNextHour) {
     if (!currentWeather || !forecastNextHour) return false;
+    // 原厂护栏：currentWeather 非第三方注入（providerName 非彩云/和风）时
+    // 不改写原厂天况与雨强，避免误伤原厂混合相态特例。
+    const providerName = String(currentWeather?.metadata?.providerName ?? "").trim();
+    if (providerName && !/彩云|和风|ColorfulClouds|QWeather/i.test(providerName)) return false;
     const isConditionArray = Array.isArray(currentWeather.conditionCode);
     const currentCondition = isConditionArray ? currentWeather.conditionCode[0] : currentWeather.conditionCode;
 
