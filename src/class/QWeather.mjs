@@ -935,7 +935,7 @@ export default class QWeather {
                     };
                     forecastNextHour.minutes.length = Math.min(85, forecastNextHour.minutes.length);
                     forecastNextHour.forecastEnd = minuteStemp + 60 * forecastNextHour.minutes.length;
-                    forecastNextHour.minutes = ForecastNextHour.Minute(forecastNextHour.minutes, body?.summary, "mmph");
+                    forecastNextHour.minutes = ForecastNextHour.SmoothMinutes(ForecastNextHour.Minute(forecastNextHour.minutes, body?.summary, "mmph"));
                     forecastNextHour.summary = ForecastNextHour.Summary(forecastNextHour.minutes, this.version);
                     forecastNextHour.condition = ForecastNextHour.Condition(forecastNextHour.summary, this.version);
                     // 苹果原厂动态两档有效期：summary 含有效降水（clear === false）时 300 秒，
