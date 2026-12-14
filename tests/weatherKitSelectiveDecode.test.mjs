@@ -755,3 +755,85 @@ function captureConsole(run) {
         Console.warn = original.warn;
     }
 }
+
+// 第 72 轮 C12：v2 airQuality 注入抛错时保留 Apple 原数据，不击穿整条响应。
+test("v2 airQuality injection failure preserves Apple data instead of breaking the response", async t => {
+    const { default: AirQuality } = await import("../src/class/AirQuality.mjs");
+    const originalArgument = globalThis.$argument;
+    const originalWarn = Console.warn;
+    const warnings = [];
+    Console.warn = (...values) => warnings.push(values.map(String).join(" "));
+    globalThis.$argument = { DataSets: ["airQuality"], LogLevel: "OFF", Storage: "Argument" };
+    const originalAirQuality = { metadata: { providerName: "Apple" }, index: 42 };
+    let encodedBody;
+    t.mock.method(WeatherKit2, "decode", () => ({ airQuality: originalAirQuality }));
+    t.mock.method(WeatherKit2, "encode", (_byteBuffer, body) => {
+        encodedBody = body;
+        return new Uint8Array([1]);
+    });
+    t.mock.method(AirQuality, "FixPollutantsUnits", () => {
+        throw new Error("boom");
+    });
+    try {
+        await Response(
+            { url: "https://weatherkit.apple.com/api/v2/weather/zh-Hans-CN/22.5431/114.0579?country=CN&dataSets=airQuality" },
+            { bodyBytes: new Uint8Array([0]), headers: { "Content-Type": "application/vnd.apple.flatbuffer" } },
+        );
+        assert.equal(encodedBody.airQuality.index, 42, "original Apple airQuality must be preserved");
+        assert.ok(
+            warnings.some(line => line.includes("preserved airQuality")),
+            `expected preserved airQuality warn, got: ${warnings.join(" | ")}`,
+        );
+    } finally {
+        Console.warn = originalWarn;
+        globalThis.$argument = originalArgument;
+    }
+});
+
+// 第 72 轮 A6：CurrentSyncDiag 的 ds 按客户端原始 parameters.dataSets 判定，
+// Settings.DataSets 过滤掉 currentWeather 时不得误报 nh_only。
+test("CurrentSyncDiag tags ds from raw parameters.dataSets, not the filtered list", async t => {
+    const { default: WeatherKit3 } = await import("../src/class/WeatherKit3.mjs");
+    const originalArgument = globalThis.$argument;
+    const originalWarn = Console.warn;
+    const warnings = [];
+    Console.warn = (...values) => warnings.push(values.map(String).join(" "));
+    globalThis.$argument = { DataSets: ["forecastNextHour"], LogLevel: "OFF", Storage: "Argument" };
+    const readTime = 1800000000;
+    const metadata = { providerName: "Apple", latitude: 22.54, longitude: 114.06, readTime, expireTime: readTime + 300 };
+    t.mock.method(WeatherKit3, "decodeWithReport", () => ({
+        json: {
+            currentWeather: { metadata, conditionCode: ["CLOUDY"] },
+            forecastNextHour: {
+                metadata,
+                minutes: [
+                    {
+                        startTime: readTime,
+                        precipitationIntensity: 1,
+                        perceivedPrecipitationIntensity: 0.5,
+                        precipitationChance: 80,
+                        condition: "RAIN",
+                        summaryCondition: "RAIN",
+                        clear: false,
+                    },
+                ],
+                summary: [{ clear: false, condition: ["RAIN"], maxCondition: "RAIN", startTime: readTime, endTime: readTime + 3600 }],
+                condition: [{ forecastToken: "CONSTANT" }],
+            },
+        },
+        failures: [],
+    }));
+    t.mock.method(WeatherKit3, "encode", () => new Uint8Array([1]));
+    try {
+        await Response(
+            { url: "https://weatherkit.apple.com/api/v3/weather/zh-Hans-CN/22.5431/114.0579?country=CN&dataSets=currentWeather,forecastNextHour" },
+            { bodyBytes: new Uint8Array([0]), headers: { "Content-Type": "application/vnd.apple.flatbuffer" } },
+        );
+        const diag = warnings.find(line => line.includes("CurrentSyncDiag"));
+        assert.ok(diag, `expected CurrentSyncDiag warn, got: ${warnings.join(" | ")}`);
+        assert.ok(diag.includes("ds=cw+nh"), `ds must reflect raw dataSets, got: ${diag}`);
+    } finally {
+        Console.warn = originalWarn;
+        globalThis.$argument = originalArgument;
+    }
+});

@@ -733,7 +733,7 @@ export default class ColorfulClouds {
                             forecastNextHour.summary = ForecastNextHour.Summary(forecastNextHour.minutes, this.version);
 
                             // 停雨驻留：当前有效降水时记录状态（L1 + Edge Cache 双写，Edge 60 秒节流）；
-                            // 全无降水但刚停雨在 300 秒窗口内时构造 [STOP, CLEAR] 驻留段，
+                            // 全无降水但刚停雨在 60 秒窗口内时构造 [STOP, CLEAR] 驻留段，
                             // 避免卡片在雨停瞬间消失。尾雨（首分钟残余强度 + 实况降水枚举）兜底触发阶段 1。
                             const precipStateKey = this.#BuildCacheKey("last-precip", "", 2);
                             const currentMinute = forecastNextHour.minutes[0];
@@ -752,7 +752,7 @@ export default class ColorfulClouds {
                                 };
                                 setLastPrecipL1(precipStateKey, nextState);
                                 if (shouldWriteEdge) {
-                                    this.#WriteEdgeCache(precipStateKey, ForecastNextHour.PostRainDwellSeconds, {
+                                    this.#WriteEdgeCache(precipStateKey, ForecastNextHour.PostRainStage1Seconds * 2, {
                                         lastRainAt: timeStamp,
                                         precipitationType: detectedType,
                                     });
@@ -907,7 +907,7 @@ export default class ColorfulClouds {
         };
         let weatherAlerts = failedWeatherAlerts;
         try {
-            const response = await fetch(request);
+            const response = await this.#FetchWithTimeout(request, FETCH_TIMEOUT_MS.LIGHT);
             const body = JSON.parse(response?.body ?? "{}");
             if (response?.ok === false) {
                 Console.warn("WeatherAlertV3CAP", `upstreamStatus: ${response.statusCode ?? response.status}`);

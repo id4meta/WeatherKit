@@ -540,6 +540,7 @@ test("ApplyStopDwell emits stage-1 [STOP, CLEAR] within 60s or on tail drizzle, 
     });
     assert.equal(stage1.applied, true);
     assert.equal(stage1.stage, 1);
+    assert.equal(stage1.dwellEnd, dwellBase + 60);
     assert.deepEqual(stage1NextHour.condition.map(c => c.forecastToken), ["STOP", "CLEAR"]);
     assert.equal(stage1NextHour.condition[0].parameters[0].date, dwellBase + 60);
 
@@ -557,25 +558,29 @@ test("ApplyStopDwell emits stage-1 [STOP, CLEAR] within 60s or on tail drizzle, 
     assert.equal(tailNextHour.minutes[0].summaryCondition, "SNOW");
     assert.deepEqual(tailNextHour.condition.map(c => c.forecastToken), ["STOP", "CLEAR"]);
 
-    // 停雨 120 秒：阶段 2 默认关闭，不触发
-    const stage2Off = ForecastNextHour.ApplyStopDwell(dryNextHour(), {
+    // HAIL 归一化为 SLEET：summaryCondition 与首分钟 condition 均为 SLEET
+    const hailNextHour = dryNextHour();
+    const hail = ForecastNextHour.ApplyStopDwell(hailNextHour, {
+        lastRainState: { lastRainAt: dwellBase - 30, precipitationType: "HAIL" },
+        now: dwellBase,
+        version: "v3",
+    });
+    assert.equal(hail.applied, true);
+    assert.equal(hailNextHour.minutes[0].condition, "SLEET");
+    assert.equal(hailNextHour.minutes[0].summaryCondition, "SLEET");
+    assert.deepEqual(hailNextHour.condition.map(c => c.forecastToken), ["STOP", "CLEAR"]);
+
+    // 停雨 120 秒：超过 60 秒阶段 1 窗口（阶段 2 已删除），不触发
+    const beyondWindow = ForecastNextHour.ApplyStopDwell(dryNextHour(), {
         lastRainState: { lastRainAt: dwellBase - 120, precipitationType: "SNOW" },
         now: dwellBase,
         version: "v3",
     });
-    assert.equal(stage2Off.applied, false);
+    assert.equal(beyondWindow.applied, false);
 
-    // 剩余驻留不足 60 秒（停雨 270 秒）：不触发，走全 CLEAR 自然退场
-    const expiringSoon = ForecastNextHour.ApplyStopDwell(dryNextHour(), {
-        lastRainState: { lastRainAt: dwellBase - 270, precipitationType: "RAIN" },
-        now: dwellBase,
-        version: "v3",
-    });
-    assert.equal(expiringSoon.applied, false);
-
-    // 超过 300 秒驻留窗口：不触发
+    // 停雨 270 秒：同样超出窗口，不触发，走全 CLEAR 自然退场
     const expired = ForecastNextHour.ApplyStopDwell(dryNextHour(), {
-        lastRainState: { lastRainAt: dwellBase - 300, precipitationType: "RAIN" },
+        lastRainState: { lastRainAt: dwellBase - 270, precipitationType: "RAIN" },
         now: dwellBase,
         version: "v3",
     });

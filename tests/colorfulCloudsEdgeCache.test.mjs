@@ -886,7 +886,7 @@ test("Minutely inherits snow phase from same-instance CurrentWeather without ext
 // 第 68 轮：停雨驻留。第 1 次 Minutely 有雨（0.5 mm/h）记录停雨状态；
 // 60 秒后第 2 次 Minutely 全 0（新实例 + 清 L1，状态经 Edge Cache 读回，
 // minutely 本体缓存手动逐出以模拟 120 秒缓存过期后的回源），
-// 应产出 [STOP, CLEAR] 驻留段且 expireTime <= timeStamp + 300。
+// 应产出 [STOP, CLEAR] 驻留段且 expireTime = timeStamp + 60（dwellEnd）。
 test("Minutely emits stop-dwell [STOP, CLEAR] 60s after rain stops", async () => {
     const originalFetch = globalThis.fetch;
     const originalCaches = globalThis.caches;
@@ -942,7 +942,7 @@ test("Minutely emits stop-dwell [STOP, CLEAR] 60s after rain stops", async () =>
             ["STOP", "CLEAR"],
             "rain stopping 60s ago must emit the [STOP, CLEAR] dwell segments",
         );
-        assert.ok(second.metadata.expireTime <= serverTime + 60 + 300, `expireTime ${second.metadata.expireTime} must be <= timeStamp + 300`);
+        assert.equal(second.metadata.expireTime, serverTime + 120, `expireTime ${second.metadata.expireTime} must equal dwellEnd (timeStamp + 60)`);
     } finally {
         Date.now = originalDateNow;
         globalThis.fetch = originalFetch;

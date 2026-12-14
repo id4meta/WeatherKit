@@ -236,7 +236,12 @@ export async function Response($request, $response) {
                                                     if (Settings?.LogLevel === "DEBUG" || Settings?.LogLevel === "ALL") {
                                                         matchEnum.airQuality();
                                                     }
-                                                    body.airQuality = await InjectAirQuality(body.airQuality, Settings, Caches, enviroments);
+                                                    try {
+                                                        const airQualityResult = await InjectAirQuality(body.airQuality, Settings, Caches, enviroments);
+                                                        if (airQualityResult !== undefined) body.airQuality = airQualityResult;
+                                                    } catch (error) {
+                                                        Console.warn("WeatherKit.api.v2.weather", `preserved airQuality: ${error?.name ?? "Error"}`);
+                                                    }
                                                     break;
                                                 }
                                                 case "currentWeather": {
@@ -683,8 +688,10 @@ export function syncCurrentConditionWithNextHour(currentWeather, forecastNextHou
  */
 function logCurrentSyncDiag({ dataSets, country, parameters, enviroments, cwBeforeCond, effectiveCurrentWeather, effectiveNextHour, synced }) {
     if (country !== "CN") return;
-    const hasCw = dataSets.includes("currentWeather");
-    const hasNh = dataSets.includes("forecastNextHour");
+    // ds 按客户端原始 parameters.dataSets 判定，避免 Settings.DataSets 过滤后误报 nh_only。
+    const rawDataSets = Array.isArray(parameters?.dataSets) && parameters.dataSets.length > 0 ? parameters.dataSets : dataSets;
+    const hasCw = rawDataSets.includes("currentWeather");
+    const hasNh = rawDataSets.includes("forecastNextHour");
     if (!hasCw && !hasNh) return;
 
     const firstMin = Array.isArray(effectiveNextHour?.minutes) ? effectiveNextHour.minutes[0] : undefined;

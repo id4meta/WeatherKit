@@ -1,6 +1,6 @@
 # iRingo WeatherKit
 
-本仓库是 [NSRingo/WeatherKit](https://github.com/NSRingo/WeatherKit) 的 Fork，部署于 Cloudflare Pages，作为 Apple 天气 App 的私有 WeatherKit 端点。基于上游 v4.0.0-beta4，支持 WK3 `/api/v3`。
+本仓库是 [NSRingo/WeatherKit](https://github.com/NSRingo/WeatherKit) 的 Fork，部署于 Cloudflare Pages，作为 Apple 天气 App 的私有 WeatherKit 端点。基于上游 v4.0.0-beta4（协议包 `@nsringo/weatherkit` 已升级至 2.1.1），支持 WK3 `/api/v3`。
 
 数据来源：实况、逐分钟、逐小时、逐日数据来自彩云天气 v2.6 接口；预警数据来自和风天气；其余数据集保留 Apple 上游原始数据。
 
@@ -19,7 +19,7 @@
 - AQI 算法由 EU_EAQI 改为 WAQI_InstantCast_CN；指数源改为 ColorfulCloudsCN；污染物单位统一为 HJ6332012 并强制 µg/m³。
 - 仅中国大陆走彩云 AQI（CN）；港澳台与国外坐标全量直通 Apple 原厂数据，不再走彩云 AQI；远洋坐标请求不传递 country 参数。
 - 数值字段以 `scaleFinite` 守卫，避免 NaN 写入响应。
-- 异常隔离：v3 二进制分支注入 `airQuality` 失败时捕获异常并保留 Apple 原厂数据，不击穿整城请求；彩云返回残缺 `air_quality`（缺失或 usa 描述为空）或昨日 `aqi` 为空时，`CurrentAirQuality` / `YesterdayAirQuality` 返回 `temporarilyUnavailable` 兜底对象，不抛错。
+- 异常隔离：v2、v3 二进制分支注入 `airQuality` 失败时捕获异常并保留 Apple 原厂数据，不击穿整城请求；昨日 AQI 按和风 `pubTime` 东八区小时精确匹配，无 `pubTime` 时退化下标索引，找不到对应小时返回失败态不静默回退；彩云返回残缺 `air_quality`（缺失或 usa 描述为空）或昨日 `aqi` 为空时，`CurrentAirQuality` / `YesterdayAirQuality` 返回 `temporarilyUnavailable` 兜底对象，不抛错。
 
 ### 3. 第三方标识清理（`src/process/Response.mjs` 等）
 
@@ -31,7 +31,10 @@
 - 有效期动态分档：有雨或预告有雨 300 秒，全无雨 3600 秒，以 forecastEnd 封顶。
 - 降水概率自适应归一化：同一接口同时存在 0–1 与 0–100 两种口径，按实际值判定，不直接乘 100；缺失值返回 undefined，不回填 0。
 - 雨强换算为 Weibull 曲线：`perceived = 3 × (1 − exp(−0.17117 × I^0.74272))`，钳制 [0.1, 3]；强度低于 0.08 mm/h 视为无雨。
-- 实况与逐分钟正向同步：以 perceived ≥ 0.1 判定是否正在降雨；强度取两者较大值。
+- 实况与逐分钟正向同步：以 perceived ≥ 0.1 判定是否正在降雨；强度取两者较大值；实况已是降水态时支持相态纠正与强度向上升级（强对流/暴雪实况不降级），不做 START 预同步与停雨反向回退。
+- 雨雪相态三级判定：显式文案优先，通用「降水」继承实况 skycon 相态，干球气温 0.5/2.5°C 双阈值兜底，不做温度硬覆盖；低温或相态冲突时打 `MinutelyDiag` 诊断日志。
+- 停雨驻留：刚停雨 60 秒内或尾雨时构造 [STOP, CLEAR]「即将停止」段，避免卡片在雨停瞬间消失；相态归一化为 SNOW/SLEET/RAIN。
+- 实况滞后诊断：单侧降水刷新或同响应实况/逐分钟不一致时打 `CurrentSyncDiag` 日志（ds 按客户端原始 dataSets 判定），常温无雨零日志。
 - 逐分钟数据仅对中国大陆开放。
 
 ### 5. WK3 二进制编码适配（`src/process/Response.mjs` 及相关类）
@@ -49,13 +52,15 @@
 ### 7. 性能与边缘缓存
 
 - 四合一预取：仅中国大陆请求触发；大陆完整请求（`forecastHourly` / `forecastDaily`）在请求阶段先发一次彩云 `/weather` 四合一接口，一次拉取实况、逐分钟、逐小时、逐日四路数据并回填内存与边缘缓存，下游不再重复请求；`begin` 由 `dailyStart` 或 `relativeDailyStart`（东八区当日 00:00 偏移）推导。半热命中时仅刷新未命中的路；港澳台与国外请求零预热。`prefetchWeather` 入口同步挂载并发槽，冷请求下 6 项并发调用只发 1 次 `/weather`；昨日 AQI 按 24 小时前整点取值。
-- 流式 Gzip：响应体 ≥ 2048 字节且客户端支持 gzip 时压缩；204、304、HEAD 不压缩。
+- 流式 Gzip：响应体 ≥ 2048 字节且客户端支持 gzip 时压缩（ReadableStream 直喂 CompressionStream）；204、304、HEAD 不压缩。
+- 非 CN 请求保留 `If-None-Match`，恢复 Apple 上游原生 304 缓存；仅 CN 与本地生成分支剥离该头。
+- 请求参数按请求隔离：`$argument` 存于 `$request._argument` 并经 `setENV` 显式传参，不再写全局变量，消除并发竞态；克隆消除与脏检查引用判异，非 weatherAlerts 数据集凭对象引用判定注入。
 - `replaceWeather` 脏检查改为元数据快速短路；非中国大陆请求跳过全部注入与数据集清扫。
-- 彩云上游分层缓存（L1 进程内内存 + L2 `caches.default` 边缘）：读取顺序 L1 → L2 → 上游；L1 为有界 Map（上限 64 条，超限淘汰最早插入项，命中做轻量 LRU），读写 key 与 L2 一致；L2 写入附带 `X-Cached-At` 响应头用于计算缓存年龄，L2 命中回填 L1 时沿用该真实时间戳，不重置年龄。realtime、minutely 硬过期 120 秒，不做 SWR；hourly 软过期 600 秒、硬过期 1800 秒（昨日历史查询软硬均为 1800 秒）；daily 软过期 1200 秒、硬过期 3600 秒。软过期区间内立即返回旧值，并经 Workers `waitUntil` 后台静默刷新（同 key 去重）；超硬过期回源。读写均校验 status 为 ok；缓存写入经 `waitUntil` 非阻塞，或无 `waitUntil` 时 await 写入。坐标精度统一为 2 位小数。
+- 彩云上游分层缓存（L1 进程内内存 + L2 `caches.default` 边缘）：读取顺序 L1 → L2 → 上游；L1 为有界 Map（上限 192 条，超限淘汰最早插入项，命中做轻量 LRU），读写 key 与 L2 一致；L2 写入附带 `X-Cached-At` 响应头用于计算缓存年龄，L2 命中回填 L1 时沿用该真实时间戳，不重置年龄。realtime 软过期 30 秒、硬过期 60 秒；minutely 软过期 60 秒、硬过期 120 秒；hourly 软过期 600 秒、硬过期 1800 秒（昨日历史查询软硬均为 1800 秒）；daily 软过期 1200 秒、硬过期 3600 秒。hourly/daily 缓存键步数归一化（长周期统一 steps=273、daily 统一 steps=11），与四合一预取回填键一致。软过期区间内立即返回旧值，并经 Workers `waitUntil` 后台静默刷新（同 key 去重）；超硬过期回源。读写均校验 status 为 ok；缓存写入经 `waitUntil` 非阻塞，或无 `waitUntil` 时 await 写入。坐标精度统一为 2 位小数。
 - 静态配置记忆化与单请求上下文：无 `$argument` 覆盖且无持久存储覆盖时，`setENV` 模块级缓存默认 Settings/Configs，每次返回浅拷贝外壳与全新的 `Caches: {}`；缓存命中判断在 `getStorage` 之前，前置快速路径直接返回，不再重复解析 `database`。字符串形式 `$argument`（生产环境为整条查询串）仅将大写字母开头的键视为插件覆盖，与 `buildArgument` 的 `/^[A-Z]/` 口径一致，小写原生查询参数不影响命中。`Request` 把解析结果挂载为 `$request._wkContext`（含 env、parameters 与改写后最终 country），`Hono.js` 与 `Response` 优先复用，缺失时降级现算。`/api/v1/airQualityScale/` 的静态构建响应按语言与量表名缓存，上限 32 条，超限淘汰最早插入项；`buildArgument` 仅在存在大写字母开头的查询参数键时才重写请求 URL。
 - 懒加载：`MatchEnum` 仅在日志级别为 DEBUG 或 ALL 时实例化；`enviroments` 的 `qWeather` 与 `waqi` 改为按需构造的 getter；`Date.parse()` 替代 `new Date(...).getTime()`。
-- 和风预警详情页 180 秒边缘缓存：仅 HTTP 200 且预警非空时写入，空结果绝不入缓存；`Response` 把 `$request._waitUntil` 透传给 `QWeather`，活跃预警页的缓存写入经 `waitUntil` 非阻塞完成。
-- 上游超时保护：彩云与和风请求均设 4000 ms 超时，超时走既有 fail-closed 降级。
+- 和风预警详情页缓存：L1 热缓存（32 条）+ 180 秒边缘缓存，空结果 60 秒负缓存；`Response` 把 `$request._waitUntil` 透传给 `QWeather`，缓存写入经 `waitUntil` 非阻塞完成。
+- 上游超时保护：分层超时（彩云轻量 3000 ms、聚合 4500 ms，和风 3500 ms、预警页 4500 ms）+ AbortController，超时走既有 fail-closed 降级。
 - 错误脱敏：服务端 500 响应统一为 `Internal Server Error`，详细异常仅记入日志。
 
 ### 8. 预警详情页（`src/class/WeatherAlerts.mjs`）
@@ -83,7 +88,7 @@
 ## 测试
 
 - 运行：`node --test tests/*.test.mjs`
-- 现状（2026-11-27）：239 项，193 通过、46 失败、0 跳过。46 项失败全部为缺真实协议编解码包所致（`@nsringo/weatherkit` 编解码包不在公开 npm registry），与业务代码无关；失败名录自建立基线以来无新增。
+- 现状（2026-12-15）：273 项，227 通过、46 失败、0 跳过。46 项失败全部为缺真实协议编解码包所致（`@nsringo/weatherkit` 编解码包不在公开 npm registry），与业务代码无关；失败名录自建立基线以来无新增。
 - `npm run build` 依赖 rollup，本地未安装时退出码 127，非代码错误。
 
 ## 已知限制
