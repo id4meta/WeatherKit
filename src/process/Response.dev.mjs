@@ -11,6 +11,7 @@ import WeatherAlerts from "../class/WeatherAlerts.mjs";
 import WeatherKit2 from "../class/WeatherKit2.mjs";
 import WeatherKit3 from "../class/WeatherKit3.mjs";
 import database from "../function/database.mjs";
+import { isInMainlandChina } from "../function/mainlandChinaFence.mjs";
 import mergeWeatherKitAvailability from "../function/mergeWeatherKitAvailability.mjs";
 import parseWeatherKitURL from "../function/parseWeatherKitURL.mjs";
 import providerNameToLogo from "../function/providerNameToLogo.mjs";
@@ -828,7 +829,7 @@ export function resolveCountryForResponse(url, parameters) {
         if (lat >= 22.15 && lat <= 22.50 && lon >= 113.83 && lon <= 114.44) return "HK";
         if (lat >= 22.09 && lat <= 22.21 && lon >= 113.52 && lon <= 113.60) return "MO";
         if (lat >= 21.85 && lat <= 25.35 && lon >= 119.95 && lon <= 122.05) return "TW";
-        if (lat >= 18 && lat <= 54 && lon >= 73 && lon <= 135) return "CN";
+        if (isInMainlandChina(lat, lon)) return "CN";
         if (parameters?.country === "CN") return undefined;
     }
     return parameters?.country;
