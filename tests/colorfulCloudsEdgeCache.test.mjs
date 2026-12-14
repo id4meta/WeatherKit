@@ -838,3 +838,114 @@ test("Minutely inherits snow phase from prefetched realtime skycon without extra
         globalThis.caches = originalCaches;
     }
 });
+
+// 第 68 轮：同实例先 CurrentWeather（MODERATE_SNOW、-1°C）填充实况缓存，
+// 再 Minutely（通用「有降水」）继承雪相态；上下文读取不新增实况上游请求
+//（总请求 = realtime 1 次 + minutely 1 次）。
+test("Minutely inherits snow phase from same-instance CurrentWeather without extra realtime fetches", async () => {
+    const originalFetch = globalThis.fetch;
+    const originalCaches = globalThis.caches;
+    globalThis.caches = undefined;
+    const router = createRoutingFetch([
+        {
+            match: url => url.includes("/realtime?"),
+            body: () => {
+                const body = realtimeResponse(-1);
+                body.result.realtime.skycon = "MODERATE_SNOW";
+                return body;
+            },
+        },
+        {
+            match: url => url.includes("/minutely?"),
+            body: () => {
+                const body = minutelyResponse();
+                body.result.minutely.description = "未来2小时有降水";
+                body.result.minutely.precipitation_2h = Array.from({ length: 120 }, () => 0.5);
+                body.result.minutely.probability = [60, 60, 60, 60];
+                return body;
+            },
+        },
+    ]);
+    globalThis.fetch = router.fetch;
+    try {
+        const cc = newInstance();
+        const current = await cc.CurrentWeather();
+        assert.equal(current.temperature, -1);
+        assert.equal(router.calls.length, 1);
+        const minutely = await cc.Minutely();
+        assert.equal(router.calls.length, 2, `only the minutely fetch may be added, got ${router.calls.join(", ")}`);
+        assert.equal(router.calls.filter(url => url.includes("/realtime?")).length, 1, "context read must not refetch realtime");
+        assert.equal(minutely.summary[0].clear, false);
+        assert.equal(minutely.summary[0].condition, "SNOW", "generic precipitation wording must inherit the realtime snow phase");
+    } finally {
+        globalThis.fetch = originalFetch;
+        globalThis.caches = originalCaches;
+    }
+});
+
+// 第 68 轮：停雨驻留。第 1 次 Minutely 有雨（0.5 mm/h）记录停雨状态；
+// 60 秒后第 2 次 Minutely 全 0（新实例 + 清 L1，状态经 Edge Cache 读回，
+// minutely 本体缓存手动逐出以模拟 120 秒缓存过期后的回源），
+// 应产出 [STOP, CLEAR] 驻留段且 expireTime <= timeStamp + 300。
+test("Minutely emits stop-dwell [STOP, CLEAR] 60s after rain stops", async () => {
+    const originalFetch = globalThis.fetch;
+    const originalCaches = globalThis.caches;
+    const originalDateNow = Date.now;
+    const mockCache = createMockCache();
+    globalThis.caches = { default: mockCache };
+    const serverTime = 1795415760;
+    let fakeNow = serverTime * 1000;
+    Date.now = () => fakeNow;
+    let minutelyCalls = 0;
+    const router = createRoutingFetch([
+        {
+            match: url => url.includes("/minutely?"),
+            body: () => {
+                minutelyCalls += 1;
+                const body = minutelyResponse();
+                body.result.server_time = serverTime + (minutelyCalls - 1) * 60;
+                if (minutelyCalls === 1) {
+                    body.result.minutely.description = "未来2小时有小雨";
+                    body.result.minutely.precipitation_2h = Array.from({ length: 120 }, () => 0.5);
+                    body.result.minutely.probability = [60, 60, 60, 60];
+                } else {
+                    body.result.minutely.description = "未来2小时无降水";
+                    body.result.minutely.precipitation_2h = Array.from({ length: 120 }, () => 0);
+                    body.result.minutely.probability = [0, 0, 0, 0];
+                }
+                return body;
+            },
+        },
+    ]);
+    globalThis.fetch = router.fetch;
+    try {
+        const first = await newInstance().Minutely();
+        assert.equal(first.summary[0].clear, false);
+        // 停雨状态 Edge Cache 写入为 fire-and-forget，等其落盘
+        await new Promise(resolve => setImmediate(resolve));
+        await new Promise(resolve => setImmediate(resolve));
+        assert.ok(
+            [...mockCache.store.keys()].some(url => url.includes("/last-precip/")),
+            `last-precip state must be written to edge cache, got ${[...mockCache.store.keys()].join(", ")}`,
+        );
+
+        fakeNow += 60 * 1000;
+        ColorfulClouds.clearL1Cache();
+        for (const url of [...mockCache.store.keys()]) {
+            if (url.includes("/minutely/")) mockCache.store.delete(url);
+        }
+
+        const second = await newInstance().Minutely();
+        assert.equal(minutelyCalls, 2);
+        assert.deepEqual(
+            second.condition.map(c => c.forecastToken),
+            ["STOP", "CLEAR"],
+            "rain stopping 60s ago must emit the [STOP, CLEAR] dwell segments",
+        );
+        assert.ok(second.metadata.expireTime <= serverTime + 60 + 300, `expireTime ${second.metadata.expireTime} must be <= timeStamp + 300`);
+    } finally {
+        Date.now = originalDateNow;
+        globalThis.fetch = originalFetch;
+        globalThis.caches = originalCaches;
+    }
+});

@@ -315,3 +315,36 @@ test("syncCurrentConditionWithNextHour does not fall back a rainy current condit
     assert.equal(syncCurrentConditionWithNextHour(currentWeather, clear), false);
     assert.deepEqual(currentWeather.conditionCode, ["RAIN"]);
 });
+
+test("syncCurrentConditionWithNextHour supports snow/sleet and skips historical stop-dwell tail", () => {
+    const snowy = { conditionCode: ["CLOUDY"] };
+    const nextSnow = {
+        metadata: { readTime: 1000 },
+        minutes: [{ condition: "FLURRIES", precipitationIntensity: 0.2, perceivedPrecipitationIntensity: 0.15 }],
+        summary: [{ clear: false, condition: ["SNOW"], maxCondition: "FLURRIES", endTime: 1600 }],
+    };
+    assert.equal(syncCurrentConditionWithNextHour(snowy, nextSnow), true);
+    assert.deepEqual(snowy.conditionCode, ["FLURRIES"]);
+
+    const sleety = { conditionCode: "CLOUDY" };
+    const nextSleet = {
+        metadata: { readTime: 1000 },
+        minutes: [{ condition: "POSSIBLE_SLEET", precipitationIntensity: 0.2, perceivedPrecipitationIntensity: 0.1 }],
+        summary: [{ clear: false, condition: ["SLEET"], maxCondition: "SLEET" }],
+    };
+    assert.equal(syncCurrentConditionWithNextHour(sleety, nextSleet), true);
+    assert.equal(sleety.conditionCode, "FREEZING_DRIZZLE");
+
+    // 停雨驻留阶段 2（endTime <= readTime）不得把多云实况改回下雨
+    const stoppedCloudy = { conditionCode: ["CLOUDY"] };
+    const dwellNextHour = {
+        metadata: { readTime: 1000 },
+        minutes: [{ condition: "DRIZZLE", precipitationIntensity: 0.08, perceivedPrecipitationIntensity: 0.1 }],
+        summary: [
+            { clear: false, condition: ["RAIN"], maxCondition: "DRIZZLE", startTime: 640, endTime: 700 },
+            { clear: true, condition: ["CLEAR"], maxCondition: "CLEAR", startTime: 700 },
+        ],
+    };
+    assert.equal(syncCurrentConditionWithNextHour(stoppedCloudy, dwellNextHour), false);
+    assert.deepEqual(stoppedCloudy.conditionCode, ["CLOUDY"]);
+});

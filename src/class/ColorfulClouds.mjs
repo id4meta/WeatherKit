@@ -30,10 +30,30 @@ const l1Set = (cacheKey, body, softTtlMs, hardTtlMs, cachedAt = Date.now()) => {
     }
 };
 
+// 停雨驻留状态 L1 LRU：记录同坐标最近一次有效当前降水时刻与相态，
+// 供雨刚停时构造苹果 [STOP, CLEAR] 驻留卡片；与 Edge Cache 双写跨 isolate 共享。
+const MAX_PRECIP_STATE_ENTRIES = 64;
+const lastPrecipCache = new Map();
+const getLastPrecipL1 = key => {
+    const entry = lastPrecipCache.get(key);
+    if (!entry) return undefined;
+    lastPrecipCache.delete(key);
+    lastPrecipCache.set(key, entry);
+    return entry;
+};
+const setLastPrecipL1 = (key, state) => {
+    if (lastPrecipCache.has(key)) lastPrecipCache.delete(key);
+    lastPrecipCache.set(key, state);
+    while (lastPrecipCache.size > MAX_PRECIP_STATE_ENTRIES) {
+        lastPrecipCache.delete(lastPrecipCache.keys().next().value);
+    }
+};
+
 export default class ColorfulClouds {
     static clearL1Cache() {
         // 只清 L1 条目：swrInflight 由后台刷新完成时的 finally 自行移除，清掉它会让一次正在进行的刷新失去去重标记。
         l1Cache.clear();
+        lastPrecipCache.clear();
     }
 
     constructor(parameters, token, waitUntil) {
@@ -194,21 +214,26 @@ export default class ColorfulClouds {
         return Promise.race([fetchPromise, timeoutPromise]).finally(() => clearTimeout(timeoutId));
     }
 
-    async #WriteEdgeCache(cacheKey, ttlSeconds, body) {
+    #WriteEdgeCache(cacheKey, ttlSeconds, body) {
         const cache = globalThis.caches?.default;
-        if (!cache || !cacheKey || !(ttlSeconds > 0)) return;
-        try {
-            const cacheResp = new Response(JSON.stringify(body), {
-                headers: {
-                    "Content-Type": "application/json; charset=utf-8",
-                    "Cache-Control": `public, max-age=${ttlSeconds}`,
-                    "X-Cached-At": String(Date.now()),
-                },
-            });
-            const putPromise = cache.put(new Request(cacheKey, { method: "GET" }), cacheResp).catch(() => {});
-            if (typeof this.waitUntil === "function") this.waitUntil(putPromise);
-            else await putPromise;
-        } catch {}
+        if (!cache || !cacheKey || !(ttlSeconds > 0)) return Promise.resolve();
+        const run = async () => {
+            try {
+                const cacheResp = new Response(JSON.stringify(body), {
+                    headers: {
+                        "Content-Type": "application/json; charset=utf-8",
+                        "Cache-Control": `public, max-age=${ttlSeconds}`,
+                        "X-Cached-At": String(Date.now()),
+                    },
+                });
+                await cache.put(new Request(cacheKey, { method: "GET" }), cacheResp);
+            } catch {}
+        };
+        if (typeof this.waitUntil === "function") {
+            this.waitUntil(run());
+            return Promise.resolve();
+        }
+        return run();
     }
 
     #TriggerSwr(cacheKey, hardTtlSeconds, softTtlSeconds, fetcher, subfield) {
@@ -544,6 +569,7 @@ export default class ColorfulClouds {
                 };
                 const body = await this.#FetchWithTimeout(request).then(response => JSON.parse(response?.body ?? "{}"));
                 if (body?.status !== "ok") return body;
+                const writeTasks = [];
                 const serverTime = body.server_time;
                 const location = body.location;
                 if (body?.result?.realtime?.status === "ok") {
@@ -555,26 +581,27 @@ export default class ColorfulClouds {
                     }
                     const realtimeKey = this.#BuildCacheKey("realtime", "", 2);
                     l1Set(realtimeKey, this.#cache.realtime, 120 * 1000, 120 * 1000);
-                    await this.#WriteEdgeCache(realtimeKey, 120, this.#cache.realtime);
+                    writeTasks.push(this.#WriteEdgeCache(realtimeKey, 120, this.#cache.realtime));
                 }
                 if (body?.result?.minutely?.status === "ok") {
                     this.#cache.minutely = { status: "ok", server_time: serverTime, location, result: { minutely: body.result.minutely } };
                     const minutelyKey = this.#BuildCacheKey("minutely", "", 2);
                     l1Set(minutelyKey, this.#cache.minutely, 120 * 1000, 120 * 1000);
-                    await this.#WriteEdgeCache(minutelyKey, 120, this.#cache.minutely);
+                    writeTasks.push(this.#WriteEdgeCache(minutelyKey, 120, this.#cache.minutely));
                 }
                 if (body?.result?.hourly?.status === "ok") {
                     this.#cache.hourly = { status: "ok", server_time: serverTime, location, result: { hourly: body.result.hourly } };
                     const hourlyKey = this.#BuildCacheKey("hourly", beginHour !== undefined ? `steps=273&begin=${beginHour}` : "steps=273", 2);
                     l1Set(hourlyKey, this.#cache.hourly, 600 * 1000, 1800 * 1000);
-                    await this.#WriteEdgeCache(hourlyKey, 1800, this.#cache.hourly);
+                    writeTasks.push(this.#WriteEdgeCache(hourlyKey, 1800, this.#cache.hourly));
                 }
                 if (body?.result?.daily?.status === "ok") {
                     this.#cache.daily = { status: "ok", server_time: serverTime, location, result: { daily: body.result.daily } };
                     const dailyKey = this.#BuildCacheKey("daily", beginHour !== undefined ? `steps=11&begin=${beginHour}` : "steps=11", 2);
                     l1Set(dailyKey, this.#cache.daily, 1200 * 1000, 3600 * 1000);
-                    await this.#WriteEdgeCache(dailyKey, 3600, this.#cache.daily);
+                    writeTasks.push(this.#WriteEdgeCache(dailyKey, 3600, this.#cache.daily));
                 }
+                if (typeof this.waitUntil !== "function") await Promise.all(writeTasks);
                 Console.info("✅ prefetchWeather");
                 return body;
             } catch (error) {
@@ -644,19 +671,82 @@ export default class ColorfulClouds {
                             };
                             forecastNextHour.metadata.reportedTime = minuteStemp;
                             forecastNextHour.minutes.length = Math.min(85, forecastNextHour.minutes.length);
-                            forecastNextHour.forecastEnd = minuteStemp + 60 * forecastNextHour.minutes.length;
+                            const rawFirstIntensity = Number(body?.result?.minutely?.precipitation_2h?.[0]) || 0;
                             // 同点实况上下文供逐分钟相态判定（通用「降水」继承 skycon、气温兜底）：
                             // 只读实例缓存与 L1 热缓存，零额外网络请求；并发下读不到时字段为 undefined，走兜底链。
                             const realtimeData = this.#cache.realtime?.result?.realtime ?? l1Get(this.#BuildCacheKey("realtime", "", 2))?.body?.result?.realtime;
                             const precipContext = { skycon: realtimeData?.skycon, temperature: realtimeData?.temperature };
                             forecastNextHour.minutes = ForecastNextHour.Minute(forecastNextHour.minutes, body?.result?.minutely?.description, "mmph", precipContext);
                             forecastNextHour.summary = ForecastNextHour.Summary(forecastNextHour.minutes, this.version);
+
+                            // 停雨驻留：当前有效降水时记录状态（L1 + Edge Cache 双写）；
+                            // 全无降水但刚停雨在 10 分钟窗口内时构造 [STOP, CLEAR] 驻留段，
+                            // 避免卡片在雨停瞬间消失。尾雨（首分钟残余强度 + 实况降水枚举）兜底触发。
+                            const precipStateKey = this.#BuildCacheKey("last-precip", "", 2);
+                            const currentMinute = forecastNextHour.minutes[0];
+                            let hasPrecipitation = forecastNextHour.summary.some(item => item.clear === false);
+                            let dwellEnd = 0;
+
+                            if (currentMinute && currentMinute.clear === false) {
+                                const state = {
+                                    lastRainAt: timeStamp,
+                                    precipitationType: currentMinute.summaryCondition,
+                                    condition: currentMinute.condition,
+                                };
+                                setLastPrecipL1(precipStateKey, state);
+                                this.#WriteEdgeCache(precipStateKey, ForecastNextHour.StopDwellInterval, state);
+                            } else if (!hasPrecipitation) {
+                                let lastState = getLastPrecipL1(precipStateKey);
+                                if (!lastState && globalThis.caches?.default) {
+                                    try {
+                                        const cached = await globalThis.caches.default.match(new Request(precipStateKey, { method: "GET" }));
+                                        if (cached) {
+                                            const parsed = await cached.json();
+                                            if (Number.isFinite(parsed?.lastRainAt)) {
+                                                lastState = parsed;
+                                                setLastPrecipL1(precipStateKey, parsed);
+                                            }
+                                        }
+                                    } catch {}
+                                }
+                                if (!lastState && rawFirstIntensity > 0 && rawFirstIntensity < 0.08) {
+                                    const skyconCode = Weather.ConvertWeatherCode(precipContext.skycon);
+                                    const tailType =
+                                        skyconCode && ["FLURRIES", "SNOW", "HEAVY_SNOW", "BLIZZARD"].includes(skyconCode)
+                                            ? "SNOW"
+                                            : skyconCode === "FREEZING_DRIZZLE"
+                                              ? "SLEET"
+                                              : skyconCode && ["DRIZZLE", "RAIN", "HEAVY_RAIN", "THUNDERSTORMS"].includes(skyconCode)
+                                                ? "RAIN"
+                                                : null;
+                                    if (tailType) {
+                                        lastState = { lastRainAt: timeStamp - 30, precipitationType: tailType };
+                                    }
+                                }
+                                if (lastState) {
+                                    const dwell = ForecastNextHour.ApplyStopDwell(forecastNextHour.minutes, {
+                                        lastRainAt: lastState.lastRainAt,
+                                        precipitationType: lastState.precipitationType,
+                                        minuteStemp,
+                                        now: timeStamp,
+                                    });
+                                    if (dwell.applied) {
+                                        forecastNextHour.minutes = dwell.minutes;
+                                        forecastNextHour.forecastStart = dwell.forecastStart;
+                                        forecastNextHour.summary = ForecastNextHour.Summary(forecastNextHour.minutes, this.version);
+                                        hasPrecipitation = true;
+                                        dwellEnd = dwell.dwellEnd;
+                                    }
+                                }
+                            }
+
+                            forecastNextHour.forecastEnd = forecastNextHour.forecastStart + 60 * forecastNextHour.minutes.length;
                             forecastNextHour.condition = ForecastNextHour.Condition(forecastNextHour.summary, this.version);
                             // 苹果原厂动态两档有效期：summary 含有效降水（clear === false）时 300 秒，
-                            // 全程无降水时 3600 秒；有效期不超过分钟预报本身的覆盖终点
+                            // 全程无降水时 3600 秒；驻留期内不晚于驻留结束，有效期不超过分钟预报覆盖终点
                             //（短数据时收紧，空数据时不回拨过期时间）。
-                            const hasPrecipitation = forecastNextHour.summary.some(item => item.clear === false);
                             forecastNextHour.metadata.expireTime = timeStamp + (hasPrecipitation ? ForecastNextHour.ExpirationInterval : ForecastNextHour.ClearExpirationInterval);
+                            if (dwellEnd > timeStamp) forecastNextHour.metadata.expireTime = Math.min(forecastNextHour.metadata.expireTime, dwellEnd);
                             if (forecastNextHour.forecastEnd > timeStamp) forecastNextHour.metadata.expireTime = Math.min(forecastNextHour.metadata.expireTime, forecastNextHour.forecastEnd);
                             // 低温或实况/逐分钟相态冲突时打一行诊断日志（常温与晴天零日志，不含 Token），
                             // 用于区分彩云快照振荡与苹果原版保留两类雨雪判读不一致。
@@ -669,7 +759,7 @@ export default class ColorfulClouds {
                             if (hasPrecipitation && ((typeof temp === "number" && temp <= 4) || (skyconGroup && minGroup && skyconGroup !== minGroup))) {
                                 Console.warn(
                                     "MinutelyDiag",
-                                    `coord=${this.latitude},${this.longitude} temp=${temp ?? "na"} skycon=${precipContext.skycon ?? "na"} desc=${String(body?.result?.minutely?.description ?? "").slice(0, 40)} minType=${firstSummaryCond ?? "na"} maxCond=${firstSummary?.maxCondition ?? "na"} int0=${forecastNextHour.minutes[0]?.precipitationIntensity ?? 0} srvTime=${body?.server_time ?? 0}`,
+                                    `coord=${this.latitude},${this.longitude} temp=${temp ?? "na"} skycon=${precipContext.skycon ?? "na"} desc=${String(body?.result?.minutely?.description ?? "").slice(0, 40)} minType=${firstSummaryCond ?? "na"} maxCond=${firstSummary?.maxCondition ?? "na"} int0=${forecastNextHour.minutes[0]?.precipitationIntensity ?? 0} dwell=${dwellEnd > 0} srvTime=${body?.server_time ?? 0}`,
                                 );
                             }
                             break;
@@ -827,9 +917,9 @@ export default class ColorfulClouds {
     }
 
     #BuildDailyDays(body, dailysteps) {
-        const isDayProbPercent = this.#IsPercentProbabilityScale((body?.result?.daily?.precipitation ?? []).map(item => item?.probability));
-        const isDaytimeProbPercent = this.#IsPercentProbabilityScale((body?.result?.daily?.precipitation_08h_20h ?? []).map(item => item?.probability));
-        const isOvernightProbPercent = this.#IsPercentProbabilityScale((body?.result?.daily?.precipitation_20h_32h ?? []).map(item => item?.probability));
+        const isDayProbPercent = this.#IsPercentProbabilityScale(body?.result?.daily?.precipitation, item => item?.probability);
+        const isDaytimeProbPercent = this.#IsPercentProbabilityScale(body?.result?.daily?.precipitation_08h_20h, item => item?.probability);
+        const isOvernightProbPercent = this.#IsPercentProbabilityScale(body?.result?.daily?.precipitation_20h_32h, item => item?.probability);
         const dayCount = Math.min(dailysteps, Array.isArray(body?.result?.daily?.skycon) ? body.result.daily.skycon.length : 0);
         const days = [];
         for (let i = 0; i < dayCount; i++) {
@@ -872,7 +962,7 @@ export default class ColorfulClouds {
                 daytimeForecast: {
                     forecastStart: timeStamp + 8 * 3600, // 8 hours
                     forecastEnd: timeStamp + 8 * 3600 + 12 * 3600, // 8 + 12 hours
-                    cloudCover: Math.round(body?.result?.daily?.cloudrate?.[i]?.avg * 100),
+                    cloudCover: scaleFinite(body?.result?.daily?.cloudrate?.[i]?.avg, 100, true),
                     // cloudCoverHighAltPct: 0, // Not given
                     // cloudCoverLowAltPct: 0, // Not given
                     // cloudCoverMidAltPct: 0, // Not given
@@ -896,7 +986,7 @@ export default class ColorfulClouds {
                 overnightForecast: {
                     forecastStart: timeStamp + 20 * 3600, // 20 hours
                     forecastEnd: timeStamp + 20 * 3600 + 12 * 3600, // 20 + 12 hours
-                    cloudCover: Math.round(body?.result?.daily?.cloudrate?.[i]?.avg * 100),
+                    cloudCover: scaleFinite(body?.result?.daily?.cloudrate?.[i]?.avg, 100, true),
                     // cloudCoverHighAltPct: 0, // Not given
                     // cloudCoverLowAltPct: 0, // Not given
                     // cloudCoverMidAltPct: 0, // Not given
@@ -1015,12 +1105,15 @@ export default class ColorfulClouds {
         return forecastDaily;
     }
 
-    #IsPercentProbabilityScale(values = []) {
-        return Array.isArray(values) && values.some(value => {
-            if (value === null || value === undefined || value === "") return false;
+    #IsPercentProbabilityScale(values = [], extractor = undefined) {
+        if (!Array.isArray(values)) return false;
+        for (let i = 0; i < values.length; i++) {
+            const value = extractor ? extractor(values[i]) : values[i];
+            if (value === null || value === undefined || value === "") continue;
             const num = Number(value);
-            return Number.isFinite(num) && num > 1;
-        });
+            if (Number.isFinite(num) && num > 1) return true;
+        }
+        return false;
     }
 
     #NormalizeProbability(value, isPercentScale = false) {
@@ -1219,22 +1312,23 @@ export default class ColorfulClouds {
             };
         }
 
-        const precipitationIntensity = Math.trunc((realtime.result.realtime.precipitation?.local?.intensity ?? 0) * 1000000) / 1000000;
+        const rt = realtime.result.realtime;
+        const precipitationIntensity = Math.trunc((rt.precipitation?.local?.intensity ?? 0) * 1000000) / 1000000;
         Console.info("✅ CurrentWeather");
         return {
             metadata: this.#Metadata(realtime.server_time ?? realtime.result.server_time, realtime.location, false, 5 * 60),
-            cloudCover: Math.round(realtime.result.realtime.cloudrate * 100),
-            ...Weather.ConvertWeatherCodeField(realtime.result.realtime.skycon),
-            humidity: Math.round(realtime.result.realtime.humidity * 100),
+            cloudCover: scaleFinite(rt.cloudrate, 100, true),
+            ...Weather.ConvertWeatherCodeField(rt.skycon),
+            humidity: scaleFinite(rt.humidity, 100, true),
             // uvIndex: Weather.ConvertDSWRF(body?.result?.realtime?.dswrf), // ConvertDSWRF 转换不准确
-            precipitationIntensity: precipitationIntensity,
+            precipitationIntensity,
             perceivedPrecipitationIntensity: ForecastNextHour.ConvertPrecipitationIntensity(precipitationIntensity, "mmph"),
-            pressure: realtime.result.realtime.pressure / 100,
-            temperature: realtime.result.realtime.temperature,
-            temperatureApparent: realtime.result.realtime.apparent_temperature,
-            visibility: realtime.result.realtime.visibility * 1000,
-            windDirection: this.#RoundUInt(realtime.result.realtime.wind.direction, 0, 360),
-            windSpeed: realtime.result.realtime.wind.speed,
+            pressure: scaleFinite(rt.pressure, 0.01),
+            temperature: rt.temperature,
+            temperatureApparent: rt.apparent_temperature,
+            visibility: scaleFinite(rt.visibility, 1000),
+            windDirection: this.#RoundUInt(rt.wind?.direction, 0, 360),
+            windSpeed: rt.wind?.speed,
         };
     }
 
@@ -1301,36 +1395,39 @@ export default class ColorfulClouds {
             };
         }
 
-        const isHourlyProbPercent = this.#IsPercentProbabilityScale(hourly.result.hourly.precipitation.map(item => item?.probability));
+        const h = hourly.result.hourly;
+        const skyconList = Array.isArray(h?.skycon) ? h.skycon : [];
+        const precipList = Array.isArray(h?.precipitation) ? h.precipitation : [];
+        const isHourlyProbPercent = this.#IsPercentProbabilityScale(precipList, item => item?.probability);
         Console.info("✅ ForecastHourly");
         return {
             metadata: this.#Metadata(hourly.server_time ?? hourly.result.server_time, hourly.location),
-            hours: Array.from({ length: hourly.result.hourly.skycon.length }, (_, i) => ({
-                cloudCover: scaleFinite(hourly.result.hourly.cloudrate?.[i]?.value, 100, true),
+            hours: Array.from({ length: skyconList.length }, (_, i) => ({
+                cloudCover: scaleFinite(h.cloudrate?.[i]?.value, 100, true),
                 // cloudCoverHighAltPct: 0, // Not given
                 // cloudCoverLowAltPct: 0, // Not given
                 // cloudCoverMidAltPct: 0, // Not given
-                ...Weather.ConvertWeatherCodeField(hourly.result.hourly.skycon[i].value),
+                ...Weather.ConvertWeatherCodeField(skyconList[i]?.value),
                 // daylight: false, // Not given
-                forecastStart: (Date.parse(hourly.result.hourly.skycon[i].datetime) / 1000) | 0,
-                humidity: scaleFinite(hourly.result.hourly.humidity?.[i]?.value, 100, true),
+                forecastStart: (Date.parse(skyconList[i]?.datetime) / 1000) | 0,
+                humidity: scaleFinite(h.humidity?.[i]?.value, 100, true),
                 // perceivedPrecipitationIntensity: "", // Not given
-                precipitationAmount: hourly.result.hourly.precipitation[i]?.value,
-                precipitationChance: this.#NormalizeProbability(hourly.result.hourly.precipitation[i]?.probability, isHourlyProbPercent),
+                precipitationAmount: precipList[i]?.value,
+                precipitationChance: this.#NormalizeProbability(precipList[i]?.probability, isHourlyProbPercent),
                 // precipitationIntensity: 0, // Not given
                 // precipitationType: "", // Not given
-                pressure: scaleFinite(hourly.result.hourly.pressure?.[i]?.value, 0.01),
+                pressure: scaleFinite(h.pressure?.[i]?.value, 0.01),
                 // pressureTrend: "", // Not given
                 // snowfallAmount: 0, // Not given
                 // snowfallIntensity: 0, // Not given
-                temperature: hourly.result.hourly.temperature[i]?.value,
-                temperatureApparent: hourly.result.hourly.apparent_temperature[i]?.value,
+                temperature: h.temperature?.[i]?.value,
+                temperatureApparent: h.apparent_temperature?.[i]?.value,
                 // temperatureDewPoint: 0, // Not given
                 // uvIndex: 0, // Not given
-                visibility: scaleFinite(hourly.result.hourly.visibility?.[i]?.value, 1000),
-                windDirection: this.#RoundUInt(hourly.result.hourly.wind[i]?.direction, 0, 360),
+                visibility: scaleFinite(h.visibility?.[i]?.value, 1000),
+                windDirection: this.#RoundUInt(h.wind?.[i]?.direction, 0, 360),
                 // windGust: 0, // Not given
-                windSpeed: hourly.result.hourly.wind[i]?.speed,
+                windSpeed: h.wind?.[i]?.speed,
             })),
         };
     }

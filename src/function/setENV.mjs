@@ -17,8 +17,7 @@ let cachedDefaultEnv = null;
 // 对象形式 $argument（单测/Surge）取全部键；字符串形式（Cloudflare Pages 路由传入 url.search.slice(1)）
 // 与 HonoWorkerAdapter.buildArgument 同口径，仅将大写字母开头的键视为插件 Settings 覆盖（如 LogLevel、DataSets），
 // 忽略苹果 WeatherKit 原生小写查询参数（timezone、dataSets、country 等），确保生产快速路径命中。
-const argumentOverrideKeys = () => {
-    const argument = globalThis.$argument;
+const argumentOverrideKeys = argument => {
     if (!argument) return [];
     if (typeof argument === "object") return Object.keys(argument);
     if (typeof argument === "string") {
@@ -41,20 +40,31 @@ const buildMemoizedReturn = cached => {
     return { Settings: { ...cached.Settings }, Caches: {}, Configs: memoizedConfigs };
 };
 
-export default function setENV(name, platforms, database) {
+export default function setENV(name, platforms, database, argumentOverride = undefined) {
     Console.info("☑️ Set Environment Variables");
+    const effectiveArgument = argumentOverride !== undefined ? argumentOverride : globalThis.$argument;
+    const hasOverride = argumentOverrideKeys(effectiveArgument).length > 0;
     if (
         cachedDefaultEnv &&
         cachedDefaultEnv.name === name &&
         cachedDefaultEnv.platforms === platforms &&
         cachedDefaultEnv.database === database &&
-        !argumentOverrideKeys().length &&
+        !hasOverride &&
         !Storage.getItem(name)
     ) {
         Console.info("✅ Set Environment Variables");
         return buildMemoizedReturn(cachedDefaultEnv);
     }
-    const { Settings, Caches, Configs } = getStorage(name, platforms, database);
+    const prevArgument = globalThis.$argument;
+    const shouldSwapArgument = argumentOverride !== undefined && argumentOverride !== prevArgument;
+    if (shouldSwapArgument) globalThis.$argument = argumentOverride;
+    let env;
+    try {
+        env = getStorage(name, platforms, database);
+    } finally {
+        if (shouldSwapArgument) globalThis.$argument = prevArgument;
+    }
+    const { Settings, Caches, Configs } = env;
     if (Console.logLevel === "INFO" || Console.logLevel === "DEBUG" || Console.logLevel === "ALL") Console.info(`typeof Settings: ${typeof Settings}`, `Settings: ${JSON.stringify(Settings, null, 2)}`);
     string2array("DataSets");
     string2array("Weather.Replace");
@@ -63,7 +73,7 @@ export default function setENV(name, platforms, database) {
     if (Configs.Locale) Configs.Locale = new Map(Configs.Locale);
     if (Configs.i18n) for (const type in Configs.i18n) Configs.i18n[type] = new Map(Configs.i18n[type]);
     Console.info("✅ Set Environment Variables");
-    if (!argumentOverrideKeys().length && !Storage.getItem(name)) {
+    if (!hasOverride && !Storage.getItem(name)) {
         cachedDefaultEnv = { name, platforms, database, Settings, Configs };
         return buildMemoizedReturn(cachedDefaultEnv);
     }

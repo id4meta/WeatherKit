@@ -4,6 +4,8 @@ import providerNameToLogo from "../function/providerNameToLogo.mjs";
 import ForecastNextHour from "./ForecastNextHour.mjs";
 import Weather from "./Weather.mjs";
 
+const TEXT_ENCODER = new TextEncoder();
+
 export default class QWeather {
     static #MaximumWeatherAlertPageSize = 2 * 1024 * 1024;
 
@@ -530,9 +532,12 @@ export default class QWeather {
             return { alerts: [], areaName: "", source: "QWeather" };
         }
         const html = String(sourceResponse.body ?? "");
-        const sourceSize = new TextEncoder().encode(html).byteLength;
-        Console.debug("QWeather.FetchWeatherAlertPage", `bodyBytes: ${sourceSize}`);
-        if (sourceSize > QWeather.#MaximumWeatherAlertPageSize) throw new RangeError("QWeather alert page is too large");
+        if (html.length > QWeather.#MaximumWeatherAlertPageSize) throw new RangeError("QWeather alert page is too large");
+        if (html.length * 4 > QWeather.#MaximumWeatherAlertPageSize) {
+            const sourceSize = TEXT_ENCODER.encode(html).byteLength;
+            if (Console.logLevel === "DEBUG" || Console.logLevel === "ALL") Console.debug("QWeather.FetchWeatherAlertPage", `bodyBytes: ${sourceSize}`);
+            if (sourceSize > QWeather.#MaximumWeatherAlertPageSize) throw new RangeError("QWeather alert page is too large");
+        }
 
         const extracted = QWeather.ExtractWeatherAlertPage(html);
         Console.info("✅ QWeather.FetchWeatherAlertPage", `alerts: ${extracted.alerts.length}`, `source: ${extracted.source}`);
@@ -587,7 +592,7 @@ export default class QWeather {
         } catch (error) {
             Console.error(`GeoAPI: ${error}`);
         } finally {
-            Console.debug(`metadata: ${JSON.stringify(metadata, null, 2)}`);
+            if (Console.logLevel === "DEBUG" || Console.logLevel === "ALL") Console.debug(`metadata: ${JSON.stringify(metadata, null, 2)}`);
             Console.info("✅ GeoAPI");
         }
         return metadata;
@@ -679,6 +684,8 @@ export default class QWeather {
             switch (body?.code) {
                 case "200": {
                     const timeStamp = (Date.now() / 1000) | 0;
+                    const rawPrecip = Number.parseFloat(body?.now?.precip);
+                    const precipitationIntensity = Number.isFinite(rawPrecip) ? rawPrecip : 0;
                     currentWeather = {
                         metadata: {
                             attributionUrl: body?.fxLink,
@@ -696,7 +703,8 @@ export default class QWeather {
                         cloudCover: Number.parseInt(body?.now?.cloud, 10),
                         ...Weather.ConvertWeatherCodeField(body?.now?.text),
                         humidity: Number.parseInt(body?.now?.humidity, 10),
-                        perceivedPrecipitationIntensity: Number.parseFloat(body?.now?.precip),
+                        precipitationIntensity,
+                        perceivedPrecipitationIntensity: ForecastNextHour.ConvertPrecipitationIntensity(precipitationIntensity, "mmph"),
                         pressure: Number.parseFloat(body?.now?.pressure),
                         temperature: Number.parseFloat(body?.now?.temp),
                         temperatureApparent: Number.parseFloat(body?.now?.feelsLike),
@@ -905,7 +913,7 @@ export default class QWeather {
     }
 
     async Hourly(hours = 168) {
-        Console.info("☑️ Hourly", `host: ${this.host}`);
+        Console.info("☑️ Hourly", `host: ${this.endpoint}`);
         const request = {
             url: `${this.endpoint}/v7/weather/${hours}h?location=${this.longitude},${this.latitude}`,
             headers: this.headers,
@@ -944,7 +952,7 @@ export default class QWeather {
                                 // perceivedPrecipitationIntensity: "", // Not given
                                 precipitationAmount: Number.parseFloat(hourly?.precip),
                                 precipitationChance: Number.parseInt(hourly?.pop, 10),
-                                precipitationIntensity: Number.parseInt(hourly?.precip, 10),
+                                precipitationIntensity: Number.parseFloat(hourly?.precip),
                                 // precipitationType: "", // Not given
                                 pressure: Number.parseFloat(hourly?.pressure),
                                 // pressureTrend: "", // Not given
@@ -984,7 +992,7 @@ export default class QWeather {
     }
 
     async Daily(days = 10) {
-        Console.info("☑️ Daily", `host: ${this.host}`);
+        Console.info("☑️ Daily", `host: ${this.endpoint}`);
         const request = {
             url: `${this.endpoint}/v7/weather/${days}d?location=${this.longitude},${this.latitude}`,
             headers: this.headers,
@@ -1010,11 +1018,12 @@ export default class QWeather {
                         temporarilyUnavailable: false,
                         sourceType: "STATION",
                     };
-                    const timezoneOffset = reportedTime.getTimezoneOffset();
+                    const offsetMatch = String(body?.updateTime ?? "").match(/([+-]\d{2}:\d{2}|Z)$/i);
+                    const tzOffset = offsetMatch ? offsetMatch[1] : "+08:00";
                     forecastDaily = {
                         metadata: metadata,
                         days: body?.daily?.map(daily => {
-                            const timeStamp = ((Date.parse(daily?.fxDate) / 1000) | 0) + timezoneOffset * 60; // 本地转 Unix 时间戳
+                            const timeStamp = Math.trunc(Date.parse(`${daily?.fxDate}T00:00:00${tzOffset}`) / 1000);
                             return {
                                 forecastStart: timeStamp,
                                 forecastEnd: timeStamp + 24 * 3600, // 24 hours
@@ -1219,7 +1228,7 @@ export default class QWeather {
     }
 
     #Metadata(attributionUrl = `https://www.qweather.com/`, sourceType = "MODELED", temporarilyUnavailable = false) {
-        const timeStamp = Date.now() / 1000;
+        const timeStamp = Math.trunc(Date.now() / 1000);
         return {
             longitude: this.longitude,
             providerName: "和风天气",
@@ -1252,7 +1261,7 @@ export default class QWeather {
      */
     #CreatePollutants(pollutantsObj, scaleCode) {
         Console.info("☑️ CreatePollutants");
-        Console.debug(`pollutantsObj: ${JSON.stringify(pollutantsObj)}`);
+        if (Console.logLevel === "DEBUG" || Console.logLevel === "ALL") Console.debug(`pollutantsObj: ${JSON.stringify(pollutantsObj)}`);
 
         // TODO: what is ppmC? https://dev.qweather.com/docs/resource/air-info/#pollutants
         const pollutants = pollutantsObj
@@ -1287,16 +1296,17 @@ export default class QWeather {
      */
     #CreatePollutantsV7(pollutantsObj) {
         Console.info("☑️ CreatePollutantsV7");
-        Console.debug(`pollutantsObj: ${JSON.stringify(pollutantsObj)}`);
+        if (Console.logLevel === "DEBUG" || Console.logLevel === "ALL") Console.debug(`pollutantsObj: ${JSON.stringify(pollutantsObj)}`);
 
         const { mgm3, ugm3 } = AirQuality.Config.Units.WeatherKit;
         const pollutants = Object.entries(pollutantsObj)
             .map(([name, amount]) => {
                 const parsedAmount = Number.parseFloat(amount);
+                const safeAmount = Number.isFinite(parsedAmount) ? parsedAmount : -1;
                 switch (name) {
                     case "co":
                         return {
-                            amount: AirQuality.ConvertUnit(parsedAmount ?? -1, mgm3, ugm3),
+                            amount: AirQuality.ConvertUnit(safeAmount, mgm3, ugm3),
                             pollutantType: this.#Config.Pollutants[name],
                             units: ugm3,
                         };
@@ -1308,7 +1318,7 @@ export default class QWeather {
                     case "pm25":
                     case "pm10":
                         return {
-                            amount: parsedAmount ?? -1,
+                            amount: safeAmount,
                             pollutantType: this.#Config.Pollutants[name],
                             units: ugm3,
                         };
@@ -1448,7 +1458,7 @@ export default class QWeather {
     }
 
     async YesterdayAirQuality(locationInfo) {
-        Console.info("☑️ YesterdayAirQuality", `locationInfo ${JSON.stringify(locationInfo)}`);
+        if (Console.logLevel === "INFO" || Console.logLevel === "DEBUG" || Console.logLevel === "ALL") Console.info("☑️ YesterdayAirQuality", `locationInfo ${JSON.stringify(locationInfo)}`);
         const failedAirQuality = {
             metadata: this.#Metadata(undefined, undefined, true),
             categoryIndex: -1,
@@ -1473,19 +1483,24 @@ export default class QWeather {
             return failedAirQuality;
         }
 
-        const hour = new Date().getHours();
-        const categoryIndex = Number.parseInt(historicalAir.airHourly[hour].level, 10);
-        const index = Number.parseInt(historicalAir.airHourly[hour].aqi, 10);
-        const pollutants = this.#CreatePollutantsV7(historicalAir.airHourly[hour]);
-        Console.debug(`hour: ${hour}`, `index: ${index}`);
+        const cnHour = (new Date().getUTCHours() + 8) % 24;
+        const hourlyEntry = historicalAir.airHourly[cnHour] ?? historicalAir.airHourly[0];
+        if (!hourlyEntry) {
+            Console.error("YesterdayAirQuality", `Empty airHourly(${locationInfo.id})`);
+            return failedAirQuality;
+        }
+        const categoryIndex = Number.parseInt(hourlyEntry.level, 10);
+        const index = Number.parseInt(hourlyEntry.aqi, 10);
+        const pollutants = this.#CreatePollutantsV7(hourlyEntry);
+        Console.debug(`hour: ${cnHour}`, `index: ${index}`);
 
-        Console.info("✅ YesterdayAirQuality", `pollutants: ${JSON.stringify(pollutants)}`, `categoryIndex: ${categoryIndex}`);
+        if (Console.logLevel === "INFO" || Console.logLevel === "DEBUG" || Console.logLevel === "ALL") Console.info("✅ YesterdayAirQuality", `pollutants: ${JSON.stringify(pollutants)}`, `categoryIndex: ${categoryIndex}`);
         return {
             metadata: this.#Metadata(historicalAir.fxLink),
             categoryIndex,
             index,
             pollutants,
-            primaryPollutant: this.#Config.Pollutants[historicalAir.airHourly[hour].primary] || "NOT_AVAILABLE",
+            primaryPollutant: this.#Config.Pollutants[hourlyEntry.primary] || "NOT_AVAILABLE",
             scale: AirQuality.ToWeatherKitScale(AirQuality.Config.Scales.HJ6332012.weatherKitScale),
         };
     }
@@ -1514,14 +1529,20 @@ export default class QWeather {
      * @param {string} value HTML 文本 / HTML text.
      * @returns {string} 纯文本 / Plain text.
      */
+    // HTML 数字实体码点校验：非有限、越界或落在代理区时保留原始实体文本，避免 String.fromCodePoint 抛 RangeError。
+    static #DecodeCodePoint(entity, codePoint) {
+        if (!Number.isFinite(codePoint) || codePoint < 0 || codePoint > 0x10ffff || (codePoint >= 0xd800 && codePoint <= 0xdfff)) return entity;
+        return String.fromCodePoint(codePoint);
+    }
+
     static #DecodeWeatherAlertPageHTML(value) {
         const normalized = String(value ?? "")
             .replace(/<br\s*\/?\s*>/gi, "\n")
             .replace(/<[^>]*>/g, "")
             .replace(/&nbsp;|&#160;/gi, " ")
             .replace(/&apos;/gi, "&#39;")
-            .replace(/&#(\d+);/g, (_, number) => String.fromCodePoint(Number(number)))
-            .replace(/&#x([0-9a-f]+);/gi, (_, number) => String.fromCodePoint(Number.parseInt(number, 16)));
+            .replace(/&#(\d+);/g, (entity, number) => QWeather.#DecodeCodePoint(entity, Number(number)))
+            .replace(/&#x([0-9a-f]+);/gi, (entity, number) => QWeather.#DecodeCodePoint(entity, Number.parseInt(number, 16)));
         return _.unescape(normalized)
             .replace(/\r/g, "")
             .replace(/[ \t]+\n/g, "\n")

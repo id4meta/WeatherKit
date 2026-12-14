@@ -19,14 +19,14 @@ test("buildArgument leaves the request URL untouched without uppercase-leading q
     const result = HonoWorkerAdapter.buildArgument($request);
     assert.equal(result, $request);
     assert.equal($request.url, url, "no uppercase-leading keys means no rewrite");
-    assert.equal(globalThis.$argument, "country=CN&dataSets=currentWeather");
+    assert.equal($request._argument, "country=CN&dataSets=currentWeather");
 });
 
 test("buildArgument strips uppercase-leading query keys and rewrites the request URL", () => {
     const $request = { headers: {}, method: "GET", url: "https://weatherkit.test/api/v3/weather/zh-Hans/22.54/114.06?LogLevel=DEBUG&country=CN&dataSets=currentWeather" };
     HonoWorkerAdapter.buildArgument($request);
     assert.equal($request.url, "https://weatherkit.test/api/v3/weather/zh-Hans/22.54/114.06?country=CN&dataSets=currentWeather");
-    assert.equal(globalThis.$argument, "LogLevel=DEBUG&country=CN&dataSets=currentWeather", "the original query string stays available as $argument");
+    assert.equal($request._argument, "LogLevel=DEBUG&country=CN&dataSets=currentWeather", "the original query string stays available as _argument");
 });
 
 test("cleanupResponseHeaders removes hop-by-hop headers regardless of casing", () => {
@@ -38,4 +38,10 @@ test("cleanupResponseHeaders removes hop-by-hop headers regardless of casing", (
         "X-Custom": "keep",
     });
     assert.deepEqual(cleaned, { "Content-Type": "application/json", "X-Custom": "keep" });
+});
+
+test("routeRewrite maps pages.dev api/ rest path to weatherkit.apple.com", () => {
+    const url = HonoWorkerAdapter.routeRewrite(new URL("https://demo.pages.dev/api/v3/weather/zh-CN/29.37/113.13"), "api/v3/weather/zh-CN/29.37/113.13");
+    assert.equal(url.hostname, "weatherkit.apple.com");
+    assert.equal(url.pathname, "/api/v3/weather/zh-CN/29.37/113.13");
 });

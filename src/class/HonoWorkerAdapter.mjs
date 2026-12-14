@@ -45,6 +45,8 @@
  * Hono worker runtime adapter.
  */
 const REQUEST_HEADER_BLACKLIST = new Set(["connection", "content-length", "host", "x-forwarded-proto", "x-real-ip"]);
+const RESPONSE_HEADER_SKIP = new Set(["content-encoding", "content-length", "transfer-encoding"]);
+const TEXT_ENCODER = new TextEncoder();
 
 export default class HonoWorkerAdapter {
     /**
@@ -69,7 +71,15 @@ export default class HonoWorkerAdapter {
             default:
             case url.hostname.endsWith(".pages.dev"):
             case url.hostname.endsWith(".workers.dev"): {
-                const [host, ...path] = `${restPath}`.split("/");
+                const normalizedRest = `${restPath}`.replace(/^\/+/, "");
+                if (normalizedRest.startsWith("api/")) {
+                    url.protocol = "https:";
+                    url.hostname = "weatherkit.apple.com";
+                    url.port = "443";
+                    url.pathname = `/${normalizedRest}`;
+                    break;
+                }
+                const [host, ...path] = normalizedRest.split("/");
                 if (!host) break;
                 url.protocol = "https:";
                 url.hostname = host;
@@ -136,8 +146,7 @@ export default class HonoWorkerAdapter {
      * @returns {WorkerHeaders} 清理后的响应头 / Cleaned response headers.
      */
     static cleanupResponseHeaders(headers = {}) {
-        const skip = new Set(["content-encoding", "content-length", "transfer-encoding"]);
-        return Object.fromEntries(Object.entries(headers).filter(([key]) => !skip.has(key.toLowerCase())));
+        return Object.fromEntries(Object.entries(headers).filter(([key]) => !RESPONSE_HEADER_SKIP.has(key.toLowerCase())));
     }
 
     /**
@@ -159,7 +168,7 @@ export default class HonoWorkerAdapter {
                     : body instanceof ArrayBuffer
                       ? new Uint8Array(body)
                       : typeof body === "string"
-                        ? new TextEncoder().encode(body)
+                        ? TEXT_ENCODER.encode(body)
                         : null;
             if (rawBytes && rawBytes.byteLength >= 2048) {
                 const respHeaders = new Headers();
@@ -171,7 +180,9 @@ export default class HonoWorkerAdapter {
                     }
                 }
                 respHeaders.set("Content-Encoding", "gzip");
-                respHeaders.set("Vary", "Accept-Encoding");
+                const existingVary = respHeaders.get("Vary");
+                if (!existingVary) respHeaders.set("Vary", "Accept-Encoding");
+                else if (!/\baccept-encoding\b/i.test(existingVary)) respHeaders.set("Vary", `${existingVary}, Accept-Encoding`);
                 const compressed = new Blob([rawBytes]).stream().pipeThrough(new CompressionStream("gzip"));
                 return new Response(compressed, { status, headers: respHeaders, encodeBody: "manual" });
             }
@@ -194,12 +205,12 @@ export default class HonoWorkerAdapter {
      * @returns {WorkerRequest} 标准化请求对象 / Normalized request object.
      */
     static buildArgument($request = {}) {
-        if ($request.headers.$argument) {
-            globalThis.$argument = $request.headers.$argument;
+        if ($request.headers?.$argument) {
+            $request._argument = $request.headers.$argument;
             delete $request.headers.$argument;
         } else {
             const url = new URL($request.url);
-            globalThis.$argument = url.search.slice(1);
+            $request._argument = url.search.slice(1);
             const argumentKeys = [...url.searchParams.keys()].filter(k => /^[A-Z]/.test(k));
             if (argumentKeys.length > 0) {
                 argumentKeys.forEach(k => url.searchParams.delete(k));

@@ -26,7 +26,7 @@ export async function Request($request) {
      * 设置
      * @type {{Settings: import('./types').Settings}}
      */
-    const { Settings, Caches, Configs } = setENV("iRingo", "WeatherKit", database);
+    const { Settings, Caches, Configs } = setENV("iRingo", "WeatherKit", database, $request?._argument);
     // 方法判断
     switch ($request.method) {
         case "POST":

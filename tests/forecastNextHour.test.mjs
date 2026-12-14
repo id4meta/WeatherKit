@@ -512,3 +512,54 @@ test("Minute inherits snow phase from context when the description has no phase 
     assert.deepEqual(summaries[0].condition, ["SNOW"]);
     assert.equal(summaries[0].clear, false);
 });
+
+test("ApplyStopDwell emits stopping-soon [STOP, CLEAR] within 2 minutes and historical dwell within 10 minutes", () => {
+    // BASE_TIME 非整分钟对齐（余 20 秒），驻留构造按整分钟 stopTime 计算，取对齐基准。
+    const dwellBase = BASE_TIME - (BASE_TIME % 60);
+    const dryMinutes = Array.from({ length: 60 }, (_, i) => ({
+        precipitationChance: 0,
+        precipitationIntensity: 0,
+        perceivedPrecipitationIntensity: 0,
+        startTime: dwellBase + i * 60,
+        condition: "CLEAR",
+        summaryCondition: "CLEAR",
+        clear: true,
+    }));
+
+    // 阶段 1：刚停 60 秒
+    const stage1 = ForecastNextHour.ApplyStopDwell(dryMinutes, {
+        lastRainAt: dwellBase - 60,
+        precipitationType: "RAIN",
+        minuteStemp: dwellBase,
+        now: dwellBase,
+    });
+    assert.equal(stage1.applied, true);
+    const s1Summaries = ForecastNextHour.Summary(stage1.minutes, "v3");
+    const s1Conditions = ForecastNextHour.Condition(s1Summaries, "v3");
+    assert.deepEqual(s1Conditions.map(c => c.forecastToken), ["STOP", "CLEAR"]);
+    assert.equal(s1Conditions[0].parameters[0].date, dwellBase + 60);
+
+    // 阶段 2：停雨 5 分钟（300 秒）
+    const stage2 = ForecastNextHour.ApplyStopDwell(dryMinutes, {
+        lastRainAt: dwellBase - 300,
+        precipitationType: "SNOW",
+        minuteStemp: dwellBase,
+        now: dwellBase,
+    });
+    assert.equal(stage2.applied, true);
+    assert.equal(stage2.forecastStart, dwellBase - 360);
+    const s2Summaries = ForecastNextHour.Summary(stage2.minutes, "v3");
+    const s2Conditions = ForecastNextHour.Condition(s2Summaries, "v3");
+    assert.deepEqual(s2Conditions.map(c => c.forecastToken), ["STOP", "CLEAR"]);
+    assert.equal(s2Conditions[0].beginCondition, "SNOW");
+    assert.equal(s2Conditions[0].endTime, dwellBase - 300);
+
+    // 超过 10 分钟驻留期后不再触发
+    const expired = ForecastNextHour.ApplyStopDwell(dryMinutes, {
+        lastRainAt: dwellBase - 660,
+        precipitationType: "RAIN",
+        minuteStemp: dwellBase,
+        now: dwellBase,
+    });
+    assert.equal(expired.applied, false);
+});

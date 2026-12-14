@@ -31,7 +31,7 @@ export default new Hono()
                         const params = wkContext?.parameters ?? parseWeatherKitURL(reqUrl);
                         const country = wkContext?.country ?? resolveCountryForResponse(reqUrl, params);
                         params.country = country;
-                        const { Settings } = wkContext?.env ?? setENV("iRingo", "WeatherKit", database);
+                        const { Settings } = wkContext?.env ?? setENV("iRingo", "WeatherKit", database, $request?._argument);
                         const token = Settings?.API?.ColorfulClouds?.Token || "Y2FpeXVuX25vdGlmeQ==";
                         const ds = new Set(params.dataSets);
                         if (country === "CN") {

@@ -36,6 +36,8 @@ export default class ForecastNextHour {
     // 并以 forecastEnd 封顶（有效期不超过分钟预报本身的覆盖终点）。
     static ExpirationInterval = 5 * 60;
     static ClearExpirationInterval = 60 * 60;
+    static StopDwellInterval = 10 * 60;
+    static StoppingSoonWindow = 2 * 60;
 
     static #Configs = {
         Pollutants: {
@@ -465,5 +467,71 @@ export default class ForecastNextHour {
         //Console.debug(`perceivedPrecipitationIntensity: ${perceivedPrecipitationIntensity}`);
         //Console.info(`✅ ConvertPrecipitationIntensity`);
         return perceivedPrecipitationIntensity;
+    }
+    /**
+     * 当未来一小时全无有效降水、但刚停雨仍在驻留窗口内时，按苹果 [STOP, CLEAR] 协议结构
+     * 构造「即将停止（0–2 分钟）」或「刚停止驻留（2–10 分钟）」分钟序列。
+     * @param {Array} minutes - 已由 Minute() 处理的分钟数组
+     * @param {{ lastRainAt: number, precipitationType: string, minuteStemp: number, now?: number, dwellSeconds?: number }} options
+     * @returns {{ applied: boolean, minutes: Array, forecastStart: number, dwellEnd: number }}
+     */
+    static ApplyStopDwell(minutes = [], { lastRainAt, precipitationType = "RAIN", minuteStemp, now = minuteStemp, dwellSeconds = ForecastNextHour.StopDwellInterval } = {}) {
+        if (!Array.isArray(minutes) || minutes.length === 0 || !Number.isFinite(lastRainAt) || !Number.isFinite(minuteStemp)) {
+            return { applied: false, minutes, forecastStart: minuteStemp, dwellEnd: 0 };
+        }
+        const elapsed = now - lastRainAt;
+        if (elapsed <= 0 || elapsed > dwellSeconds) {
+            return { applied: false, minutes, forecastStart: minuteStemp, dwellEnd: 0 };
+        }
+        const type = precipitationType === "SNOW" || precipitationType === "SLEET" ? precipitationType : "RAIN";
+        const lightCondition = type === "SNOW" ? "FLURRIES" : type === "SLEET" ? "SLEET" : "DRIZZLE";
+        const stopTime = Math.floor(lastRainAt / 60) * 60;
+        const dwellEnd = stopTime + dwellSeconds;
+        if (now >= dwellEnd) {
+            return { applied: false, minutes, forecastStart: minuteStemp, dwellEnd: 0 };
+        }
+
+        // 阶段 1：刚停 0–120 秒，首分钟保留 1 分钟微弱收尾降水 -> [STOP(FIRST_AT = minuteStemp + 60), CLEAR]
+        if (elapsed <= ForecastNextHour.StoppingSoonWindow || stopTime >= minuteStemp) {
+            const updated = minutes.map((minute, index) => {
+                if (index !== 0) return minute;
+                return {
+                    ...minute,
+                    precipitationIntensity: Math.max(Number(minute.precipitationIntensity) || 0, 0.08),
+                    perceivedPrecipitationIntensity: 0.1,
+                    precipitationChance: Math.max(Number(minute.precipitationChance) || 0, 40),
+                    condition: lightCondition,
+                    summaryCondition: type,
+                    clear: false,
+                };
+            });
+            return { applied: true, minutes: updated, forecastStart: minuteStemp, dwellEnd };
+        }
+
+        // 阶段 2：停雨 120–600 秒，在头部回拨至 stopTime - 60 构造 1 分钟历史降水尾段 + CLEAR 驻留段
+        const prefix = [
+            {
+                perceivedPrecipitationIntensity: 0.1,
+                precipitationChance: 40,
+                precipitationIntensity: 0.08,
+                startTime: stopTime - 60,
+                condition: lightCondition,
+                summaryCondition: type,
+                clear: false,
+            },
+        ];
+        for (let ts = stopTime; ts < minuteStemp; ts += 60) {
+            prefix.push({
+                perceivedPrecipitationIntensity: 0,
+                precipitationChance: 0,
+                precipitationIntensity: 0,
+                startTime: ts,
+                condition: "CLEAR",
+                summaryCondition: "CLEAR",
+                clear: true,
+            });
+        }
+        const combined = [...prefix, ...minutes].slice(0, 85);
+        return { applied: true, minutes: combined, forecastStart: stopTime - 60, dwellEnd };
     }
 }

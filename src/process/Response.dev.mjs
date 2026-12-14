@@ -31,7 +31,7 @@ export async function Response($request, $response) {
      * @type {{Settings: import('./types').Settings}}
      */
     const _wkContext = $request?._wkContext;
-    const { Settings, Caches, Configs } = _wkContext?.env ?? setENV("iRingo", "WeatherKit", database);
+    const { Settings, Caches, Configs } = _wkContext?.env ?? setENV("iRingo", "WeatherKit", database, $request?._argument);
     Console.logLevel = Settings.LogLevel;
     // 创建空数据
     let body = {};
@@ -114,7 +114,8 @@ export async function Response($request, $response) {
                                     const replaceWeather = async (name, inject) => {
                                         const original = body[name];
                                         try {
-                                            const result = await inject(original === undefined ? undefined : JSON.parse(JSON.stringify(original)));
+                                            const copy = name === "weatherAlerts" && Array.isArray(original?.alerts) && original.alerts.length > 0 ? structuredClone(original) : original;
+                                            const result = await inject(copy);
                                             if (!result || result === original) return;
                                             if (result?.metadata && result.metadata.temporarilyUnavailable !== true) {
                                                 body[name] = result;
@@ -336,7 +337,7 @@ export async function Response($request, $response) {
                                     const replaceWeather = async (name, inject) => {
                                         const original = body[name];
                                         try {
-                                            const copy = name === "weatherAlerts" ? (original ? structuredClone(original) : undefined) : original;
+                                            const copy = name === "weatherAlerts" && Array.isArray(original?.alerts) && original.alerts.length > 0 ? structuredClone(original) : original;
                                             const result = await inject(copy, Settings, enviroments);
                                             if (!result || result === original) return;
                                             if (result?.metadata && result.metadata.temporarilyUnavailable !== true) {
@@ -346,7 +347,7 @@ export async function Response($request, $response) {
                                                     result.metadata.readTime !== original.metadata?.readTime ||
                                                     result.metadata.expireTime !== original.metadata?.expireTime ||
                                                     result.detailsUrl !== original.detailsUrl;
-                                                if (metadataChanged || JSON.stringify(result) !== JSON.stringify(original)) patch[name] = result;
+                                                if (metadataChanged || (name === "weatherAlerts" && JSON.stringify(result) !== JSON.stringify(original))) patch[name] = result;
                                             }
                                         } catch (error) {
                                             Console.warn("WeatherKit.api.v3.weather", `preserved ${name}: ${error?.name ?? "Error"}`);
@@ -544,6 +545,11 @@ export function syncCurrentConditionWithNextHour(currentWeather, forecastNextHou
     const hasPerceived = typeof firstMinute?.perceivedPrecipitationIntensity === "number" && Number.isFinite(firstMinute.perceivedPrecipitationIntensity);
     const firstPerceived = Number(firstMinute?.perceivedPrecipitationIntensity);
     const firstSummary = Array.isArray(forecastNextHour.summary) ? forecastNextHour.summary[0] : undefined;
+    const readTime = Number(forecastNextHour.metadata?.readTime);
+    // 停雨驻留阶段 2：summary[0] 为过去的历史降水尾段（endTime <= readTime），当前已停雨，禁止把实况改回降水
+    if (firstSummary?.clear === false && Number.isFinite(readTime) && Number.isFinite(firstSummary.endTime) && firstSummary.endTime > 0 && firstSummary.endTime <= readTime) {
+        return false;
+    }
     const summaryConditions = Array.isArray(firstSummary?.condition) ? firstSummary.condition : firstSummary?.condition == null ? [] : [firstSummary.condition];
     const summaryPrecipitating = firstSummary?.clear === false && summaryConditions.some(condition => PRECIP_SUMMARY_CONDITIONS.has(condition));
     const precipitatingNow = (Number.isFinite(firstPerceived) && firstPerceived >= 0.1) || summaryPrecipitating;
@@ -665,6 +671,7 @@ const PRECIP_SUMMARY_CONDITIONS = new Set([
     "SNOW",
     "FLURRIES",
     "HEAVY_SNOW",
+    "POSSIBLE_FLURRIES",
     "SLEET",
     "POSSIBLE_SLEET",
 ]);
@@ -1067,16 +1074,16 @@ async function InjectComparison(airQuality, currentIndexProvider, Settings, Cach
      * [Technical Assistance Document for the Reporting of Daily Air Quality – the Air Quality Index (AQI)]{@link https://www.airnow.gov/sites/default/files/2020-05/aqi-technical-assistance-document-sept2018.pdf}
      */
     const isEPA454_B18007 = currentIndexProvider => {
-        Console.info("☑️ isHJ6332012", `currentIndexProvider: ${currentIndexProvider}`);
+        Console.info("☑️ isEPA454_B18007", `currentIndexProvider: ${currentIndexProvider}`);
 
         switch (currentIndexProvider) {
             case "WAQI":
             case "ColorfulCloudsUS": {
-                Console.info("✅ isHJ6332012", true);
+                Console.info("✅ isEPA454_B18007", true);
                 return true;
             }
             default: {
-                Console.info("✅ isHJ6332012", false);
+                Console.info("✅ isEPA454_B18007", false);
                 return false;
             }
         }
@@ -1220,13 +1227,13 @@ async function InjectComparison(airQuality, currentIndexProvider, Settings, Cach
         }
         case "ColorfulCloudsCN": {
             // Use injected AQI or ColorfulClouds AQI depends on data source
-            const comparisonAirQuality = colorfulCloudsComparison(false, isHJ6332012(currentIndexProvider, airQuality?.scale, Settings) ? airQuality?.categoryIndex : undefined);
+            const comparisonAirQuality = await colorfulCloudsComparison(false, isHJ6332012(currentIndexProvider, airQuality?.scale, Settings) ? airQuality?.categoryIndex : undefined);
             Console.info("✅ InjectComparison");
             return comparisonAirQuality;
         }
         case "ColorfulCloudsUS":
         default: {
-            const comparisonAirQuality = colorfulCloudsComparison(true, isEPA454_B18007(currentIndexProvider) ? airQuality?.categoryIndex : undefined);
+            const comparisonAirQuality = await colorfulCloudsComparison(true, isEPA454_B18007(currentIndexProvider) ? airQuality?.categoryIndex : undefined);
             Console.info("✅ InjectComparison");
             return comparisonAirQuality;
         }
