@@ -308,11 +308,42 @@ test("Summary keeps the final minute switch as its own segment in v3", () => {
         summaries.map(summary => summary.clear),
         [false, true, false, true],
     );
-    assert.equal("endTime" in summaries[3], false);
+    assert.equal(summaries[3].endTime, BASE_TIME + 60 * 60);
 
     const conditions = ForecastNextHour.Condition(summaries, "v3");
     assert.ok(conditions.length > 0);
     assert.equal(conditions.length, 4);
+    assert.equal(conditions[3].forecastToken, "CLEAR");
+    assert.equal(conditions[3].endTime, BASE_TIME + 60 * 60);
+});
+
+test("Summary and Condition carry the window endTime across a v3 START countdown", () => {
+    const minutes = Array.from({ length: 85 }, (_, index) => {
+        const raining = index >= 6;
+        return {
+            summaryCondition: raining ? "RAIN" : "CLEAR",
+            condition: raining ? "RAIN" : "CLEAR",
+            clear: !raining,
+            startTime: BASE_TIME + index * 60,
+            precipitationChance: raining ? 100 : 0,
+            precipitationIntensity: raining ? 1 : 0,
+        };
+    });
+
+    const summaries = ForecastNextHour.Summary(minutes, "v3");
+    assert.equal(summaries.length, 2);
+    assert.equal(summaries[0].endTime, BASE_TIME + 6 * 60);
+    assert.equal(summaries[1].endTime, BASE_TIME + 60 * 60);
+
+    const conditions = ForecastNextHour.Condition(summaries, "v3");
+    assert.deepEqual(
+        conditions.map(condition => condition.forecastToken),
+        ["START", "CONSTANT"],
+    );
+    assert.equal(conditions[0].endTime, conditions[1].startTime);
+    assert.equal(conditions[0].parameters[0].date, conditions[1].startTime);
+    assert.equal(conditions[1].endTime, BASE_TIME + 60 * 60);
+    assert.ok(conditions[1].endTime > conditions[0].endTime);
 });
 
 test("Summary ignores rain beyond the 60-minute window in v3", () => {

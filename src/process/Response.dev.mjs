@@ -16,6 +16,14 @@ import parseWeatherKitURL from "../function/parseWeatherKitURL.mjs";
 import providerNameToLogo from "../function/providerNameToLogo.mjs";
 import setENV from "../function/setENV.mjs";
 /***************** Processing *****************/
+// 改写响应体后移除旧正文长度、编码与缓存验证头并禁止缓存：苹果 CN 原始
+// 响应不含逐分钟产品，其 Cache-Control/ETag 若原样透传，可能阻断客户端
+// 在逐分钟倒计时跨段时自动刷新。未改写时不调用，保持原样透传。
+function tightenCacheHeaders($response) {
+    for (const key of Object.keys($response.headers ?? {})) if (["content-length", "content-encoding", "etag", "last-modified", "content-md5", "digest", "cache-control"].includes(key.toLowerCase())) delete $response.headers[key];
+    $response.headers["Cache-Control"] = "no-store";
+}
+
 export async function Response($request, $response) {
     // 解构URL
     const url = new URL($request.url);
@@ -169,8 +177,7 @@ export async function Response($request, $response) {
                                 if (changed) {
                                     // 改写后移除旧正文长度、编码与缓存验证头；bodyBytes 旧载荷一并移除。
                                     // After rewriting, drop stale length/encoding/cache-validation headers and any old bodyBytes payload.
-                                    for (const key of Object.keys($response.headers ?? {})) if (["content-length", "content-encoding", "etag", "last-modified", "content-md5", "digest", "cache-control"].includes(key.toLowerCase())) delete $response.headers[key];
-                                    $response.headers["Cache-Control"] = "no-store";
+                                    tightenCacheHeaders($response);
                                     $response.bodyBytes = undefined;
                                     $response.body = text;
                                 }
@@ -301,6 +308,7 @@ export async function Response($request, $response) {
                                     syncCurrentConditionWithNextHour(body.currentWeather, body.forecastNextHour);
                                     sanitizeResponseMetadata(body);
                                     rawBody = WeatherKit2.encode(ByteBuffer, body);
+                                    if (dataSets.length > 0) tightenCacheHeaders($response);
                                     break;
                                 }
                                 case url.pathname.startsWith("/api/v3/weather/"): {
@@ -445,7 +453,10 @@ export async function Response($request, $response) {
                                     sanitizeResponseMetadata(body, patch);
                                     adaptWK3ConditionCode(patch);
                                     adaptWK3PrecipitationAmount(patch);
-                                    if (Object.keys(patch).length > 0) rawBody = WeatherKit3.encode(ByteBuffer, patch);
+                                    if (Object.keys(patch).length > 0) {
+                                        rawBody = WeatherKit3.encode(ByteBuffer, patch);
+                                        tightenCacheHeaders($response);
+                                    }
                                     break;
                                 }
                             }

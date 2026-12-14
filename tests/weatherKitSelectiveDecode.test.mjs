@@ -837,3 +837,46 @@ test("CurrentSyncDiag tags ds from raw parameters.dataSets, not the filtered lis
         globalThis.$argument = originalArgument;
     }
 });
+
+// 第 73 轮：二进制分支实际注入改写后收紧缓存头，未注入时原样透传。
+test("binary injection tightens cache headers, untouched responses keep them", async t => {
+    const originalArgument = globalThis.$argument;
+    const originalHttpClient = globalThis.$httpClient;
+    globalThis.$argument = { DataSets: "forecastNextHour", LogLevel: "OFF", NextHour: { Provider: "QWeather" }, Storage: "Argument" };
+    globalThis.$httpClient = {
+        get(_request, callback) {
+            callback(undefined, { headers: {}, status: 200 }, JSON.stringify(qWeatherMinutelyAPI));
+        },
+    };
+    t.mock.method(WeatherKit2, "decode", () => ({}));
+    t.mock.method(WeatherKit2, "encode", () => new Uint8Array([1]));
+    const staleHeaders = () => ({
+        "Content-Type": "application/vnd.apple.flatbuffer",
+        "Cache-Control": "max-age=3600",
+        ETag: '"stale-etag"',
+        "Content-Length": "12345",
+    });
+    try {
+        for (const handler of [Response, ResponseDev]) {
+            const injected = await runResponseHandler(
+                handler,
+                { url: "https://weatherkit.apple.com/api/v2/weather/zh-Hans-CN/22.5431/114.0579?country=CN&dataSets=forecastNextHour" },
+                { bodyBytes: new Uint8Array([0]), headers: staleHeaders() },
+            );
+            assert.equal(injected.headers["Cache-Control"], "no-store");
+            assert.equal(injected.headers.ETag, undefined);
+            assert.equal(injected.headers["Content-Length"], undefined);
+
+            const untouched = await runResponseHandler(
+                handler,
+                { url: "https://weatherkit.apple.com/api/v2/weather/zh-Hans-CN/22.5431/114.0579?country=CN&dataSets=news" },
+                { bodyBytes: new Uint8Array([0]), headers: staleHeaders() },
+            );
+            assert.equal(untouched.headers["Cache-Control"], "max-age=3600");
+            assert.equal(untouched.headers.ETag, '"stale-etag"');
+        }
+    } finally {
+        globalThis.$argument = originalArgument;
+        globalThis.$httpClient = originalHttpClient;
+    }
+});
