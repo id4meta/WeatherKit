@@ -422,7 +422,21 @@ export async function Response($request, $response) {
                                     );
                                     const effectiveCurrentWeather = patch.currentWeather ?? body.currentWeather;
                                     const effectiveNextHour = patch.forecastNextHour ?? body.forecastNextHour;
-                                    if (syncCurrentConditionWithNextHour(effectiveCurrentWeather, effectiveNextHour)) patch.currentWeather = effectiveCurrentWeather;
+                                    const cwBeforeCond = Array.isArray(effectiveCurrentWeather?.conditionCode)
+                                        ? effectiveCurrentWeather.conditionCode[0]
+                                        : effectiveCurrentWeather?.conditionCode;
+                                    const synced = syncCurrentConditionWithNextHour(effectiveCurrentWeather, effectiveNextHour);
+                                    if (synced) patch.currentWeather = effectiveCurrentWeather;
+                                    logCurrentSyncDiag({
+                                        dataSets,
+                                        country: parameters.country,
+                                        parameters,
+                                        enviroments,
+                                        cwBeforeCond,
+                                        effectiveCurrentWeather,
+                                        effectiveNextHour,
+                                        synced,
+                                    });
                                     sanitizeResponseMetadata(body, patch);
                                     adaptWK3ConditionCode(patch);
                                     adaptWK3PrecipitationAmount(patch);
@@ -538,8 +552,9 @@ export function adaptWK3PrecipitationAmount(patch) {
 /**
  * 当逐分钟雷达确认当前正在有效降水时，将无降水实况天况同步为对应雨/雪况，
  * 并将实况降水强度/体感降水强度向上对齐至首分钟数值，避免 Slot 1 与 Slot 5 跨槽位失步。
- * 单向同步：不因逐分钟无降水而回退已有降水实况（第 13 轮撤回结论），
- * 也不用逐分钟相态覆盖已降水实况的相态。
+ * 单向同步：不因逐分钟无降水而回退已有降水实况（第 13 轮撤回结论）；
+ * 实况已是降水态时，仅允许相态纠正与强度向上升级，强对流/暴雪实况不被降级覆盖，
+ * 不对 START（几分钟后才下）预同步。
  * @param {any} currentWeather - 当前天气数据对象
  * @param {any} forecastNextHour - 未来一小时降水数据对象
  * @returns {boolean} 是否改写了 conditionCode / precipitationIntensity / perceivedPrecipitationIntensity 任一字段
@@ -565,9 +580,9 @@ export function syncCurrentConditionWithNextHour(currentWeather, forecastNextHou
 
     let changed = false;
 
-    if (NO_RAIN_CONDITIONS.has(currentCondition)) {
-        // 原始相态优先取首分钟 condition，其次 summary 条件，最后 summary.maxCondition；
-        // 写入实况前必须映射为合法 WeatherCondition：POSSIBLE_* 与 SLEET/HAIL 不是合法实况枚举。
+    // 原始相态优先取首分钟 condition，其次 summary 条件，最后 summary.maxCondition；
+    // 写入实况前必须映射为合法 WeatherCondition：POSSIBLE_* 与 SLEET/HAIL 不是合法实况枚举。
+    const resolveTargetCondition = () => {
         const rawCondition =
             typeof firstMinute?.condition === "string" && firstMinute.condition && firstMinute.condition !== "CLEAR"
                 ? firstMinute.condition
@@ -612,10 +627,31 @@ export function syncCurrentConditionWithNextHour(currentWeather, forecastNextHou
             if (firstSummary?.maxCondition === "DRIZZLE" || firstSummary?.maxCondition === "POSSIBLE_DRIZZLE") nextCondition = "DRIZZLE";
             else nextCondition = "RAIN";
         }
-        if (nextCondition !== currentCondition) {
-            Console.info("syncCurrentConditionWithNextHour", `conditionCode: ${currentWeather.conditionCode} -> ${nextCondition}`, `firstMinuteIntensity: ${firstIntensity}`);
-            currentWeather.conditionCode = isConditionArray ? [nextCondition] : nextCondition;
-            changed = true;
+        return nextCondition;
+    };
+
+    const isNoRain = NO_RAIN_CONDITIONS.has(currentCondition);
+    const isProtectedSevere = PROTECTED_SEVERE_CONDITIONS.has(currentCondition);
+    const shouldCheckPrecipUpgrade =
+        !isNoRain &&
+        !isProtectedSevere &&
+        hasPerceived &&
+        firstMinute.perceivedPrecipitationIntensity >= 0.1 &&
+        Object.prototype.hasOwnProperty.call(PRECIP_PHASE_GROUP, currentCondition);
+
+    if (isNoRain || shouldCheckPrecipUpgrade) {
+        const nextCondition = resolveTargetCondition();
+        if (nextCondition && nextCondition !== currentCondition) {
+            const currentPhase = PRECIP_PHASE_GROUP[currentCondition];
+            const nextPhase = PRECIP_PHASE_GROUP[nextCondition];
+            const currentRank = PRECIP_SEVERITY_RANK[currentCondition] ?? 0;
+            const nextRank = PRECIP_SEVERITY_RANK[nextCondition] ?? 0;
+            const allowUpdate = isNoRain || (nextPhase && nextPhase !== currentPhase) || nextRank > currentRank;
+            if (allowUpdate) {
+                Console.info("syncCurrentConditionWithNextHour", `conditionCode: ${currentWeather.conditionCode} -> ${nextCondition}`, `firstMinuteIntensity: ${firstIntensity}`);
+                currentWeather.conditionCode = isConditionArray ? [nextCondition] : nextCondition;
+                changed = true;
+            }
         }
     }
 
@@ -638,6 +674,51 @@ export function syncCurrentConditionWithNextHour(currentWeather, forecastNextHou
     }
 
     return changed;
+}
+
+/**
+ * 实况/逐分钟不一致诊断日志：仅 CN 注入路径、单侧降水刷新或同响应不一致时打 1 行 warn，
+ * 常温无雨零日志，不含 Token。用于区分客户端分数据集缓存、sync 盲区、Worker 缓存分裂、
+ * 彩云 skycon 滞后与 reportedTime 滞后五类归因。
+ */
+function logCurrentSyncDiag({ dataSets, country, parameters, enviroments, cwBeforeCond, effectiveCurrentWeather, effectiveNextHour, synced }) {
+    if (country !== "CN") return;
+    const hasCw = dataSets.includes("currentWeather");
+    const hasNh = dataSets.includes("forecastNextHour");
+    if (!hasCw && !hasNh) return;
+
+    const firstMin = Array.isArray(effectiveNextHour?.minutes) ? effectiveNextHour.minutes[0] : undefined;
+    const minP0 = Number.isFinite(Number(firstMin?.perceivedPrecipitationIntensity)) ? Number(firstMin.perceivedPrecipitationIntensity) : 0;
+    const minToken = effectiveNextHour?.condition?.[0]?.forecastToken ?? "NONE";
+    const nhHasRainOrStart = minP0 >= 0.1 || minToken === "START" || minToken === "START_STOP" || minToken === "STOP" || minToken === "STOP_START" || minToken === "CONSTANT";
+
+    const finalCwCond = Array.isArray(effectiveCurrentWeather?.conditionCode)
+        ? effectiveCurrentWeather.conditionCode[0]
+        : (effectiveCurrentWeather?.conditionCode ?? "NONE");
+    const cwIsPrecip = Object.prototype.hasOwnProperty.call(PRECIP_PHASE_GROUP, finalCwCond) || PROTECTED_SEVERE_CONDITIONS.has(finalCwCond);
+
+    const dsTag = hasCw && hasNh ? "cw+nh" : hasNh ? "nh_only" : "cw_only";
+    const isSingleSidePrecip = (dsTag === "nh_only" && nhHasRainOrStart) || (dsTag === "cw_only" && cwIsPrecip);
+    const isMismatch =
+        dsTag === "cw+nh" &&
+        nhHasRainOrStart &&
+        (synced || NO_RAIN_CONDITIONS.has(cwBeforeCond) || (PRECIP_PHASE_GROUP[cwBeforeCond] && firstMin?.summaryCondition && PRECIP_PHASE_GROUP[cwBeforeCond] !== firstMin.summaryCondition));
+
+    if (!isSingleSidePrecip && !isMismatch) return;
+
+    const cc = enviroments?.colorfulClouds;
+    const rtMeta = cc?.getCacheMeta?.("realtime");
+    const minMeta = cc?.getCacheMeta?.("minutely");
+    const rtDiag = cc?.getCacheMeta?.("lastRealtimeDiag");
+    const nowSec = Math.floor(Date.now() / 1000);
+    const rtServerLag = rtDiag?.serverTime ? nowSec - rtDiag.serverTime : -1;
+    const lonBucket = Number.isFinite(Number(parameters?.longitude)) ? Number(parameters.longitude).toFixed(2) : "?";
+    const latBucket = Number.isFinite(Number(parameters?.latitude)) ? Number(parameters.latitude).toFixed(2) : "?";
+
+    Console.warn(
+        "CurrentSyncDiag",
+        `ds=${dsTag} bucket=${lonBucket},${latBucket} skycon=${rtDiag?.skycon || "-"} cwBefore=${cwBeforeCond || "-"} cwAfter=${finalCwCond} minP0=${minP0} minToken=${minToken} synced=${synced} rt=${rtMeta?.source || "-"}/${rtMeta?.ageSec ?? -1}s min=${minMeta?.source || "-"}/${minMeta?.ageSec ?? -1}s lag=${rtServerLag}s`,
+    );
 }
 
 /**
@@ -683,6 +764,30 @@ const PRECIP_SUMMARY_CONDITIONS = new Set([
     "SLEET",
     "POSSIBLE_SLEET",
 ]);
+const PRECIP_PHASE_GROUP = {
+    DRIZZLE: "RAIN",
+    RAIN: "RAIN",
+    HEAVY_RAIN: "RAIN",
+    FLURRIES: "SNOW",
+    SNOW: "SNOW",
+    HEAVY_SNOW: "SNOW",
+    SLEET: "SLEET",
+    FREEZING_DRIZZLE: "SLEET",
+    FREEZING_RAIN: "SLEET",
+};
+const PRECIP_SEVERITY_RANK = {
+    DRIZZLE: 1,
+    FLURRIES: 1,
+    FREEZING_DRIZZLE: 1,
+    RAIN: 2,
+    SNOW: 2,
+    SLEET: 2,
+    FREEZING_RAIN: 2,
+    HEAVY_RAIN: 3,
+    HEAVY_SNOW: 3,
+};
+// 强对流/暴雪实况不被逐分钟降级覆盖
+const PROTECTED_SEVERE_CONDITIONS = new Set(["THUNDERSTORMS", "ISOLATED_THUNDERSTORMS", "SCATTERED_THUNDERSTORMS", "STRONG_STORMS", "BLIZZARD"]);
 const SANITIZE_SKIP_KEYS = new Set(["hours", "minutes", "summary", "condition", "pollutants", "parameters"]);
 
 /**

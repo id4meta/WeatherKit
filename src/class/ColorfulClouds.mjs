@@ -87,6 +87,13 @@ export default class ColorfulClouds {
 
     #inflight = {};
 
+    // 缓存命中来源与年龄（供 CurrentSyncDiag 诊断日志读取，不参与编码输出）
+    #cacheMeta = {};
+
+    getCacheMeta(kind) {
+        return this.#cacheMeta[kind];
+    }
+
     #Config = {
         Language: {
             "": "zh_CN",
@@ -253,16 +260,27 @@ export default class ColorfulClouds {
         })());
     }
 
-    async #FetchJsonWithEdgeCache(cacheKey, hardTtlSeconds, fetcher, subfield = "", softTtlSeconds = hardTtlSeconds) {
+    async #FetchJsonWithEdgeCache(cacheKey, hardTtlSeconds, fetcher, subfield = "", softTtlSeconds = hardTtlSeconds, metaKind = "") {
         const isCacheable = body => body?.status === "ok" && (!subfield || body?.result?.[subfield]?.status === "ok");
         const hardTtlMs = hardTtlSeconds * 1000;
         const softTtlMs = softTtlSeconds * 1000;
+        const recordMeta = (source, cachedAtMs) => {
+            if (!metaKind) return;
+            this.#cacheMeta[metaKind] = {
+                source,
+                ageSec: Math.max(0, Math.round((Date.now() - cachedAtMs) / 1000)),
+            };
+        };
         // L1 内存命中：软过期内直接返回；软硬之间返回旧值并后台 SWR 刷新；超硬过期删除后回源。
         const l1Entry = l1Get(cacheKey);
         if (l1Entry) {
             const age = Date.now() - l1Entry.cachedAt;
-            if (age < l1Entry.softTtlMs) return l1Entry.body;
+            if (age < l1Entry.softTtlMs) {
+                recordMeta("l1", l1Entry.cachedAt);
+                return l1Entry.body;
+            }
             if (age < l1Entry.hardTtlMs && l1Entry.softTtlMs < l1Entry.hardTtlMs) {
+                recordMeta("l1_swr", l1Entry.cachedAt);
                 this.#TriggerSwr(cacheKey, hardTtlSeconds, softTtlSeconds, fetcher, subfield);
                 return l1Entry.body;
             }
@@ -281,11 +299,13 @@ export default class ColorfulClouds {
                         const age = Number.isFinite(cachedAt) ? Date.now() - cachedAt : 0;
                         if (age < softTtlMs) {
                             l1Set(cacheKey, parsed, softTtlMs, hardTtlMs, Number.isFinite(cachedAt) ? cachedAt : Date.now());
+                            recordMeta("l2", Number.isFinite(cachedAt) ? cachedAt : Date.now());
                             return parsed;
                         }
                         if (age < hardTtlMs && softTtlMs < hardTtlMs) {
                             l1Set(cacheKey, parsed, softTtlMs, hardTtlMs, Number.isFinite(cachedAt) ? cachedAt : Date.now());
                             this.#TriggerSwr(cacheKey, hardTtlSeconds, softTtlSeconds, fetcher, subfield);
+                            recordMeta("l2_swr", Number.isFinite(cachedAt) ? cachedAt : Date.now());
                             return parsed;
                         }
                     }
@@ -295,7 +315,9 @@ export default class ColorfulClouds {
 
         const body = await fetcher();
         if (isCacheable(body)) {
-            l1Set(cacheKey, body, softTtlMs, hardTtlMs);
+            const nowMs = Date.now();
+            l1Set(cacheKey, body, softTtlMs, hardTtlMs, nowMs);
+            recordMeta("origin", nowMs);
             await this.#WriteEdgeCache(cacheKey, hardTtlSeconds, body);
         }
         return body;
@@ -330,8 +352,10 @@ export default class ColorfulClouds {
             try {
                 const body = await this.#FetchJsonWithEdgeCache(
                     this.#BuildCacheKey("realtime", "", 2),
-                    120,
+                    60,
                     () => this.#FetchWithTimeout(request).then(response => JSON.parse(response?.body ?? "{}")),
+                    "realtime",
+                    60,
                     "realtime",
                 );
                 switch (body?.status) {
@@ -403,6 +427,8 @@ export default class ColorfulClouds {
                     this.#BuildCacheKey("minutely", "", 2),
                     120,
                     () => this.#FetchWithTimeout(request).then(response => JSON.parse(response?.body ?? "{}")),
+                    "minutely",
+                    120,
                     "minutely",
                 );
                 switch (body?.status) {
@@ -580,13 +606,15 @@ export default class ColorfulClouds {
                             break;
                     }
                     const realtimeKey = this.#BuildCacheKey("realtime", "", 2);
-                    l1Set(realtimeKey, this.#cache.realtime, 120 * 1000, 120 * 1000);
-                    writeTasks.push(this.#WriteEdgeCache(realtimeKey, 120, this.#cache.realtime));
+                    l1Set(realtimeKey, this.#cache.realtime, 60 * 1000, 60 * 1000);
+                    this.#cacheMeta.realtime = { source: "weather", ageSec: 0 };
+                    writeTasks.push(this.#WriteEdgeCache(realtimeKey, 60, this.#cache.realtime));
                 }
                 if (body?.result?.minutely?.status === "ok") {
                     this.#cache.minutely = { status: "ok", server_time: serverTime, location, result: { minutely: body.result.minutely } };
                     const minutelyKey = this.#BuildCacheKey("minutely", "", 2);
                     l1Set(minutelyKey, this.#cache.minutely, 120 * 1000, 120 * 1000);
+                    this.#cacheMeta.minutely = { source: "weather", ageSec: 0 };
                     writeTasks.push(this.#WriteEdgeCache(minutelyKey, 120, this.#cache.minutely));
                 }
                 if (body?.result?.hourly?.status === "ok") {
@@ -1333,6 +1361,11 @@ export default class ColorfulClouds {
             };
         }
         const precipitationIntensity = Math.trunc((rt.precipitation?.local?.intensity ?? 0) * 1000000) / 1000000;
+        // 原始 skycon 与 server_time 供 CurrentSyncDiag 诊断日志读取，不污染返回对象
+        this.#cacheMeta.lastRealtimeDiag = {
+            skycon: rt.skycon ?? "",
+            serverTime: realtime.server_time ?? realtime.result.server_time ?? 0,
+        };
         Console.info("✅ CurrentWeather");
         return {
             metadata: this.#Metadata(realtime.server_time ?? realtime.result.server_time, realtime.location, false, 5 * 60),

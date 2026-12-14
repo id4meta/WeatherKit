@@ -77,7 +77,7 @@ test("Edge cache serves the second new instance with one upstream fetch", async 
     }
 });
 
-test("Edge cache key never contains the token and stores max-age=120", async () => {
+test("Edge cache key never contains the token and stores max-age=60", async () => {
     const originalFetch = globalThis.fetch;
     const originalCaches = globalThis.caches;
     globalThis.fetch = async () => new Response(JSON.stringify(realtimeResponse(20)));
@@ -89,7 +89,7 @@ test("Edge cache key never contains the token and stores max-age=120", async () 
         assert.equal(mockCache.putCalls.length, 1);
         assert.equal(mockCache.putCalls[0].url, "https://cache.internal/caiyun/v2.6/realtime/114.06,22.54?lang=zh_CN");
         assert.ok(!mockCache.putCalls[0].url.includes("test-token"), `cache key must not contain the token, got ${mockCache.putCalls[0].url}`);
-        assert.ok(mockCache.putCalls[0].cacheControl.includes("max-age=120"), `Cache-Control must contain max-age=120, got ${mockCache.putCalls[0].cacheControl}`);
+        assert.ok(mockCache.putCalls[0].cacheControl.includes("max-age=60"), `Cache-Control must contain max-age=60, got ${mockCache.putCalls[0].cacheControl}`);
     } finally {
         globalThis.fetch = originalFetch;
         globalThis.caches = originalCaches;
@@ -394,7 +394,7 @@ test("prefetchWeather cold hit backfills 4 memory caches and 4 edge caches with 
         assert.ok(router.calls[0].includes("/weather?"), `expected a single /weather fetch, got ${router.calls[0]}`);
         assert.equal(mockCache.putCalls.length, 4);
         const byUrl = Object.fromEntries(mockCache.putCalls.map(call => [call.url, call.cacheControl]));
-        assert.ok(byUrl["https://cache.internal/caiyun/v2.6/realtime/114.06,22.54?lang=zh_CN"]?.includes("max-age=120"), `realtime put: ${JSON.stringify(mockCache.putCalls)}`);
+        assert.ok(byUrl["https://cache.internal/caiyun/v2.6/realtime/114.06,22.54?lang=zh_CN"]?.includes("max-age=60"), `realtime put: ${JSON.stringify(mockCache.putCalls)}`);
         assert.ok(byUrl["https://cache.internal/caiyun/v2.6/minutely/114.06,22.54?lang=zh_CN"]?.includes("max-age=120"), `minutely put: ${JSON.stringify(mockCache.putCalls)}`);
         assert.ok(byUrl["https://cache.internal/caiyun/v2.6/hourly/114.06,22.54?lang=zh_CN&steps=273"]?.includes("max-age=1800"), `hourly put: ${JSON.stringify(mockCache.putCalls)}`);
         assert.ok(byUrl["https://cache.internal/caiyun/v2.6/daily/114.06,22.54?lang=zh_CN&steps=11"]?.includes("max-age=3600"), `daily put: ${JSON.stringify(mockCache.putCalls)}`);
