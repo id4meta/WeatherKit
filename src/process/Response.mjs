@@ -318,14 +318,7 @@ export async function Response($request, $response) {
                                     // 解码选中的可注入产品（注入用）与仅做归属清理的非注入产品（兜底清理用）；
                                     // 其余根产品保持原始 arena；解码失败的产品保留原始 arena，不参与注入与重写。
                                     const dataSets = parameters.dataSets.filter(dataSet => Settings.DataSets.includes(dataSet) && ["airQuality", "currentWeather", "forecastDaily", "forecastHourly", "forecastNextHour", "weatherAlerts"].includes(dataSet));
-                                    if (parameters.country !== "CN") {
-                                        // 临时诊断（第 74 轮）：抓苹果原厂逐分钟段结构，抓完删除。
-                                        try {
-                                            const { json: nativeBody } = WeatherKit3.decodeWithReport(ByteBuffer, ["forecastNextHour"]);
-                                            logNativeNextHourDiag(parameters, nativeBody?.forecastNextHour);
-                                        } catch {}
-                                        break;
-                                    }
+                                    if (parameters.country !== "CN") break;
                                     const sweepDataSets =
                                         parameters.country === "CN"
                                             ? parameters.dataSets.filter(dataSet => ["dataNotice", "forecastPeriodic", "historicalComparisons", "weatherChanges", "news"].includes(dataSet))
@@ -704,17 +697,6 @@ export function syncCurrentConditionWithNextHour(currentWeather, forecastNextHou
  * 常温无雨零日志，不含 Token。用于区分客户端分数据集缓存、sync 盲区、Worker 缓存分裂、
  * 彩云 skycon 滞后与 reportedTime 滞后五类归因。
  */
-// 临时诊断（第 74 轮）：记录苹果原厂 forecastNextHour 的段结构，抓完删除。
-function logNativeNextHourDiag(parameters, nextHour) {
-    if (!nextHour) return;
-    const base = nextHour.forecastStart ?? 0;
-    const rel = t => (Number.isFinite(t) ? t - base : "-");
-    const summary = (nextHour.summary ?? []).map(s => `${Array.isArray(s.condition) ? s.condition[0] : s.condition}@${rel(s.startTime)}..${rel(s.endTime)}${s.clear ? "C" : "P"}`).join(",");
-    const condition = (nextHour.condition ?? []).map(c => `${c.forecastToken}@${rel(c.startTime)}..${rel(c.endTime)}[${(c.parameters ?? []).map(p => `${p.type}:${rel(p.date)}`).join("/")}]`).join(",");
-    const meta = nextHour.metadata ?? {};
-    Console.warn("NativeNextHourDiag", `country=${parameters.country} coord=${parameters.latitude},${parameters.longitude} minutes=${nextHour.minutes?.length ?? "-"} span=${rel(nextHour.forecastEnd)} read=${rel(meta.readTime)} reported=${rel(meta.reportedTime)} expire=${rel(meta.expireTime)} source=${meta.sourceType ?? "-"} summary=[${summary}] condition=[${condition}]`);
-}
-
 function logCurrentSyncDiag({ dataSets, country, parameters, enviroments, cwBeforeCond, effectiveCurrentWeather, effectiveNextHour, synced }) {
     if (country !== "CN") return;
     // ds 按客户端原始 parameters.dataSets 判定，避免 Settings.DataSets 过滤后误报 nh_only。

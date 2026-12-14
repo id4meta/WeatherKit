@@ -313,12 +313,9 @@ export default class ForecastNextHour {
             }
         }
         if (version === "v3") {
-            // WK3 末段写入 summary 60 分钟窗口终点：倒计时跨段（START→CONSTANT）
-            // 时客户端按 startTime <= now < endTime 匹配活跃段，省略 endTime
-            //（FlatBuffer 读为 0）会使末段永不命中、卡片在归零瞬间消失。
-            Summary.endTime = minutes[Length - 1].startTime + 60;
+            delete Summary.endTime;
         } else {
-            Summary.endTime = 0; // ⚠️WK2 空值写零
+            Summary.endTime = 0; // ⚠️WK2 空值写零，WK3 开放式末段省略 endTime
         }
         if (isDebug) Console.debug(`Summaries[${Length - 1}]`, JSON.stringify({ ...minutes[Length - 1], ...Summary }, null, 2));
         Summaries.push({ ...Summary });
@@ -352,9 +349,6 @@ export default class ForecastNextHour {
             const next = summaries[i + 1];
             const afterNext = summaries[i + 2];
 
-            // 末段 CLEAR/CONSTANT：v3 写入 summary 窗口终点供跨段匹配，
-            // 外部 summaries 无有限 endTime 时保持省略；v2 写零。
-            const lastSegmentEnd = version === "v3" ? (Number.isFinite(current.endTime) ? { endTime: current.endTime } : {}) : { endTime: 0 };
             if (current.clear) {
                 if (!next) {
                     Conditions.push({
@@ -363,7 +357,7 @@ export default class ForecastNextHour {
                         forecastToken: "CLEAR",
                         parameters: [],
                         startTime: current.startTime,
-                        ...lastSegmentEnd,
+                        ...(version === "v3" ? {} : { endTime: 0 }),
                     });
                 } else if (afterNext) {
                     Conditions.push({
@@ -394,7 +388,7 @@ export default class ForecastNextHour {
                     forecastToken: "CONSTANT",
                     parameters: [],
                     startTime: current.startTime,
-                    ...lastSegmentEnd,
+                    ...(version === "v3" ? {} : { endTime: 0 }),
                 });
             } else if (afterNext) {
                 Conditions.push({
