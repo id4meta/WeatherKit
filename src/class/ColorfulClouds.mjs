@@ -1299,6 +1299,22 @@ export default class ColorfulClouds {
             };
         }
         const precipitationIntensity = Math.trunc((rt.precipitation?.local?.intensity ?? 0) * 1000000) / 1000000;
+        const perceivedIntensity = ForecastNextHour.ConvertPrecipitationIntensity(precipitationIntensity, "mmph");
+        const weatherCodeField = Weather.ConvertWeatherCodeField(rt.skycon);
+        // 单实况自校准：skycon 无雨（或未知省略）但实况自身雨强已达有效降水时，
+        // 按干球温度补 conditionCode，避免带雨量却显示多云（单独刷新 currentWeather 无 sync 兜底）。
+        // 集合仅含 ConvertWeatherCode 实际产出的无雨枚举（MOSTLY_CLOUDY/BREEZY 非产出值，不列）。
+        const NO_RAIN_REALTIME = new Set(["CLEAR", "MOSTLY_CLEAR", "PARTLY_CLOUDY", "CLOUDY", "HAZE", "FOGGY", "WINDY"]);
+        if ((!weatherCodeField.conditionCode || NO_RAIN_REALTIME.has(weatherCodeField.conditionCode)) && perceivedIntensity >= 0.1) {
+            const temp = Number(rt.temperature);
+            if (Number.isFinite(temp) && temp <= 0.5) {
+                weatherCodeField.conditionCode = perceivedIntensity > 2 ? "HEAVY_SNOW" : perceivedIntensity > 1 ? "SNOW" : "FLURRIES";
+            } else if (Number.isFinite(temp) && temp <= 2.5) {
+                weatherCodeField.conditionCode = "FREEZING_DRIZZLE";
+            } else {
+                weatherCodeField.conditionCode = perceivedIntensity > 2 ? "HEAVY_RAIN" : perceivedIntensity > 1 ? "RAIN" : "DRIZZLE";
+            }
+        }
         // 原始 skycon 与 server_time 供 CurrentSyncDiag 诊断日志读取，不污染返回对象
         this.#cacheMeta.lastRealtimeDiag = {
             skycon: rt.skycon ?? "",
@@ -1308,11 +1324,11 @@ export default class ColorfulClouds {
         return {
             metadata: this.#Metadata(realtime.server_time ?? realtime.result.server_time, realtime.location, false, 5 * 60),
             cloudCover: scaleFinite(rt.cloudrate, 100, true),
-            ...Weather.ConvertWeatherCodeField(rt.skycon),
+            ...weatherCodeField,
             humidity: scaleFinite(rt.humidity, 100, true),
             // uvIndex: Weather.ConvertDSWRF(body?.result?.realtime?.dswrf), // ConvertDSWRF 转换不准确
             precipitationIntensity,
-            perceivedPrecipitationIntensity: ForecastNextHour.ConvertPrecipitationIntensity(precipitationIntensity, "mmph"),
+            perceivedPrecipitationIntensity: perceivedIntensity,
             pressure: scaleFinite(rt.pressure, 0.01),
             temperature: rt.temperature,
             temperatureApparent: rt.apparent_temperature,

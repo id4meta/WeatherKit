@@ -882,3 +882,25 @@ test("Minutely inherits snow phase from same-instance CurrentWeather without ext
         globalThis.caches = originalCaches;
     }
 });
+
+// 第 81 轮：单实况自校准——skycon=CLOUDY 但 local.intensity=0.5 mm/h（perceived>=0.1）
+// 时按干球温度补 conditionCode：10°C -> DRIZZLE，0°C -> FLURRIES。
+test("CurrentWeather self-calibrates conditionCode from local intensity when skycon is dry", async () => {
+    const originalFetch = globalThis.fetch;
+    const originalCaches = globalThis.caches;
+    globalThis.caches = undefined;
+    try {
+        for (const [temperature, expected] of [[10, "DRIZZLE"], [0, "FLURRIES"]]) {
+            const body = realtimeResponse(temperature, 0.5);
+            body.result.realtime.skycon = "CLOUDY";
+            globalThis.fetch = async () => new Response(JSON.stringify(body));
+            const result = await newInstance().CurrentWeather();
+            assert.equal(result.conditionCode, expected, `temperature ${temperature} must self-calibrate to ${expected}`);
+            assert.ok(result.perceivedPrecipitationIntensity >= 0.1);
+            ColorfulClouds.clearL1Cache();
+        }
+    } finally {
+        globalThis.fetch = originalFetch;
+        globalThis.caches = originalCaches;
+    }
+});

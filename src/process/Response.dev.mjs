@@ -566,10 +566,11 @@ export function adaptWK3PrecipitationAmount(patch) {
 }
 
 /**
- * 当逐分钟雷达确认当前正在有效降水时，将无降水实况天况同步为对应雨/雪况，
- * 并将实况降水强度/体感降水强度向上对齐至首分钟数值，避免 Slot 1 与 Slot 5 跨槽位失步。
- * 单向同步：不因逐分钟无降水而回退已有降水实况（第 13 轮撤回结论）；
- * 实况已是降水态时，仅允许相态纠正与强度向上升级，强对流/暴雪实况不被降级覆盖，
+ * 当逐分钟雷达确认当前正在有效降水时，将实况天况与雨强对齐当前生效分钟，
+ * 避免 Slot 1 与 Slot 5 跨槽位失步。按 readTime 定位当前分钟/当前摘要段，
+ * 消除 minutely 缓存 60–179 秒错读过期 minutes[0] 漏同步。
+ * 单向同步：不因逐分钟无降水而回退已有降水实况（第 13 轮撤回结论，永不降回无雨）；
+ * 降水态内部允许双向档位/相态/雨强对齐，强对流/暴雪实况不被降级覆盖，
  * 不对 START（几分钟后才下）预同步。
  * @param {any} currentWeather - 当前天气数据对象
  * @param {any} forecastNextHour - 未来一小时降水数据对象
@@ -579,112 +580,108 @@ export function syncCurrentConditionWithNextHour(currentWeather, forecastNextHou
     if (!currentWeather || !forecastNextHour) return false;
     const isConditionArray = Array.isArray(currentWeather.conditionCode);
     const currentCondition = isConditionArray ? currentWeather.conditionCode[0] : currentWeather.conditionCode;
-    const firstMinute = Array.isArray(forecastNextHour.minutes) ? forecastNextHour.minutes[0] : undefined;
-    const firstIntensity = Number(firstMinute?.precipitationIntensity);
-    const hasPerceived = typeof firstMinute?.perceivedPrecipitationIntensity === "number" && Number.isFinite(firstMinute.perceivedPrecipitationIntensity);
-    const firstPerceived = Number(firstMinute?.perceivedPrecipitationIntensity);
-    const firstSummary = Array.isArray(forecastNextHour.summary) ? forecastNextHour.summary[0] : undefined;
-    const readTime = Number(forecastNextHour.metadata?.readTime);
-    // 停雨驻留阶段 2：summary[0] 为过去的历史降水尾段（endTime <= readTime），当前已停雨，禁止把实况改回降水
-    if (firstSummary?.clear === false && Number.isFinite(readTime) && Number.isFinite(firstSummary.endTime) && firstSummary.endTime > 0 && firstSummary.endTime <= readTime) {
+
+    const minutes = Array.isArray(forecastNextHour.minutes) ? forecastNextHour.minutes : [];
+    const summaries = Array.isArray(forecastNextHour.summary) ? forecastNextHour.summary : [];
+
+    // 按当前 readTime 定位客户端正在展示的「现在」分钟与摘要段，而非死板读可能已过期 1–2 分钟的 minutes[0]
+    const readTime = Number(currentWeather?.metadata?.readTime ?? forecastNextHour?.metadata?.readTime);
+    const forecastStart = Number(forecastNextHour?.forecastStart ?? minutes[0]?.startTime);
+    let activeIndex = 0;
+    if (minutes.length > 0 && Number.isFinite(readTime) && Number.isFinite(forecastStart) && readTime > forecastStart) {
+        activeIndex = Math.min(minutes.length - 1, Math.floor((readTime - forecastStart) / 60));
+    }
+    const activeMinute = minutes[activeIndex];
+    const locatedSummary = Number.isFinite(readTime)
+        ? summaries.find(item => {
+              const start = Number(item?.startTime);
+              const end = Number(item?.endTime);
+              if (!Number.isFinite(start)) return false;
+              return readTime >= start && (!(Number.isFinite(end) && end > 0) || readTime < end);
+          })
+        : undefined;
+    const activeSummary = locatedSummary ?? summaries[0];
+
+    // 过期首段防御守卫：若命中的摘要段本身已结束，不污染实况
+    if (Number.isFinite(activeSummary?.endTime) && activeSummary.endTime > 0 && Number.isFinite(readTime) && activeSummary.endTime <= readTime) {
         return false;
     }
-    const summaryConditions = Array.isArray(firstSummary?.condition) ? firstSummary.condition : firstSummary?.condition == null ? [] : [firstSummary.condition];
-    const summaryPrecipitating = firstSummary?.clear === false && summaryConditions.some(condition => PRECIP_SUMMARY_CONDITIONS.has(condition));
-    const precipitatingNow = (Number.isFinite(firstPerceived) && firstPerceived >= 0.1) || summaryPrecipitating;
-    if (!precipitatingNow) return false;
+    // readTime 命中的当前段为无雨段（如历史降水尾段之后已停雨）：当前未降水，
+    // 不得凭过期分钟 perceived 把实况改回降水（保留第 67–72 轮防污染语义）
+    if (locatedSummary && locatedSummary.clear === true) return false;
+
+    const activeIntensity = Number(activeMinute?.precipitationIntensity);
+    const hasPerceived = typeof activeMinute?.perceivedPrecipitationIntensity === "number" && Number.isFinite(activeMinute.perceivedPrecipitationIntensity);
+    const activePerceived = Number(activeMinute?.perceivedPrecipitationIntensity);
+    const summaryConditions = Array.isArray(activeSummary?.condition) ? activeSummary.condition : activeSummary?.condition == null ? [] : [activeSummary.condition];
+    const summaryRaining = activeSummary?.clear === false && summaryConditions.some(condition => PRECIP_SUMMARY_CONDITIONS.has(condition));
+    const rainingNow = (hasPerceived && activePerceived >= 0.1) || summaryRaining;
+    if (!rainingNow) return false;
 
     let changed = false;
 
-    // 原始相态优先取首分钟 condition，其次 summary 条件，最后 summary.maxCondition；
-    // 写入实况前必须映射为合法 WeatherCondition：POSSIBLE_* 与 SLEET/HAIL 不是合法实况枚举。
     const resolveTargetCondition = () => {
-        const rawCondition =
-            typeof firstMinute?.condition === "string" && firstMinute.condition && firstMinute.condition !== "CLEAR"
-                ? firstMinute.condition
-                : (summaryConditions.find(condition => PRECIP_SUMMARY_CONDITIONS.has(condition)) ?? firstSummary?.maxCondition);
-        let nextCondition;
-        switch (rawCondition) {
-            case "SLEET":
-            case "POSSIBLE_SLEET":
-            case "HAIL":
-            case "POSSIBLE_HAIL":
-                nextCondition = "FREEZING_DRIZZLE";
-                break;
-            case "SNOW":
-            case "FLURRIES":
-            case "HEAVY_SNOW":
-            case "POSSIBLE_FLURRIES":
-                if (Number.isFinite(firstPerceived) && firstPerceived > 2) nextCondition = "HEAVY_SNOW";
-                else if (Number.isFinite(firstPerceived) && firstPerceived > 1) nextCondition = "SNOW";
-                else if (Number.isFinite(firstPerceived) && firstPerceived >= 0.1) nextCondition = "FLURRIES";
-                else nextCondition = rawCondition === "FLURRIES" ? "FLURRIES" : "SNOW";
-                break;
-            case "POSSIBLE_DRIZZLE":
-                nextCondition = "DRIZZLE";
-                break;
-            case "RAIN":
-            case "DRIZZLE":
-            case "HEAVY_RAIN":
-            case "THUNDERSTORMS":
-            case "FREEZING_DRIZZLE":
-            case "BLIZZARD":
-                nextCondition = rawCondition;
-                break;
-            default:
-                break;
+        const raw = typeof activeMinute?.condition === "string" && activeMinute.condition && activeMinute.condition !== "CLEAR" ? activeMinute.condition : undefined;
+        // 复用第 67 轮合法实况枚举映射（禁止写入 POSSIBLE_*，HAIL -> FREEZING_DRIZZLE）
+        const LEGAL_CURRENT_MAP = {
+            POSSIBLE_DRIZZLE: "DRIZZLE",
+            POSSIBLE_RAIN: "DRIZZLE",
+            POSSIBLE_FLURRIES: "FLURRIES",
+            POSSIBLE_SNOW: "SNOW",
+            POSSIBLE_SLEET: "FREEZING_DRIZZLE",
+            SLEET: "FREEZING_DRIZZLE",
+            HAIL: "FREEZING_DRIZZLE",
+            POSSIBLE_HAIL: "FREEZING_DRIZZLE",
+        };
+        if (raw) {
+            // 雪系按当前 perceived 分档（保留第 67 轮语义：SNOW 原始值不直写）
+            if ((raw === "SNOW" || raw === "FLURRIES" || raw === "HEAVY_SNOW") && hasPerceived) {
+                if (activePerceived > 2) return "HEAVY_SNOW";
+                if (activePerceived > 1) return "SNOW";
+                if (activePerceived >= 0.1) return "FLURRIES";
+            }
+            return LEGAL_CURRENT_MAP[raw] ?? raw;
         }
-        if (nextCondition === undefined && Number.isFinite(firstPerceived)) {
-            if (firstPerceived > 2) nextCondition = "HEAVY_RAIN";
-            else if (firstPerceived > 1) nextCondition = "RAIN";
-            else if (firstPerceived >= 0.1) nextCondition = "DRIZZLE";
+        if (hasPerceived) {
+            const isSnow = summaryConditions.includes("SNOW") || summaryConditions.includes("FLURRIES") || summaryConditions.includes("HEAVY_SNOW");
+            const isSleet = summaryConditions.includes("SLEET") || summaryConditions.includes("HAIL");
+            if (isSleet) return "FREEZING_DRIZZLE";
+            if (activePerceived > 2) return isSnow ? "HEAVY_SNOW" : "HEAVY_RAIN";
+            if (activePerceived > 1) return isSnow ? "SNOW" : "RAIN";
+            if (activePerceived >= 0.1) return isSnow ? "FLURRIES" : "DRIZZLE";
         }
-        if (nextCondition === undefined) {
-            if (firstSummary?.maxCondition === "DRIZZLE" || firstSummary?.maxCondition === "POSSIBLE_DRIZZLE") nextCondition = "DRIZZLE";
-            else nextCondition = "RAIN";
-        }
-        return nextCondition;
+        const maxCond = activeSummary?.maxCondition;
+        if (maxCond && maxCond !== "CLEAR") return LEGAL_CURRENT_MAP[maxCond] ?? maxCond;
+        return "RAIN";
     };
 
     const isNoRain = NO_RAIN_CONDITIONS.has(currentCondition);
     const isProtectedSevere = PROTECTED_SEVERE_CONDITIONS.has(currentCondition);
-    const shouldCheckPrecipUpgrade =
-        !isNoRain &&
-        !isProtectedSevere &&
-        hasPerceived &&
-        firstMinute.perceivedPrecipitationIntensity >= 0.1 &&
-        Object.prototype.hasOwnProperty.call(PRECIP_PHASE_GROUP, currentCondition);
+    const isKnownPrecip = Object.prototype.hasOwnProperty.call(PRECIP_PHASE_GROUP, currentCondition);
 
-    if (isNoRain || shouldCheckPrecipUpgrade) {
+    // 无雨 -> 有雨，或降水态内部双向对齐档位与相态（保护强对流/暴雪不降级，绝不降回无雨）
+    if (isNoRain || (isKnownPrecip && !isProtectedSevere && hasPerceived && activePerceived >= 0.1)) {
         const nextCondition = resolveTargetCondition();
         if (nextCondition && nextCondition !== currentCondition) {
-            const currentPhase = PRECIP_PHASE_GROUP[currentCondition];
-            const nextPhase = PRECIP_PHASE_GROUP[nextCondition];
-            const currentRank = PRECIP_SEVERITY_RANK[currentCondition] ?? 0;
-            const nextRank = PRECIP_SEVERITY_RANK[nextCondition] ?? 0;
-            const allowUpdate = isNoRain || (nextPhase && nextPhase !== currentPhase) || nextRank > currentRank;
-            if (allowUpdate) {
-                Console.info("syncCurrentConditionWithNextHour", `conditionCode: ${currentWeather.conditionCode} -> ${nextCondition}`, `firstMinuteIntensity: ${firstIntensity}`);
-                currentWeather.conditionCode = isConditionArray ? [nextCondition] : nextCondition;
-                changed = true;
-            }
+            Console.info(
+                "syncCurrentConditionWithNextHour",
+                `conditionCode: ${currentWeather.conditionCode} -> ${nextCondition}`,
+                `activeIndex: ${activeIndex}`,
+                `activeIntensity: ${activeIntensity}`,
+            );
+            currentWeather.conditionCode = isConditionArray ? [nextCondition] : nextCondition;
+            changed = true;
         }
     }
 
-    if (hasPerceived && firstMinute.perceivedPrecipitationIntensity >= 0.1) {
-        if (
-            Number.isFinite(firstIntensity) &&
-            (!(typeof currentWeather.precipitationIntensity === "number" && Number.isFinite(currentWeather.precipitationIntensity)) ||
-                currentWeather.precipitationIntensity < firstIntensity)
-        ) {
-            currentWeather.precipitationIntensity = firstIntensity;
+    // 正在有效降水时，实况雨强与体感强度直接对齐当前生效分钟（消除实况雨强与逐分钟柱子脱节）
+    if (hasPerceived && activePerceived >= 0.1) {
+        if (Number.isFinite(activeIntensity) && currentWeather.precipitationIntensity !== activeIntensity) {
+            currentWeather.precipitationIntensity = activeIntensity;
             changed = true;
         }
-        if (
-            !(typeof currentWeather.perceivedPrecipitationIntensity === "number" && Number.isFinite(currentWeather.perceivedPrecipitationIntensity)) ||
-            currentWeather.perceivedPrecipitationIntensity < firstMinute.perceivedPrecipitationIntensity
-        ) {
-            currentWeather.perceivedPrecipitationIntensity = firstMinute.perceivedPrecipitationIntensity;
+        if (currentWeather.perceivedPrecipitationIntensity !== activePerceived) {
+            currentWeather.perceivedPrecipitationIntensity = activePerceived;
             changed = true;
         }
     }
@@ -705,7 +702,14 @@ function logCurrentSyncDiag({ dataSets, country, parameters, enviroments, cwBefo
     const hasNh = rawDataSets.includes("forecastNextHour");
     if (!hasCw && !hasNh) return;
 
-    const firstMin = Array.isArray(effectiveNextHour?.minutes) ? effectiveNextHour.minutes[0] : undefined;
+    const diagMinutes = Array.isArray(effectiveNextHour?.minutes) ? effectiveNextHour.minutes : [];
+    const diagReadTime = Number(effectiveCurrentWeather?.metadata?.readTime ?? effectiveNextHour?.metadata?.readTime);
+    const diagForecastStart = Number(effectiveNextHour?.forecastStart ?? diagMinutes[0]?.startTime);
+    let diagActiveIndex = 0;
+    if (diagMinutes.length > 0 && Number.isFinite(diagReadTime) && Number.isFinite(diagForecastStart) && diagReadTime > diagForecastStart) {
+        diagActiveIndex = Math.min(diagMinutes.length - 1, Math.floor((diagReadTime - diagForecastStart) / 60));
+    }
+    const firstMin = diagMinutes[diagActiveIndex];
     const minP0 = Number.isFinite(Number(firstMin?.perceivedPrecipitationIntensity)) ? Number(firstMin.perceivedPrecipitationIntensity) : 0;
     const minToken = effectiveNextHour?.condition?.[0]?.forecastToken ?? "NONE";
     const nhHasRainOrStart = minP0 >= 0.1 || minToken === "START" || minToken === "START_STOP" || minToken === "STOP" || minToken === "STOP_START" || minToken === "CONSTANT";
@@ -792,17 +796,6 @@ const PRECIP_PHASE_GROUP = {
     SLEET: "SLEET",
     FREEZING_DRIZZLE: "SLEET",
     FREEZING_RAIN: "SLEET",
-};
-const PRECIP_SEVERITY_RANK = {
-    DRIZZLE: 1,
-    FLURRIES: 1,
-    FREEZING_DRIZZLE: 1,
-    RAIN: 2,
-    SNOW: 2,
-    SLEET: 2,
-    FREEZING_RAIN: 2,
-    HEAVY_RAIN: 3,
-    HEAVY_SNOW: 3,
 };
 // 强对流/暴雪实况不被逐分钟降级覆盖
 const PROTECTED_SEVERE_CONDITIONS = new Set(["THUNDERSTORMS", "ISOLATED_THUNDERSTORMS", "SCATTERED_THUNDERSTORMS", "STRONG_STORMS", "BLIZZARD"]);

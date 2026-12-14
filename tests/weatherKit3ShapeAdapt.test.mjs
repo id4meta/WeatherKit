@@ -349,8 +349,8 @@ test("syncCurrentConditionWithNextHour supports snow/sleet and skips historical 
     assert.deepEqual(stoppedCloudy.conditionCode, ["CLOUDY"]);
 });
 
-// 第 70 轮：sync 扩大——同为降水态时允许相态纠正与强度向上升级，
-// 仍禁止强度降级、强对流降级与 START 预同步。
+// 第 70 轮 sync 扩大（相态纠正/强度升级），第 81 轮起降水态内部双向对齐；
+// 仍禁止降回无雨、强对流条件降级与 START 预同步。
 test("syncCurrentConditionWithNextHour upgrades DRIZZLE to HEAVY_RAIN on stronger first minute", () => {
     const currentWeather = { conditionCode: "DRIZZLE" };
     const forecastNextHour = {
@@ -371,22 +371,60 @@ test("syncCurrentConditionWithNextHour corrects RAIN phase to SNOW", () => {
     assert.deepEqual(currentWeather.conditionCode, ["SNOW"]);
 });
 
-test("syncCurrentConditionWithNextHour never downgrades severity or protected severe conditions", () => {
-    const heavy = { conditionCode: "HEAVY_RAIN", precipitationIntensity: 12, perceivedPrecipitationIntensity: 2.4 };
+// 第 81 轮：降水态内部双向对齐——HEAVY_RAIN 随逐分钟转小雨向下对齐档位与雨强；
+// 仅 THUNDERSTORMS/BLIZZARD 强对流条件不降级（雨强仍对齐当前分钟）。
+test("syncCurrentConditionWithNextHour aligns down within precip state but protects severe conditions", () => {
+    const heavy = { conditionCode: "HEAVY_RAIN", precipitationIntensity: 15, perceivedPrecipitationIntensity: 2.4 };
     const lightNextHour = {
-        minutes: [{ condition: "DRIZZLE", precipitationIntensity: 0.2, perceivedPrecipitationIntensity: 0.2 }],
+        minutes: [{ condition: "DRIZZLE", precipitationIntensity: 0.2, perceivedPrecipitationIntensity: 0.15 }],
         summary: [{ clear: false, condition: ["RAIN"], maxCondition: "DRIZZLE" }],
     };
-    assert.equal(syncCurrentConditionWithNextHour(heavy, lightNextHour), false);
-    assert.equal(heavy.conditionCode, "HEAVY_RAIN");
+    assert.equal(syncCurrentConditionWithNextHour(heavy, lightNextHour), true);
+    assert.equal(heavy.conditionCode, "DRIZZLE");
+    assert.equal(heavy.precipitationIntensity, 0.2);
+    assert.equal(heavy.perceivedPrecipitationIntensity, 0.15);
 
     const storm = { conditionCode: "THUNDERSTORMS", precipitationIntensity: 12, perceivedPrecipitationIntensity: 2.4 };
     const rainNextHour = {
         minutes: [{ condition: "RAIN", precipitationIntensity: 2, perceivedPrecipitationIntensity: 1.2 }],
         summary: [{ clear: false, condition: ["RAIN"], maxCondition: "RAIN" }],
     };
-    assert.equal(syncCurrentConditionWithNextHour(storm, rainNextHour), false);
+    assert.equal(syncCurrentConditionWithNextHour(storm, rainNextHour), true);
     assert.equal(storm.conditionCode, "THUNDERSTORMS");
+    assert.equal(storm.precipitationIntensity, 2);
+    assert.equal(storm.perceivedPrecipitationIntensity, 1.2);
+
+    const blizzard = { conditionCode: "BLIZZARD", precipitationIntensity: 8, perceivedPrecipitationIntensity: 2.2 };
+    const snowNextHour = {
+        minutes: [{ condition: "FLURRIES", precipitationIntensity: 0.3, perceivedPrecipitationIntensity: 0.3 }],
+        summary: [{ clear: false, condition: ["SNOW"], maxCondition: "FLURRIES" }],
+    };
+    assert.equal(syncCurrentConditionWithNextHour(blizzard, snowNextHour), true);
+    assert.equal(blizzard.conditionCode, "BLIZZARD");
+});
+
+// 第 81 轮：minutely 缓存 90 秒时 readTime 已进入 minutes[1]，
+// sync 必须按 readTime 定位当前分钟，不得错读过期 minutes[0]=0 漏同步。
+test("syncCurrentConditionWithNextHour locates active minute by readTime across cache lag", () => {
+    const T = 1_700_000_000;
+    const currentWeather = { conditionCode: "CLOUDY", metadata: { readTime: T + 90 } };
+    const forecastNextHour = {
+        forecastStart: T,
+        metadata: { readTime: T + 90 },
+        minutes: [
+            { startTime: T, condition: "CLEAR", precipitationIntensity: 0, perceivedPrecipitationIntensity: 0, clear: true },
+            { startTime: T + 60, condition: "DRIZZLE", precipitationIntensity: 0.8, perceivedPrecipitationIntensity: 0.42, clear: false },
+            { startTime: T + 120, condition: "RAIN", precipitationIntensity: 1.5, perceivedPrecipitationIntensity: 0.6, clear: false },
+        ],
+        summary: [
+            { clear: true, condition: ["CLEAR"], maxCondition: "CLEAR", startTime: T, endTime: T + 60 },
+            { clear: false, condition: ["RAIN"], maxCondition: "RAIN", startTime: T + 60 },
+        ],
+    };
+    assert.equal(syncCurrentConditionWithNextHour(currentWeather, forecastNextHour), true);
+    assert.equal(currentWeather.conditionCode, "DRIZZLE");
+    assert.equal(currentWeather.precipitationIntensity, 0.8);
+    assert.equal(currentWeather.perceivedPrecipitationIntensity, 0.42);
 });
 
 test("syncCurrentConditionWithNextHour does not pre-sync on START forecast", () => {
