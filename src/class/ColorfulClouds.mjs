@@ -48,30 +48,10 @@ const l1Set = (cacheKey, body, softTtlMs, hardTtlMs, cachedAt = Date.now()) => {
     }
 };
 
-// 停雨驻留状态 L1 LRU：记录同坐标最近一次有效当前降水时刻与相态，
-// 供雨刚停时构造苹果 [STOP, CLEAR] 驻留卡片；与 Edge Cache 双写跨 isolate 共享。
-const MAX_PRECIP_STATE_ENTRIES = 64;
-const lastPrecipCache = new Map();
-const getLastPrecipL1 = key => {
-    const entry = lastPrecipCache.get(key);
-    if (!entry) return undefined;
-    lastPrecipCache.delete(key);
-    lastPrecipCache.set(key, entry);
-    return entry;
-};
-const setLastPrecipL1 = (key, state) => {
-    if (lastPrecipCache.has(key)) lastPrecipCache.delete(key);
-    lastPrecipCache.set(key, state);
-    while (lastPrecipCache.size > MAX_PRECIP_STATE_ENTRIES) {
-        lastPrecipCache.delete(lastPrecipCache.keys().next().value);
-    }
-};
-
 export default class ColorfulClouds {
     static clearL1Cache() {
         // 只清 L1 条目：swrInflight 由后台刷新完成时的 finally 自行移除，清掉它会让一次正在进行的刷新失去去重标记。
         l1Cache.clear();
-        lastPrecipCache.clear();
     }
 
     constructor(parameters, token, waitUntil) {
@@ -724,7 +704,6 @@ export default class ColorfulClouds {
                             };
                             forecastNextHour.metadata.reportedTime = minuteStemp;
                             forecastNextHour.minutes.length = Math.min(85, forecastNextHour.minutes.length);
-                            const rawFirstIntensity = Number(body?.result?.minutely?.precipitation_2h?.[0]) || 0;
                             // 同点实况上下文供逐分钟相态判定（通用「降水」继承 skycon、气温兜底）：
                             // 只读实例缓存与 L1 热缓存，零额外网络请求；并发下读不到时字段为 undefined，走兜底链。
                             const realtimeData = this.#cache.realtime?.result?.realtime ?? l1Get(this.#BuildCacheKey("realtime", "", 2))?.body?.result?.realtime;
@@ -732,87 +711,14 @@ export default class ColorfulClouds {
                             forecastNextHour.minutes = ForecastNextHour.SmoothMinutes(ForecastNextHour.Minute(forecastNextHour.minutes, body?.result?.minutely?.description, "mmph", precipContext));
                             forecastNextHour.summary = ForecastNextHour.Summary(forecastNextHour.minutes, this.version);
 
-                            // 停雨驻留：当前有效降水时记录状态（L1 + Edge Cache 双写，Edge 60 秒节流）；
-                            // 全无降水但刚停雨在 60 秒窗口内时构造 [STOP, CLEAR] 驻留段，
-                            // 避免卡片在雨停瞬间消失。尾雨（首分钟残余强度 + 实况降水枚举）兜底触发阶段 1。
-                            const precipStateKey = this.#BuildCacheKey("last-precip", "", 2);
-                            const currentMinute = forecastNextHour.minutes[0];
-                            let hasPrecipitation = forecastNextHour.summary.some(item => item.clear === false);
-                            let dwellEnd = 0;
-
-                            if (currentMinute && currentMinute.clear === false) {
-                                const detectedType = currentMinute.summaryCondition;
-                                const prevL1 = getLastPrecipL1(precipStateKey);
-                                const shouldWriteEdge = !prevL1 || prevL1.precipitationType !== detectedType || timeStamp - (prevL1.writtenAt ?? 0) >= 60;
-                                const nextState = {
-                                    lastRainAt: timeStamp,
-                                    precipitationType: detectedType,
-                                    condition: currentMinute.condition,
-                                    writtenAt: shouldWriteEdge ? timeStamp : prevL1.writtenAt,
-                                };
-                                setLastPrecipL1(precipStateKey, nextState);
-                                if (shouldWriteEdge) {
-                                    this.#WriteEdgeCache(precipStateKey, ForecastNextHour.PostRainStage1Seconds * 2, {
-                                        lastRainAt: timeStamp,
-                                        precipitationType: detectedType,
-                                    });
-                                }
-                            } else if (!hasPrecipitation) {
-                                let lastRainState = getLastPrecipL1(precipStateKey);
-                                if (!lastRainState && globalThis.caches?.default) {
-                                    try {
-                                        const cached = await globalThis.caches.default.match(new Request(precipStateKey, { method: "GET" }));
-                                        if (cached) {
-                                            const parsed = await cached.json();
-                                            if (Number.isFinite(parsed?.lastRainAt)) {
-                                                lastRainState = parsed;
-                                                setLastPrecipL1(precipStateKey, parsed);
-                                            }
-                                        }
-                                    } catch {}
-                                }
-                                // 尾雨兜底：不再伪造 lastRainAt，显式传布尔标志走阶段 1；
-                                // 相态仍按 skycon 相态组确定，避免尾雪被默认判成雨。
-                                let isTailDrizzle = false;
-                                if (rawFirstIntensity > 0 && rawFirstIntensity < 0.08) {
-                                    const skyconCode = Weather.ConvertWeatherCode(precipContext.skycon);
-                                    const tailType =
-                                        skyconCode && ["FLURRIES", "SNOW", "HEAVY_SNOW", "BLIZZARD"].includes(skyconCode)
-                                            ? "SNOW"
-                                            : skyconCode === "FREEZING_DRIZZLE"
-                                              ? "SLEET"
-                                              : skyconCode && ["DRIZZLE", "RAIN", "HEAVY_RAIN", "THUNDERSTORMS"].includes(skyconCode)
-                                                ? "RAIN"
-                                                : null;
-                                    if (tailType) {
-                                        isTailDrizzle = true;
-                                        if (!lastRainState) lastRainState = { precipitationType: tailType };
-                                    }
-                                }
-                                const dwell = ForecastNextHour.ApplyStopDwell(forecastNextHour, {
-                                    lastRainState,
-                                    isTailDrizzle,
-                                    now: timeStamp,
-                                    version: this.version,
-                                });
-                                if (dwell.applied) {
-                                    hasPrecipitation = true;
-                                    dwellEnd = dwell.dwellEnd;
-                                }
-                            }
+                            const hasPrecipitation = forecastNextHour.summary.some(item => item.clear === false);
 
                             forecastNextHour.forecastEnd = forecastNextHour.forecastStart + 60 * forecastNextHour.minutes.length;
                             forecastNextHour.condition = ForecastNextHour.Condition(forecastNextHour.summary, this.version);
                             // 苹果原厂动态两档有效期：summary 含有效降水（clear === false）时 300 秒，
-                            // 全程无降水时 3600 秒；驻留命中时按裁决公式衔接（不晚于驻留结束、
-                            // 且至少留 60 秒供 weatherd 刷新退场），有效期不超过分钟预报覆盖终点
+                            // 全程无降水时 3600 秒；有效期不超过分钟预报覆盖终点
                             //（短数据时收紧，空数据时不回拨过期时间）。
-                            if (dwellEnd > 0) {
-                                const boundedDwellExpire = Math.max(timeStamp + 60, dwellEnd);
-                                forecastNextHour.metadata.expireTime = Math.min(timeStamp + ForecastNextHour.ExpirationInterval, boundedDwellExpire);
-                            } else {
-                                forecastNextHour.metadata.expireTime = timeStamp + (hasPrecipitation ? ForecastNextHour.ExpirationInterval : ForecastNextHour.ClearExpirationInterval);
-                            }
+                            forecastNextHour.metadata.expireTime = timeStamp + (hasPrecipitation ? ForecastNextHour.ExpirationInterval : ForecastNextHour.ClearExpirationInterval);
                             if (forecastNextHour.forecastEnd > timeStamp) forecastNextHour.metadata.expireTime = Math.min(forecastNextHour.metadata.expireTime, forecastNextHour.forecastEnd);
                             // 低温或实况/逐分钟相态冲突时打一行诊断日志（常温与晴天零日志，不含 Token），
                             // 用于区分彩云快照振荡与苹果原版保留两类雨雪判读不一致。
@@ -825,7 +731,7 @@ export default class ColorfulClouds {
                             if (hasPrecipitation && ((typeof temp === "number" && temp <= 4) || (skyconGroup && minGroup && skyconGroup !== minGroup))) {
                                 Console.warn(
                                     "MinutelyDiag",
-                                    `coord=${this.latitude},${this.longitude} temp=${temp ?? "na"} skycon=${precipContext.skycon ?? "na"} desc=${String(body?.result?.minutely?.description ?? "").slice(0, 40)} minType=${firstSummaryCond ?? "na"} maxCond=${firstSummary?.maxCondition ?? "na"} int0=${forecastNextHour.minutes[0]?.precipitationIntensity ?? 0} dwell=${dwellEnd > 0} srvTime=${body?.server_time ?? 0}`,
+                                    `coord=${this.latitude},${this.longitude} temp=${temp ?? "na"} skycon=${precipContext.skycon ?? "na"} desc=${String(body?.result?.minutely?.description ?? "").slice(0, 40)} minType=${firstSummaryCond ?? "na"} maxCond=${firstSummary?.maxCondition ?? "na"} int0=${forecastNextHour.minutes[0]?.precipitationIntensity ?? 0} srvTime=${body?.server_time ?? 0}`,
                                 );
                             }
                             break;

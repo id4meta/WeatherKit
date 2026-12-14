@@ -36,9 +36,6 @@ export default class ForecastNextHour {
     // 并以 forecastEnd 封顶（有效期不超过分钟预报本身的覆盖终点）。
     static ExpirationInterval = 5 * 60;
     static ClearExpirationInterval = 60 * 60;
-    // 停雨驻留参数（工程设计）：仅保留阶段 1「即将停止」60 秒；阶段 2
-    // 历史回拨段有被 iOS 静默跳过的风险，第 72 轮裁决直接删除。
-    static PostRainStage1Seconds = 60;
 
     static #Configs = {
         Pollutants: {
@@ -494,45 +491,5 @@ export default class ForecastNextHour {
         //Console.info(`✅ ConvertPrecipitationIntensity`);
         return perceivedPrecipitationIntensity;
     }
-    /**
-     * 当未来一小时全无有效降水、但刚停雨仍在 60 秒窗口内时，按苹果
-     * [STOP, CLEAR] 协议结构原地构造停雨驻留段并重算 summary/condition：
-     * 首分钟保留 1 分钟微弱收尾降水，产出 [STOP(FIRST_AT = t0 + 60), CLEAR]，
-     * 与真实「还剩 1 分钟雨停」预报包同构。尾雨兜底同样走此路径。
-     * @param {Object} forecastNextHour - 已含 minutes/summary 的逐分钟对象（原地修改）
-     * @param {{ lastRainState?: { lastRainAt?: number, precipitationType?: string }, isTailDrizzle?: boolean, now?: number, version?: string }} options
-     * @returns {{ applied: boolean, stage?: number, dwellEnd: number }}
-     */
-    static ApplyStopDwell(forecastNextHour, { lastRainState, isTailDrizzle = false, now, version = "v2" } = {}) {
-        if (!forecastNextHour || !Array.isArray(forecastNextHour.minutes) || forecastNextHour.minutes.length === 0) {
-            return { applied: false, dwellEnd: 0 };
-        }
-        const hasPrecipitation = Array.isArray(forecastNextHour.summary) && forecastNextHour.summary.some(item => item.clear === false);
-        if (hasPrecipitation) return { applied: false, dwellEnd: 0 };
 
-        const timeStamp = Number.isFinite(now) ? Math.floor(now) : Math.floor(Date.now() / 1000);
-        const hasValidState = Boolean(lastRainState && Number.isFinite(lastRainState.lastRainAt));
-        if (!isTailDrizzle && !hasValidState) return { applied: false, dwellEnd: 0 };
-
-        const elapsed = hasValidState ? timeStamp - lastRainState.lastRainAt : 0;
-        if (!isTailDrizzle && (elapsed < 0 || elapsed > ForecastNextHour.PostRainStage1Seconds)) {
-            return { applied: false, dwellEnd: 0 };
-        }
-
-        const rawType = lastRainState?.precipitationType;
-        const precipType = rawType === "SNOW" ? "SNOW" : rawType === "SLEET" || rawType === "HAIL" ? "SLEET" : "RAIN";
-        const lightCondition = precipType === "SNOW" ? "FLURRIES" : precipType === "SLEET" ? "SLEET" : "DRIZZLE";
-
-        const first = forecastNextHour.minutes[0];
-        first.precipitationIntensity = 0.08;
-        first.perceivedPrecipitationIntensity = 0.1;
-        first.precipitationChance = Math.max(Number(first.precipitationChance) || 0, 40);
-        first.condition = lightCondition;
-        first.summaryCondition = precipType;
-        first.clear = false;
-
-        forecastNextHour.summary = ForecastNextHour.Summary(forecastNextHour.minutes, version);
-        forecastNextHour.condition = ForecastNextHour.Condition(forecastNextHour.summary, version);
-        return { applied: true, stage: 1, dwellEnd: timeStamp + ForecastNextHour.PostRainStage1Seconds };
-    }
 }
