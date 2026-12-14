@@ -4,7 +4,7 @@ import ForecastNextHour from "../src/class/ForecastNextHour.mjs";
 
 const C = ForecastNextHour.ConvertPrecipitationIntensity;
 
-// 2026-12-15 原厂散点抓包锚点（RAIN 82 点拟合 a=0.42809063、b=0.51650744，
+// 雨强曲线锚点（a=0.42809063、b=0.51650744，
 // maxerr 0.000487；以下抽样点三位小数取整后与原厂逐点一致）。
 test("RAIN curve matches native scatter anchors", () => {
     const anchors = [

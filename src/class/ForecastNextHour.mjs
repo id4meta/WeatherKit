@@ -28,7 +28,7 @@ export default class ForecastNextHour {
     Version = "v1.6.5";
     Author = "iRingo";
 
-    // 苹果原厂动态两档有效期（WK3 真机抓包 2026-11-23，11 个美/加城市）：
+    // 动态两档有效期：
     // 有降水或预告降水（波特兰正在下雨、里士满 24 分钟后预报下雨）时
     // expireTime - readTime 均为精确 300 秒；全程无雨城市为 3600 秒或 7200 秒。
     // 旧 838 秒已废弃：国内长沙实测第 12 分钟 UI 已隐藏卡片，但 weatherd 见未过期
@@ -497,7 +497,7 @@ export default class ForecastNextHour {
             // 轻微降水，可能感知不到
             perceivedPrecipitationIntensity = 0; // 轻微降水通常感知不到
         } else if (effectiveUnits === "mmph") {
-            // 苹果原厂曲线（2026-12-15 散点抓包反演，用户选纯对齐原厂）：
+            // 雨强换算曲线：
             // RAIN 82 点 Weibull a=0.42809063、b=0.51650744，maxerr 0.000487；
             // SNOW/SLEET/HAIL 以等效乘数 k 放大强度后共用同一核，归零下限分相态。
             // 不引入 precipitationChance 门控（彩云概率为粗粒度桶，会误杀阵雨）。
