@@ -469,11 +469,19 @@ export default class ForecastNextHour {
         // pinned WK2 schema 不认识的值会被 FlatBuffer 当成 0（CLEAR），因此整条条件必须跳过。
         // 先把真实 WK2 表没有的 Minute() 产出值按固定映射降级（见文件顶部 WK2_CONDITION_FALLBACK），
         // 再做过滤：否则末段 maxCondition 为 FLURRIES/HAIL 时，引用它的全部 Condition 会被滤空。
-        const normalizedConditions = Conditions.map(condition => ({
-            ...condition,
-            beginCondition: WK2_CONDITION_FALLBACK[condition.beginCondition] ?? condition.beginCondition,
-            endCondition: WK2_CONDITION_FALLBACK[condition.endCondition] ?? condition.endCondition,
-        }));
+        // 卡片文案雨系统一为 RAIN：柱高由 perceived 表达强弱，文案不具体分级，
+        // 避免峰值刚过线即渲染为暴雨/毛毛雨与柱高割裂。仅 Condition 输出层归一，
+        // minutes 的 condition 与 perceived 不动，雪系/冻雨/雨夹雪/冰雹保持原样。
+        const RAIN_TEXT_NORMALIZE = { DRIZZLE: "RAIN", HEAVY_RAIN: "RAIN", POSSIBLE_DRIZZLE: "RAIN", POSSIBLE_RAIN: "RAIN" };
+        const normalizedConditions = Conditions.map(condition => {
+            const begin = RAIN_TEXT_NORMALIZE[condition.beginCondition] ?? condition.beginCondition;
+            const end = RAIN_TEXT_NORMALIZE[condition.endCondition] ?? condition.endCondition;
+            return {
+                ...condition,
+                beginCondition: WK2_CONDITION_FALLBACK[begin] ?? begin,
+                endCondition: WK2_CONDITION_FALLBACK[end] ?? end,
+            };
+        });
         const safeConditions = normalizedConditions.filter(condition => {
             const supported = [condition.beginCondition, condition.endCondition].every(value => typeof WK2.ConditionType[value] === "number");
             if (!supported) Console.warn("Condition", `Unsupported ConditionType: ${condition.beginCondition}/${condition.endCondition}`);

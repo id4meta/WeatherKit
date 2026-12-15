@@ -592,8 +592,10 @@ test("syncCurrentConditionWithNextHour keeps CLOUDY when rain only starts in fut
             { startTime: base + 60, clear: false, condition: ["RAIN"], maxCondition: "DRIZZLE" },
         ],
     };
-    assert.equal(syncCurrentConditionWithNextHour(currentWeather, futureRain), false);
+    // 天况不预同步未来起雨；短临含降水仅收紧 expireTime，故返回 true。
+    assert.equal(syncCurrentConditionWithNextHour(currentWeather, futureRain), true);
     assert.deepEqual(currentWeather.conditionCode, ["CLOUDY"]);
+    assert.equal(currentWeather.metadata.expireTime, base + 10 + 120);
 });
 
 test("syncCurrentConditionWithNextHour upgrades DRIZZLE/FLURRIES tiers and preserves Apple native current weather", () => {
@@ -656,4 +658,17 @@ test("supplier-shaped patch adapts to WK3 shapes with zero precipitation and dec
     assert.equal(patch.forecastHourly.hours[0].windDirection, 200.6);
     assert.deepEqual(patch.forecastHourly.hours[1].precipitationAmount, { expected: 1.25, minimum: 1.25, maximum: 1.25 });
     assert.deepEqual(patch.forecastDaily.days[0].conditionCode, ["CLEAR"]);
+});
+
+test("sync upgrades DRIZZLE to RAIN when active minute perceived exceeds 1 and tightens expire", () => {
+    const readTime = 1800000000;
+    const cw = { conditionCode: ["DRIZZLE"], metadata: { providerName: "ColorfulClouds", readTime, expireTime: readTime + 300 } };
+    const nh = {
+        forecastStart: readTime,
+        minutes: [{ startTime: readTime, precipitationIntensity: 1, perceivedPrecipitationIntensity: 1.2, condition: "RAIN" }],
+        summary: [{ clear: false, condition: ["RAIN"], maxCondition: "RAIN", startTime: readTime, endTime: readTime + 3600 }],
+    };
+    assert.equal(syncCurrentConditionWithNextHour(cw, nh), true);
+    assert.deepEqual(cw.conditionCode, ["RAIN"]);
+    assert.equal(cw.metadata.expireTime - readTime, 120);
 });

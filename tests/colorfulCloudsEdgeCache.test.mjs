@@ -946,3 +946,20 @@ test("RealtimeDryGate downgrades light precip far from rain band, keeps near/loc
         globalThis.fetch = originalFetch;
     }
 });
+
+test("CurrentWeather expire tightens to 120s in precipitation and stays 300s when dry", async () => {
+    const originalFetch = globalThis.fetch;
+    try {
+        globalThis.fetch = async () => new Response(JSON.stringify(realtimeResponse(20, 1)));
+        const wet = await newInstance().CurrentWeather();
+        assert.equal(wet.metadata.expireTime - wet.metadata.readTime, 120);
+        ColorfulClouds.clearL1Cache();
+        const dryPayload = realtimeResponse(20, 0);
+        dryPayload.result.realtime.skycon = "CLOUDY";
+        globalThis.fetch = async () => new Response(JSON.stringify(dryPayload));
+        const dry = await newInstance().CurrentWeather();
+        assert.equal(dry.metadata.expireTime - dry.metadata.readTime, 300);
+    } finally {
+        globalThis.fetch = originalFetch;
+    }
+});

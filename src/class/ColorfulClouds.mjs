@@ -1489,7 +1489,8 @@ export default class ColorfulClouds {
         };
         Console.info("✅ CurrentWeather");
         return {
-            metadata: this.#Metadata(realtime.server_time ?? realtime.result.server_time, realtime.location, false, 5 * 60),
+            // 降水期收紧实况有效期至 120 秒（工程设计值），缓解客户端实况滞后；无降水维持 300 秒。
+            metadata: this.#Metadata(realtime.server_time ?? realtime.result.server_time, realtime.location, false, precipitationIntensity >= 0.08 || perceivedIntensity >= 0.1 ? 2 * 60 : 5 * 60),
             cloudCover: scaleFinite(rt.cloudrate, 100, true),
             ...weatherCodeField,
             humidity: scaleFinite(rt.humidity, 100, true),

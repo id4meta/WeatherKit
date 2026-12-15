@@ -662,6 +662,18 @@ export function syncCurrentConditionWithNextHour(currentWeather, forecastNextHou
     const minutes = Array.isArray(forecastNextHour.minutes) ? forecastNextHour.minutes : [];
     const summaries = Array.isArray(forecastNextHour.summary) ? forecastNextHour.summary : [];
 
+    // 短临含有效降水时收紧实况有效期至 readTime+120（工程设计值），缓解客户端实况滞后；
+    // 原厂实况已由上方护栏排除，无降水维持原 expireTime。
+    let expireChanged = false;
+    const cwReadTime = Number(currentWeather?.metadata?.readTime);
+    if (summaries.some(item => item?.clear === false) && Number.isFinite(cwReadTime) && cwReadTime > 0 && currentWeather.metadata) {
+        const tightened = cwReadTime + 120;
+        if (!Number.isFinite(Number(currentWeather.metadata.expireTime)) || Number(currentWeather.metadata.expireTime) > tightened) {
+            currentWeather.metadata.expireTime = tightened;
+            expireChanged = true;
+        }
+    }
+
     // 按当前 readTime 定位客户端正在展示的「现在」分钟与摘要段，而非死板读可能已过期 1–2 分钟的 minutes[0]
     const rawReadTime = Number(currentWeather?.metadata?.readTime ?? forecastNextHour?.metadata?.readTime);
     const readTime = Number.isFinite(rawReadTime) && rawReadTime > 0 ? rawReadTime : Math.floor(Date.now() / 1000);
@@ -683,11 +695,11 @@ export function syncCurrentConditionWithNextHour(currentWeather, forecastNextHou
 
     // 过期首段防御守卫：若命中的摘要段本身已结束，不污染实况
     if (Number.isFinite(activeSummary?.endTime) && activeSummary.endTime > 0 && Number.isFinite(readTime) && activeSummary.endTime <= readTime) {
-        return false;
+        return expireChanged;
     }
     // readTime 命中的当前段为无雨段（如历史降水尾段之后已停雨）：当前未降水，
     // 不得凭过期分钟 perceived 把实况改回降水（保留第 67–72 轮防污染语义）
-    if (locatedSummary && locatedSummary.clear === true) return false;
+    if (locatedSummary && locatedSummary.clear === true) return expireChanged;
 
     // 仅有限数值视为有雨强：null/缺失不得经 Number(null)===0 把实况雨强隐性归零。
     const hasIntensity = typeof activeMinute?.precipitationIntensity === "number" && Number.isFinite(activeMinute.precipitationIntensity);
@@ -697,7 +709,7 @@ export function syncCurrentConditionWithNextHour(currentWeather, forecastNextHou
     const summaryConditions = Array.isArray(activeSummary?.condition) ? activeSummary.condition : activeSummary?.condition == null ? [] : [activeSummary.condition];
     const summaryRaining = activeSummary?.clear === false && summaryConditions.some(condition => PRECIP_SUMMARY_CONDITIONS.has(condition));
     const rainingNow = (hasPerceived && activePerceived >= 0.1) || summaryRaining;
-    if (!rainingNow) return false;
+    if (!rainingNow) return expireChanged;
 
     let changed = false;
 
@@ -783,7 +795,7 @@ export function syncCurrentConditionWithNextHour(currentWeather, forecastNextHou
         }
     }
 
-    return changed;
+    return changed || expireChanged;
 }
 
 /**

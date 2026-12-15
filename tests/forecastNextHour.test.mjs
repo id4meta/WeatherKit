@@ -266,8 +266,8 @@ function makeSummaries(pattern) {
 
 function materializeConditions(summaries, specs) {
     return specs.map(([forecastToken, beginIndex, endIndex, parameters = []], index) => ({
-        beginCondition: summaries[beginIndex].maxCondition,
-        endCondition: summaries[endIndex].maxCondition,
+        beginCondition: ["DRIZZLE", "HEAVY_RAIN"].includes(summaries[beginIndex].maxCondition) ? "RAIN" : summaries[beginIndex].maxCondition,
+        endCondition: ["DRIZZLE", "HEAVY_RAIN"].includes(summaries[endIndex].maxCondition) ? "RAIN" : summaries[endIndex].maxCondition,
         forecastToken,
         parameters: parameters.map(([type, summaryIndex, field]) => ({ date: summaries[summaryIndex][field], type })),
         startTime: summaries[index].startTime,
@@ -544,4 +544,17 @@ test("SmoothMinutes returns short arrays unchanged", () => {
     const minutes = [smoothMinute(0, 0, 0), smoothMinute(1, 0.1, 0.12, "DRIZZLE")];
     assert.equal(ForecastNextHour.SmoothMinutes(minutes), minutes);
     assert.equal(minutes[1].clear, false);
+});
+
+test("Condition normalizes rain text to RAIN and keeps snow grades", () => {
+    const seg = (clear, maxCondition, i) => ({ clear, maxCondition, startTime: BASE_TIME + i * INTERVAL, endTime: BASE_TIME + (i + 1) * INTERVAL });
+    for (const grade of ["DRIZZLE", "HEAVY_RAIN", "POSSIBLE_DRIZZLE", "POSSIBLE_RAIN"]) {
+        const conditions = ForecastNextHour.Condition([seg(false, grade, 0), seg(true, "CLEAR", 1)], "v3");
+        assert.equal(conditions[0].beginCondition, "RAIN", grade);
+        assert.equal(conditions[0].endCondition, "RAIN", grade);
+    }
+    for (const grade of ["HEAVY_SNOW", "SNOW"]) {
+        const conditions = ForecastNextHour.Condition([seg(false, grade, 0), seg(true, "CLEAR", 1)], "v3");
+        assert.equal(conditions[0].beginCondition, grade, grade);
+    }
 });
