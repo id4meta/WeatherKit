@@ -21,6 +21,7 @@
 - 仅放行 `/api/v1`、`/api/v2`、`/api/v3` 与 `/weatherkit.apple.com/api/` 前缀，且 User-Agent 须匹配 Apple 天气客户端特征；其余返回 403。
 - `/api/v1/weatherAlerts` 详情页另行放行：AppleWebKit UA，且 Origin 或 Referer 以 `https://weatherkit.apple.com` 开头。
 - 中间件仅校验 User-Agent，可伪造；端点地址不公开是最重要的防线。
+- 可选私有鉴权：设置环境变量 `PROXY_AUTH_SECRET` 后启用 `X-Proxy-Auth` 常量时间比对，缺头或错头 403；未设置时零影响、完全向后兼容。密钥只存环境变量，不进仓库。启用时预警详情页 WebView 无法带自定义头，需在客户端全路径注入该头。
 
 ### 地区分流与地理围栏
 
@@ -32,13 +33,17 @@
 
 ### 逐分钟降水
 
-- 雨强换算 Weibull 曲线：`perceived = 3 × (1 − exp(−0.42809063 × (k·I)^0.51650744))`，三位小数四舍五入，钳制 [0.1, 3]。相态乘数 k：RAIN 1.00 / SNOW 3.35 / SLEET 1.75 / HAIL 1.50；全相态统一归零下限 0.08 mm/h（彩云 v2.6 分钟级无降水定义）；不引入 precipitationChance 门控。档位线：RAIN perceived 1.0 对应 0.900 mm/h、2.0 对应 6.201 mm/h；SNOW 1.0 对应 0.269 mm/h、2.0 对应 1.851 mm/h。
+- 雨强换算 Weibull 曲线：`perceived = 3 × (1 − exp(−0.42809063 × (k·I)^0.51650744))`，三位小数四舍五入，钳制 [0.1, 3]。两种强度口径严格区分：
+  - 液态水当量口径（`mmph`，Apple 原厂与和风真实降水量）：相态乘数 k 为 RAIN 1.00 / SNOW 3.35 / SLEET 1.75 / HAIL 1.50。档位线：RAIN perceived 1.0 对应 0.900 mm/h、2.0 对应 6.201 mm/h；SNOW 1.0 对应 0.269 mm/h、2.0 对应 1.851 mm/h。
+  - 彩云标尺口径（`caiyun_mmph`，彩云逐分钟 `precipitation_2h` 与实况 `local.intensity`）：彩云官方雨雪共用同一分档（0.08–3.44 小雨/雪、3.44–11.33 中雨/雪、11.33–51.30 大雨/雪、≥51.30 暴雨/雪），全相态统一 k=1.00，不做液态水当量二次放大。彩云雪强 1.5705 / 3.4412 / 10.5565 / 23.7107 mm/h 对应 perceived 1.253 / 1.666 / 2.294 / 2.666（柱高约 42% / 56% / 76% / 89%）。
+  - 全相态统一归零下限 0.08 mm/h（彩云 v2.6 分钟级无降水定义）；不引入 precipitationChance 门控。
 - 雨雪相态三级判定：显式文案优先（中英文词表，否定剥离），通用「降水」继承实况 skycon 相态，干球气温 0.5/2.5°C 双阈值兜底；不做温度硬覆盖，不用体感温度。单分钟相态优先于段相态。
 - 降水概率自适应归一化：同一接口并存 0–1 与 0–100 两种口径，按实际值判定并钳制 [0, 100]；缺失返回 undefined，不回填 0。`precipitation_2h` 非数组或为空返回 undefined，不产出空分钟锁缓存；异常时清除残缺对象。
 - 有效期动态分档：有降水或预告降水 300 秒，全无降水 3600 秒，以 forecastEnd 封顶。
 - 段内平滑：连续降水段内部 3 点平滑 perceived，跨分档（>2 / >1 / ≥0.1）时保留原值，不改起雨与停雨边界；不做 1 分钟填坑与孤峰消除。
 - Summary/Condition 末段省略 endTime，与 Apple 原厂形态一致；Summary 覆盖上限 60 分钟。
 - 苹果逐分钟为空或 `temporarilyUnavailable` 时注入彩云数据；苹果下发非空逐分钟时保留原包。
+- 逐日降水概率聚合：全天概率缺失或为 0 而白天/夜间非零时取时段最大值；雨雪天概率为 0 时产出 undefined 保留 Apple 原概率，不编造数值；晴天 0 正常产出。
 
 ### 实况对齐
 
@@ -54,14 +59,16 @@
 
 - AQI 算法 WAQI_InstantCast_CN，指数源 ColorfulCloudsCN，指数直取彩云 `aqi.chn`，污染物单位 HJ6332012 并强制 µg/m³；仅中国大陆走彩云 AQI。
 - 注入失败异常隔离，保留 Apple 原厂数据，不击穿整城请求；昨日 AQI 按和风 `pubTime` 东八区小时匹配；残缺数据返回 `temporarilyUnavailable` 兜底，不抛错。
-- 爆表外推连续，指数注入失败且无可用指数时强制标记暂时不可用。
+- 爆表外推连续，指数注入失败且无可用指数时强制标记暂时不可用；`WAQI_InstantCast_CN_25_DRAFT` 与 `HJ6332025_DRAFT` 零值归档下界为 0，PM2.5=0 不再产出 categoryIndex -1。
 - 昨日对比在请求阶段并行预取，昨日查询不串行等待四合一预取。
 
 ### 预警
 
 - messages 合并为至多 1 个元素：正文、标准段、指南段以双换行分隔，指南内部单换行、无标签无序号。
 - `attributionURL` 保留为空字符串：Apple 前端视其为必填，缺键黑屏，空字符串隐藏「查看警报源」链接。
-- 预警匹配以事件分门槛（eventScore ≥ 30）防同城多预警交叉错配；无活跃预警时跳过和风网页抓取。
+- 预警匹配以事件分门槛（eventScore ≥ 30）防同城多预警交叉错配；17 组中英事件同义词表做低分兜底匹配，不改输出文案、不删预警；无活跃预警时跳过和风网页抓取。
+- 纯解除通报过滤：和风来源中 status 为解除系或标题明确解除、且不含部分解除/继续发布/仍维持/变更/升级/降级等词的通报不下发；部分解除保留。
+- 占位过期时间防御：9999/10000 年等占位 expireTime 在来源与 Apple 两侧均过滤，不复制为 eventEndTime；来源无实质补充时保留 Apple 原 metadata 与 detailsUrl，不篡改原包。
 - 详情页缓存：L1 热缓存 32 条 + 边缘缓存，非空 180 秒、空结果 60 秒负缓存，并发去重。
 - 预警 ID 正则放行撇号（拼音隔音符号地名）；坐标参数做范围校验。
 
@@ -71,6 +78,8 @@
 - 编码失败 fail-closed：失败数据集保留 Apple 原厂数据；注入返回暂时不可用时不覆盖原厂数据；非 200 响应原样透传，101/204/205/304 空体置 null。
 - 第三方图标与归属链接递归清理，界面只保留 Apple 原生形态。
 - 实际注入改写的响应删除缓存验证头并设 `Cache-Control: no-store`；未注入响应保持透传。
+- 实况字段级非空回填：彩云/和风返回的 null/undefined 字段不覆盖 Apple 原包的体感温度、风向、云量等有效值（metadata 与主对象均仅非空覆写）。
+- 外发 URL 规范化：强制 https、清除显式 :443 端口；`x-proxy-auth` 私有鉴权头列入黑名单，绝不转发给 Apple 上游。
 
 ### 性能与缓存
 
@@ -101,6 +110,7 @@
 | `src/function/database.mjs` | 生效配置（供应商、量表、日志级别） |
 | `src/function/mainlandChinaFence.mjs` | 大陆及管辖海域地理围栏 |
 | `src/function/setENV.mjs` | 环境与参数解析、记忆化 |
+| `modules/` / `template/` | Surge 等客户端 Rewrite 模块与模板（QUIC 排除 mask-api.icloud.com，含 v3 与 airQualityScale 规则） |
 | `tests/` | 单元测试（`node --test`） |
 
 ## 测试
