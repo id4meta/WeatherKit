@@ -814,7 +814,7 @@ export default class ColorfulClouds {
                             // 只读实例缓存与 L1 热缓存，零额外网络请求；并发下读不到时字段为 undefined，走兜底链。
                             const realtimeData = this.#cache.realtime?.result?.realtime ?? l1Get(this.#BuildCacheKey("realtime", "", 2))?.body?.result?.realtime;
                             const precipContext = { skycon: realtimeData?.skycon, temperature: realtimeData?.temperature };
-                            forecastNextHour.minutes = ForecastNextHour.SmoothMinutes(ForecastNextHour.Minute(forecastNextHour.minutes, body?.result?.minutely?.description, "mmph", precipContext));
+                            forecastNextHour.minutes = ForecastNextHour.SmoothMinutes(ForecastNextHour.Minute(forecastNextHour.minutes, body?.result?.minutely?.description, "caiyun_mmph", precipContext));
                             forecastNextHour.summary = ForecastNextHour.Summary(forecastNextHour.minutes, this.version);
 
                             const hasPrecipitation = forecastNextHour.summary.some(item => item.clear === false);

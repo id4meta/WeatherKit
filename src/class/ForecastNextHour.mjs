@@ -489,7 +489,10 @@ export default class ForecastNextHour {
         //Console.debug(`precipitationIntensity: ${precipitationIntensity}`, `units: ${units}`);
         // 入口防 NaN/负值/无穷大，未知 units 回退 mmph 口径，避免 Range 为 undefined 抛错。
         if (!Number.isFinite(precipitationIntensity) || precipitationIntensity <= 0) return 0;
-        const effectiveUnits = Object.hasOwn(ForecastNextHour.#Configs.Precipitation.Range, units) ? units : "mmph";
+        // caiyun_mmph：彩云降水强度雨雪共用同一标尺，全相态 multiplier=1.0；
+        // 默认 mmph 为液态水当量口径，按相态乘数放大，保持不变。
+        const isCaiyunMmph = units === "caiyun_mmph";
+        const effectiveUnits = isCaiyunMmph ? "mmph" : Object.hasOwn(ForecastNextHour.#Configs.Precipitation.Range, units) ? units : "mmph";
         const Range = ForecastNextHour.#Configs.Precipitation.Range[effectiveUnits];
         let perceivedPrecipitationIntensity = 0;
 
@@ -507,7 +510,9 @@ export default class ForecastNextHour {
                 SLEET: { multiplier: 1.75, minThreshold: 0.08 },
                 HAIL: { multiplier: 1.5, minThreshold: 0.08 },
             };
-            const { multiplier, minThreshold } = PHASE_CURVE[ForecastNextHour.NormalizePrecipitationType(precipitationType)];
+            const phaseConfig = PHASE_CURVE[ForecastNextHour.NormalizePrecipitationType(precipitationType)];
+            const multiplier = isCaiyunMmph ? 1.0 : phaseConfig.multiplier;
+            const minThreshold = phaseConfig.minThreshold;
             if (precipitationIntensity >= minThreshold) {
                 const raw = 3 * (1 - Math.exp(-0.42809063 * ((precipitationIntensity * multiplier) ** 0.51650744)));
                 // 原厂量化为三位小数四舍五入。

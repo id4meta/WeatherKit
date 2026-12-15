@@ -75,3 +75,22 @@ test("Minute uses per-minute precipitationType for curve and condition", () => {
     // precipitationType 为内部字段，不得泄漏到输出。
     assert.ok(result.every(minute => !("precipitationType" in minute)));
 });
+
+test("caiyun_mmph uses one shared scale for all phases", () => {
+    // 彩云降水强度雨雪共用同一标尺：雪/雨夹雪/冰雹不再套液态水当量倍率，
+    // 与同强度 RAIN 曲线逐点一致。
+    for (const intensity of [0.08, 1.5705, 3.4412, 10.5565, 23.7107]) {
+        assert.equal(C(intensity, "caiyun_mmph", "SNOW"), C(intensity, "mmph", "RAIN"));
+    }
+    assert.equal(C(1.0, "caiyun_mmph", "SLEET"), C(1.0, "mmph", "RAIN"));
+    assert.equal(C(1.0, "caiyun_mmph", "HAIL"), C(1.0, "mmph", "RAIN"));
+    // 小雪上界 3.4412 落中雪区间，不再误判大雪。
+    const lightSnowUpper = C(3.4412, "caiyun_mmph", "SNOW");
+    assert.equal(lightSnowUpper, 1.666);
+    assert.ok(lightSnowUpper > 1 && lightSnowUpper <= 2);
+    // 归零下限不变，微雪可见不偏低。
+    assert.equal(C(0.079, "caiyun_mmph", "SNOW"), 0);
+    assert.ok(C(0.08, "caiyun_mmph", "SNOW") > 0.3);
+    // 默认 mmph 液态水当量路径不受影响。
+    assert.equal(C(1.0031, "mmph", "SNOW"), 1.653);
+});
