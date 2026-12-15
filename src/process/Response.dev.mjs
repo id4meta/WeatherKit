@@ -534,6 +534,15 @@ export async function Response($request, $response) {
  * @param {any} enviroments - 环境变量
  * @returns {Promise<any>} 注入后的当前天气数据
  */
+function mergeDefinedFields(target, source) {
+    const merged = { ...(target ?? {}) };
+    if (!source || typeof source !== "object") return merged;
+    for (const [key, value] of Object.entries(source)) {
+        if (value !== undefined && value !== null) merged[key] = value;
+    }
+    return merged;
+}
+
 async function InjectCurrentWeather(currentWeather, Settings, enviroments) {
     Console.info("☑️ InjectCurrentWeather");
     if (!Settings?.Weather?.Replace?.includes(enviroments.country)) {
@@ -556,8 +565,9 @@ async function InjectCurrentWeather(currentWeather, Settings, enviroments) {
         }
     }
     if (newCurrentWeather?.metadata && newCurrentWeather.metadata.temporarilyUnavailable !== true) {
-        newCurrentWeather.metadata = { ...currentWeather?.metadata, ...newCurrentWeather.metadata };
-        currentWeather = { ...currentWeather, ...newCurrentWeather };
+        const mergedMetadata = mergeDefinedFields(currentWeather?.metadata, newCurrentWeather.metadata);
+        currentWeather = mergeDefinedFields(currentWeather, newCurrentWeather);
+        currentWeather.metadata = mergedMetadata;
         currentWeather.metadata.providerLogo ||= providerNameToLogo(currentWeather.metadata.providerName);
         //Console.debug(`currentWeather: ${JSON.stringify(currentWeather, null, 2)}`);
     }
@@ -1122,7 +1132,12 @@ async function InjectWeatherAlerts(weatherAlerts, Settings, enviroments) {
             break;
         }
     }
-    if (newWeatherAlerts?.metadata && newWeatherAlerts.metadata.temporarilyUnavailable !== true) {
+    if (
+        newWeatherAlerts?.metadata &&
+        newWeatherAlerts.metadata.temporarilyUnavailable !== true &&
+        Array.isArray(newWeatherAlerts.alerts) &&
+        newWeatherAlerts.alerts.length > 0
+    ) {
         weatherAlerts.metadata = { ...weatherAlerts?.metadata, ...newWeatherAlerts.metadata };
         weatherAlerts.detailsUrl = newWeatherAlerts.detailsUrl ?? weatherAlerts.detailsUrl;
         weatherAlerts.alerts = WeatherAlerts.mergeAlerts(weatherAlerts?.alerts, newWeatherAlerts?.alerts);

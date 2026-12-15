@@ -44,7 +44,7 @@
  * Hono Worker 运行时适配器。
  * Hono worker runtime adapter.
  */
-const REQUEST_HEADER_BLACKLIST = new Set(["connection", "content-length", "host", "x-forwarded-proto", "x-real-ip"]);
+const REQUEST_HEADER_BLACKLIST = new Set(["connection", "content-length", "host", "x-forwarded-proto", "x-real-ip", "x-proxy-auth"]);
 const RESPONSE_HEADER_SKIP = new Set(["content-encoding", "content-length", "transfer-encoding"]);
 const TEXT_ENCODER = new TextEncoder();
 
@@ -60,7 +60,9 @@ export default class HonoWorkerAdapter {
         switch (true) {
             case url.hostname.startsWith("weatherkit."):
             case url.hostname.startsWith("dev.weatherkit."): {
+                url.protocol = "https:";
                 url.hostname = "weatherkit.apple.com";
+                url.port = "";
                 switch (true) {
                     case url.pathname.startsWith("/weatherkit.apple.com/"):
                         url.pathname = url.pathname.replace("/weatherkit.apple.com", "");
@@ -75,7 +77,7 @@ export default class HonoWorkerAdapter {
                 if (!host) break;
                 url.protocol = "https:";
                 url.hostname = host;
-                url.port = "443";
+                url.port = "";
                 url.pathname = `/${path.join("/")}`;
                 break;
             }

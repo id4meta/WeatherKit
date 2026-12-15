@@ -2,6 +2,19 @@ const ALLOWED_PATH_PREFIXES = ["/api/v1/", "/api/v2/", "/api/v3/", "/weatherkit.
 const APPLE_UA_PATTERN = /(Weather|weatherd|CFNetwork|Darwin)/i;
 const ALERTS_WEBVIEW_UA_PATTERN = /AppleWebKit/i;
 const ALERTS_ORIGIN = "https://weatherkit.apple.com";
+const TEXT_ENCODER = new TextEncoder();
+
+function timingSafeEqualString(a, b) {
+  const bytesA = TEXT_ENCODER.encode(a);
+  const bytesB = TEXT_ENCODER.encode(b);
+  if (bytesA.byteLength !== bytesB.byteLength) return false;
+  if (typeof crypto?.subtle?.timingSafeEqual === "function") {
+    return crypto.subtle.timingSafeEqual(bytesA, bytesB);
+  }
+  let diff = 0;
+  for (let i = 0; i < bytesA.byteLength; i++) diff |= bytesA[i] ^ bytesB[i];
+  return diff === 0;
+}
 
 export async function onRequest(context) {
   const url = new URL(context.request.url);
@@ -19,6 +32,16 @@ export async function onRequest(context) {
 
   if (!pathOk || (!uaOk && !alertsWebViewOk)) {
     return new Response("Forbidden", { status: 403 });
+  }
+
+  // 可选预共享密钥鉴权：未配置 PROXY_AUTH_SECRET 时保持向后兼容；
+  // 配置后要求 X-Proxy-Auth 头匹配（转发上游前由 HonoWorkerAdapter 剥离）。
+  const expectedSecret = typeof context.env?.PROXY_AUTH_SECRET === "string" ? context.env.PROXY_AUTH_SECRET.trim() : "";
+  if (expectedSecret) {
+    const providedSecret = context.request.headers.get("x-proxy-auth") || "";
+    if (!providedSecret || !timingSafeEqualString(providedSecret, expectedSecret)) {
+      return new Response("Forbidden", { status: 403 });
+    }
   }
 
   return context.next();

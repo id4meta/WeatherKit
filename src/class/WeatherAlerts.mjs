@@ -147,16 +147,29 @@ export default class WeatherAlerts {
         return to;
     }
 
+    static #IsPlaceholderExpireTime(value) {
+        if (value == null || value === "") return false;
+        if (typeof value === "number") return !Number.isFinite(value) || value >= 253402214400;
+        const text = String(value).trim();
+        if (!text) return false;
+        if (text.startsWith("9999-12-31") || text.startsWith("+010000") || text.startsWith("10000-")) return true;
+        const ms = Date.parse(text);
+        if (Number.isNaN(ms)) return false;
+        return new Date(ms).getUTCFullYear() >= 9999;
+    }
+
     static #FillAlert(appleAlert, sourceAlert, appleAlertIndex, sourceAlertIndex) {
         let before;
         if (WeatherAlerts.#IsDebug()) before = WeatherAlerts.#WeatherAlertDebugSnapshot(appleAlert, appleAlertIndex);
-        const sourceExpireTime = sourceAlert.expireTime === "9999-12-31T23:59:59Z" ? undefined : sourceAlert.expireTime;
+        const sourceExpireTime = WeatherAlerts.#IsPlaceholderExpireTime(sourceAlert.expireTime) ? undefined : sourceAlert.expireTime;
+        const appleExpireTime = WeatherAlerts.#IsPlaceholderExpireTime(appleAlert?.expireTime) ? undefined : appleAlert?.expireTime;
+        const sourceEventEndTime = WeatherAlerts.#IsPlaceholderExpireTime(sourceAlert.eventEndTime) ? undefined : sourceAlert.eventEndTime;
         WeatherAlerts.#FillText(appleAlert, "areaId", sourceAlert.areaId);
         WeatherAlerts.#FillText(appleAlert, "areaName", sourceAlert.areaName);
         WeatherAlerts.#FillTime(appleAlert, "effectiveTime", sourceAlert.effectiveTime ?? sourceAlert.issuedTime);
         WeatherAlerts.#FillTime(appleAlert, "eventOnsetTime", sourceAlert.eventOnsetTime ?? sourceAlert.effectiveTime ?? sourceAlert.issuedTime ?? appleAlert.effectiveTime ?? appleAlert.issuedTime);
-        WeatherAlerts.#FillTime(appleAlert, "eventEndTime", sourceAlert.eventEndTime ?? sourceExpireTime ?? appleAlert.expireTime);
-        WeatherAlerts.#FillTime(appleAlert, "expireTime", sourceExpireTime ?? sourceAlert.eventEndTime);
+        WeatherAlerts.#FillTime(appleAlert, "eventEndTime", sourceEventEndTime ?? sourceExpireTime ?? appleExpireTime);
+        WeatherAlerts.#FillTime(appleAlert, "expireTime", sourceExpireTime ?? sourceEventEndTime);
         WeatherAlerts.#FillTime(appleAlert, "issuedTime", sourceAlert.issuedTime ?? sourceAlert.effectiveTime);
         WeatherAlerts.#FillDescription(appleAlert, sourceAlert);
         WeatherAlerts.#FillText(appleAlert, "source", sourceAlert.source);
