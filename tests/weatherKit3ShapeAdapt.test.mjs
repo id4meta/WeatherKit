@@ -609,3 +609,51 @@ test("syncCurrentConditionWithNextHour upgrades DRIZZLE/FLURRIES tiers and prese
     assert.equal(syncCurrentConditionWithNextHour(appleNative, { minutes: [{ condition: "RAIN", precipitationIntensity: 0.78, perceivedPrecipitationIntensity: 1.465 }] }), false);
     assert.deepEqual(appleNative.conditionCode, ["DRIZZLE"]);
 });
+
+test("adaptWK3PrecipitationAmount leaves non-finite and non-number amounts untouched", () => {
+    const patch = {
+        forecastHourly: {
+            hours: [
+                { forecastStart: 1, precipitationAmount: Number.NaN },
+                { forecastStart: 2, precipitationAmount: Number.POSITIVE_INFINITY },
+                { forecastStart: 3, precipitationAmount: Number.NEGATIVE_INFINITY },
+                { forecastStart: 4, precipitationAmount: undefined },
+                { forecastStart: 5, precipitationAmount: null },
+                { forecastStart: 6, precipitationAmount: "1.5" },
+            ],
+        },
+    };
+    adaptWK3PrecipitationAmount(patch);
+    assert.ok(Number.isNaN(patch.forecastHourly.hours[0].precipitationAmount));
+    assert.equal(patch.forecastHourly.hours[1].precipitationAmount, Number.POSITIVE_INFINITY);
+    assert.equal(patch.forecastHourly.hours[2].precipitationAmount, Number.NEGATIVE_INFINITY);
+    assert.equal(patch.forecastHourly.hours[3].precipitationAmount, undefined);
+    assert.equal(patch.forecastHourly.hours[4].precipitationAmount, null);
+    assert.equal(patch.forecastHourly.hours[5].precipitationAmount, "1.5");
+});
+
+test("supplier-shaped patch adapts to WK3 shapes with zero precipitation and decimal wind", () => {
+    // 供应商标量输出形态契约：降水为 0、风向为小数时，边界适配后
+    // conditionCode 为单元素数组、precipitationAmount 为三键对象，风向原样保留。
+    const patch = {
+        currentWeather: { conditionCode: "CLEAR", windDirection: 135.4, precipitationIntensity: 0 },
+        forecastHourly: {
+            hours: [
+                { forecastStart: 1, conditionCode: "CLEAR", windDirection: 200.6, precipitationAmount: 0 },
+                { forecastStart: 2, conditionCode: "RAIN", windDirection: 90, precipitationAmount: 1.25 },
+            ],
+        },
+        forecastDaily: {
+            days: [{ forecastStart: 1, conditionCode: "CLEAR", daytimeForecast: { conditionCode: "CLEAR" }, overnightForecast: { conditionCode: "CLEAR" } }],
+        },
+    };
+    adaptWK3ConditionCode(patch);
+    adaptWK3PrecipitationAmount(patch);
+    assert.deepEqual(patch.currentWeather.conditionCode, ["CLEAR"]);
+    assert.equal(patch.currentWeather.windDirection, 135.4);
+    assert.deepEqual(patch.forecastHourly.hours[0].conditionCode, ["CLEAR"]);
+    assert.deepEqual(patch.forecastHourly.hours[0].precipitationAmount, { expected: 0, minimum: 0, maximum: 0 });
+    assert.equal(patch.forecastHourly.hours[0].windDirection, 200.6);
+    assert.deepEqual(patch.forecastHourly.hours[1].precipitationAmount, { expected: 1.25, minimum: 1.25, maximum: 1.25 });
+    assert.deepEqual(patch.forecastDaily.days[0].conditionCode, ["CLEAR"]);
+});
