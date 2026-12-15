@@ -832,6 +832,9 @@ test("CurrentSyncDiag tags ds from raw parameters.dataSets, not the filtered lis
         const diag = warnings.find(line => line.includes("CurrentSyncDiag"));
         assert.ok(diag, `expected CurrentSyncDiag warn, got: ${warnings.join(" | ")}`);
         assert.ok(diag.includes("ds=cw+nh"), `ds must reflect raw dataSets, got: ${diag}`);
+        assert.ok(diag.includes("cwProv=Apple"), `cwProv must be present, got: ${diag}`);
+        assert.ok(diag.includes("nearDist=-"), `nearDist must be present, got: ${diag}`);
+        assert.ok(diag.includes("dryGate=-"), `dryGate must be present, got: ${diag}`);
     } finally {
         Console.warn = originalWarn;
         globalThis.$argument = originalArgument;

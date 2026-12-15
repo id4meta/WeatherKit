@@ -836,7 +836,7 @@ function logCurrentSyncDiag({ dataSets, country, parameters, enviroments, cwBefo
 
     Console.warn(
         "CurrentSyncDiag",
-        `ds=${dsTag} bucket=${lonBucket},${latBucket} skycon=${rtDiag?.skycon || "-"} cwBefore=${cwBeforeCond || "-"} cwAfter=${finalCwCond} minP0=${minP0} minToken=${minToken} synced=${synced} rt=${rtMeta?.source || "-"}/${rtMeta?.ageSec ?? -1}s min=${minMeta?.source || "-"}/${minMeta?.ageSec ?? -1}s lag=${rtServerLag}s`,
+        `ds=${dsTag} bucket=${lonBucket},${latBucket} skycon=${rtDiag?.skycon || "-"} cwBefore=${cwBeforeCond || "-"} cwAfter=${finalCwCond} minP0=${minP0} minToken=${minToken} synced=${synced} rt=${rtMeta?.source || "-"}/${rtMeta?.ageSec ?? -1}s min=${minMeta?.source || "-"}/${minMeta?.ageSec ?? -1}s lag=${rtServerLag}s cwProv=${effectiveCurrentWeather?.metadata?.providerName || "-"} nearDist=${rtDiag?.nearDist >= 0 ? rtDiag.nearDist : "-"} dryGate=${rtDiag ? rtDiag.dryGate === true : "-"}`,
     );
 }
 
