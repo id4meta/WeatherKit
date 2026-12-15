@@ -149,8 +149,8 @@ export async function Response($request, $response) {
                                             Console.warn("WeatherKit.api.v3.weather", `preserved ${name}: ${error?.name ?? "Error"}`);
                                         }
                                     };
-                                    await Promise.all(
-                                        dataSets.map(async dataSet => {
+                                    await runInjectTasksWithBudget(
+                                        dataSets.map(dataSet => ({ dataSet, run: async () => {
                                             switch (dataSet) {
                                                 case "airQuality":
                                                     // 物理缺失时按既有补齐语义注入 / Backfill when physically missing, as in the binary path.
@@ -174,8 +174,8 @@ export async function Response($request, $response) {
                                                 default:
                                                     break;
                                             }
-                                        }),
-                                    );
+                                        } })),
+                                        $request, enviroments);
                                     // 分钟雷达确认正在下雨、实况却报无雨云况时，同步实况状况
                                     if (syncCurrentConditionWithNextHour(body.currentWeather, body.forecastNextHour)) changed = true;
                                     // 最终输出前兜底清理各数据集元数据：删第三方图标链接，第三方归属链接改苹果官方地址
@@ -258,8 +258,8 @@ export async function Response($request, $response) {
                                         country: parameters.country,
                                     };
 
-                                    await Promise.all(
-                                        dataSets.map(async dataSet => {
+                                    await runInjectTasksWithBudget(
+                                        dataSets.map(dataSet => ({ dataSet, run: async () => {
                                             switch (dataSet) {
                                                 case "airQuality": {
                                                     if (Settings?.LogLevel === "DEBUG" || Settings?.LogLevel === "ALL") {
@@ -345,8 +345,8 @@ export async function Response($request, $response) {
                                                 default:
                                                     break;
                                             }
-                                        }),
-                                    );
+                                        } })),
+                                        $request, enviroments);
                                     syncCurrentConditionWithNextHour(body.currentWeather, body.forecastNextHour);
                                     sanitizeResponseMetadata(body);
                                     applyWkSourceHeader($response, enviroments);
@@ -420,8 +420,8 @@ export async function Response($request, $response) {
                                         }
                                     };
 
-                                    await Promise.all(
-                                        dataSets.map(async dataSet => {
+                                    await runInjectTasksWithBudget(
+                                        dataSets.map(dataSet => ({ dataSet, run: async () => {
                                             if (failed.has(dataSet)) {
                                                 Console.warn(`WeatherKit.api.v3.weather`, `skip failed dataSet: ${dataSet}`);
                                                 return;
@@ -476,8 +476,8 @@ export async function Response($request, $response) {
                                                 default:
                                                     break;
                                             }
-                                        }),
-                                    );
+                                        } })),
+                                        $request, enviroments);
                                     const effectiveCurrentWeather = patch.currentWeather ?? body.currentWeather;
                                     const effectiveNextHour = patch.forecastNextHour ?? body.forecastNextHour;
                                     const cwBeforeCond = Array.isArray(effectiveCurrentWeather?.conditionCode)
@@ -555,6 +555,29 @@ function applyWkSourceHeader($response, enviroments) {
     const source = enviroments?.__wkSource;
     if (!source || !$response?.headers) return;
     $response.headers["X-WK-Source"] = ["cw", "nh", "h", "d"].filter(key => source[key]).map(key => `${key}=${source[key]}`).join(";");
+}
+// 端到端注入预算：截止后未落定的数据集放弃等待并保留原厂数据，避免整包被慢上游拖过客户端容忍线。
+const TOTAL_INJECT_DEADLINE_MS = 5200;
+const MIN_INJECT_WINDOW_MS = 1500;
+const INJECT_SOURCE_KEYS = { currentWeather: "cw", forecastNextHour: "nh", forecastHourly: "h", forecastDaily: "d" };
+async function runInjectTasksWithBudget(tasks, $request, enviroments) {
+    const startedAt = Number($request?._startedAt);
+    const elapsed = Number.isFinite(startedAt) ? Date.now() - startedAt : 0;
+    const remainingMs = Math.max(MIN_INJECT_WINDOW_MS, TOTAL_INJECT_DEADLINE_MS - elapsed);
+    const done = new Set();
+    const all = Promise.all(tasks.map(task => Promise.resolve().then(task.run).then(() => done.add(task.dataSet), () => done.add(task.dataSet))));
+    let timer;
+    const deadline = new Promise(resolve => { timer = setTimeout(resolve, remainingMs); });
+    const finished = await Promise.race([all.then(() => true), deadline.then(() => false)]);
+    clearTimeout(timer);
+    if (!finished) {
+        for (const task of tasks) {
+            if (done.has(task.dataSet)) continue;
+            Console.warn("WeatherKit.budget", `budget exceeded (${remainingMs}ms), preserved ${task.dataSet}`);
+            const key = INJECT_SOURCE_KEYS[task.dataSet];
+            if (key) markWkSource(enviroments, key, false);
+        }
+    }
 }
 async function InjectCurrentWeather(currentWeather, Settings, enviroments) {
     Console.info("☑️ InjectCurrentWeather");

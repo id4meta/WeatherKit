@@ -963,3 +963,56 @@ test("CurrentWeather expire tightens to 120s in precipitation and stays 300s whe
         globalThis.fetch = originalFetch;
     }
 });
+
+test("prefetchWeather failure circuit-breaks hourly and daily second fetch", async () => {
+    const originalFetch = globalThis.fetch;
+    const originalCaches = globalThis.caches;
+    globalThis.caches = { default: createMockCache() };
+    const router = createRoutingFetch([
+        { match: url => url.includes("/weather?"), body: () => ({ status: "failed" }) },
+        { match: url => url.includes("/hourly?"), body: () => hourlyResponse273() },
+        { match: url => url.includes("/daily?"), body: () => ({ status: "ok", result: { daily: dailyModule("2026-11-26T00:00:00+08:00", 11) } }) },
+    ]);
+    globalThis.fetch = router.fetch;
+    try {
+        const cc = newInstance();
+        await cc.prefetchWeather({ begin: undefined, needRealtime: false, needMinutely: false, needHourly: true, needDaily: true });
+        assert.equal(await cc.Daily(11, 1795622400), undefined);
+        const hourly = await cc.ForecastHourly(273, 1795415760);
+        assert.equal(hourly?.hours?.length ?? 0, 0);
+        assert.equal(router.calls.length, 1, `only /weather may be fetched, got ${router.calls.join(", ")}`);
+    } finally {
+        globalThis.fetch = originalFetch;
+        globalThis.caches = originalCaches;
+    }
+});
+
+test("minutely retry only after fast failure, not after slow failure", async () => {
+    const originalFetch = globalThis.fetch;
+    const originalCaches = globalThis.caches;
+    globalThis.caches = undefined;
+    try {
+        let calls = 0;
+        globalThis.fetch = async () => {
+            calls++;
+            if (calls === 1) throw new Error("fast fail");
+            return new Response(JSON.stringify(minutelyResponse()));
+        };
+        const fast = await newInstance().Minutely();
+        assert.equal(calls, 2);
+        assert.equal(fast.minutes.length, 85);
+        ColorfulClouds.clearL1Cache();
+        calls = 0;
+        globalThis.fetch = async () => {
+            calls++;
+            await new Promise(resolve => setTimeout(resolve, 1600));
+            throw new Error("slow fail");
+        };
+        const slow = await new ColorfulClouds({ country: "CN", language: "zh-CN", latitude: "23.54", longitude: "114.06" }, "test-token").Minutely();
+        assert.equal(calls, 1);
+        assert.equal(slow, undefined);
+    } finally {
+        globalThis.fetch = originalFetch;
+        globalThis.caches = originalCaches;
+    }
+});

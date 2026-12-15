@@ -93,6 +93,9 @@ export default class ColorfulClouds {
 
     #inflightWeatherBegin;
 
+    // 聚合预取实际发起且失败时置位，熔断重端点二次回源。
+    #weatherPrefetchFailed = false;
+
     // 缓存命中来源与年龄（供 CurrentSyncDiag 诊断日志读取，不参与编码输出）
     #cacheMeta = {};
 
@@ -394,7 +397,7 @@ export default class ColorfulClouds {
                 const body = await this.#FetchJsonWithEdgeCache(
                     this.#BuildCacheKey("realtime", "", 2),
                     CACHE_TTL.REALTIME_HARD,
-                    () => this.#FetchWithTimeout(request, FETCH_TIMEOUT_MS.LIGHT).then(response => JSON.parse(response?.body ?? "{}")),
+                    () => this.#FetchWithTimeout(request, this.#weatherPrefetchFailed ? 1500 : FETCH_TIMEOUT_MS.LIGHT).then(response => JSON.parse(response?.body ?? "{}")),
                     "realtime",
                     CACHE_TTL.REALTIME_SOFT,
                     "realtime",
@@ -464,13 +467,15 @@ export default class ColorfulClouds {
         };
         this.#inflight.minutely = (async () => {
             try {
-                const fetchMinutelyOnce = () => this.#FetchWithTimeout(request, FETCH_TIMEOUT_MS.LIGHT).then(response => JSON.parse(response?.body ?? "{}"));
-                // 轻量单次重试：吸收瞬时抖动/限流，避免首次逐分钟缺失。
+                const fetchMinutelyOnce = () => this.#FetchWithTimeout(request, this.#weatherPrefetchFailed ? 1500 : FETCH_TIMEOUT_MS.LIGHT).then(response => JSON.parse(response?.body ?? "{}"));
+                // 轻量单次重试仅限快速失败：首次已耗时过半预算时不再叠加第二轮等待。
                 const fetchMinutelyWithRetry = async () => {
+                    const t0 = Date.now();
                     try {
                         const first = await fetchMinutelyOnce();
                         if (first?.status === "ok" && first?.result?.minutely?.status === "ok") return first;
                     } catch {}
+                    if (this.#weatherPrefetchFailed || Date.now() - t0 >= 1500) throw Error("minutely fetch failed without retry");
                     await new Promise(resolve => setTimeout(resolve, 150));
                     return fetchMinutelyOnce();
                 };
@@ -651,6 +656,7 @@ export default class ColorfulClouds {
     // 把共享 bundle 填充进本实例私有 #cache（切片对象与 L1 一样跨实例共享引用，只读使用）。
     #PopulateFromWeatherBundle(bundle) {
         if (!bundle) return;
+        this.#weatherPrefetchFailed = Boolean(bundle.weatherFailed);
         if (bundle.hourlyCached) this.#cache.hourly = bundle.hourlyCached;
         if (bundle.dailyCached) this.#cache.daily = bundle.dailyCached;
         const slices = bundle.slices;
@@ -671,6 +677,7 @@ export default class ColorfulClouds {
     async #PrefetchWeatherOnce({ begin, beginHour, hasBegin, needHourly, needDaily }) {
         let hourlyCached = null;
         let dailyCached = null;
+        let weatherAttempted = false;
         try {
             if (needHourly || needDaily) {
                 const checks = [];
@@ -702,8 +709,9 @@ export default class ColorfulClouds {
                 url: `${this.endpoint}/weather?dailysteps=11&hourlysteps=273&unit=metric:v2&lang=${this.language}&alert=true${hasBegin ? `&begin=${begin}` : ""}`,
                 headers: this.headers,
             };
+            weatherAttempted = true;
             const body = await this.#FetchWithTimeout(request, FETCH_TIMEOUT_MS.AGGREGATE).then(response => JSON.parse(response?.body ?? "{}"));
-            if (body?.status !== "ok") return { hourlyCached, dailyCached, body };
+            if (body?.status !== "ok") return { hourlyCached, dailyCached, body, weatherFailed: true };
             const writeTasks = [];
             const slices = {};
             const serverTime = body.server_time;
@@ -742,7 +750,7 @@ export default class ColorfulClouds {
             return { hourlyCached, dailyCached, body, slices };
         } catch (error) {
             Console.error(`prefetchWeather: ${error}`);
-            return { hourlyCached, dailyCached };
+            return { hourlyCached, dailyCached, weatherFailed: weatherAttempted };
         }
     }
     async Minutely() {
@@ -963,6 +971,7 @@ export default class ColorfulClouds {
                 return this.#cache.hourly;
             }
         }
+        if (!isYesterdayQuery && this.#weatherPrefetchFailed) return {};
         const beginHour = hasBegin ? Math.floor(Number(begin) / 3600) * 3600 : undefined;
         // 步数归一化：长周期统一按 273 步请求与缓存（与 prefetchWeather 的 steps=273 键一致），
         // 昨日短查询保持原步数；短查询不覆写全量 #cache.hourly 的守卫仍按 requestedSteps 判断。
@@ -1149,6 +1158,7 @@ export default class ColorfulClouds {
                 return this.#DailyFromCache(requestedSteps);
             }
         }
+        if (this.#weatherPrefetchFailed) return undefined;
         const hasBegin = begin !== undefined && begin !== null && Number.isFinite(Number(begin));
         const beginHour = hasBegin ? Math.floor(Number(begin) / 3600) * 3600 : undefined;
         // 步数归一化：统一按 11 步请求与缓存（与 prefetchWeather 的 steps=11 键一致），返回仍按 requestedSteps 裁剪。

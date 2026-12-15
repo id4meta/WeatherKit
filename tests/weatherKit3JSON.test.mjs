@@ -314,3 +314,18 @@ test("X-WK-Source marks fallback currentWeather as Apple and replaced sets as pr
     assert.equal(output.headers["X-WK-Source"], "cw=Apple;h=ColorfulClouds;d=ColorfulClouds");
     assert.equal(JSON.parse(output.body).currentWeather.conditionCode, "RAIN");
 });
+
+test("inject budget preserves hung dataset as Apple and returns completed datasets", async t => {
+    t.mock.method(ColorfulClouds.prototype, "CurrentWeather", async () => ({ metadata: { providerName: "彩云天气" }, temperature: 27, conditionCode: "CLEAR" }));
+    t.mock.method(ColorfulClouds.prototype, "ForecastHourly", () => new Promise(() => {}));
+    const req = request("currentWeather,forecastHourly");
+    req._startedAt = Date.now() - 10000;
+    const t0 = Date.now();
+    const output = await Response(req, response());
+    assert.ok(Date.now() - t0 < 3000, `budget must cap wait, took ${Date.now() - t0}ms`);
+    const body = JSON.parse(output.body);
+    assert.equal(body.currentWeather.temperature, 27);
+    assert.equal(body.forecastHourly.hours[0].temperature, 20);
+    assert.ok(output.headers["X-WK-Source"].includes("cw=ColorfulClouds"), output.headers["X-WK-Source"]);
+    assert.ok(output.headers["X-WK-Source"].includes("h=Apple"), output.headers["X-WK-Source"]);
+});

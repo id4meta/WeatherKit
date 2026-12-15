@@ -14,6 +14,7 @@ export default new Hono()
     .all("/:rest{.*}", async c => {
         let $request = await HonoWorkerAdapter.buildRequest(c.req);
         $request = HonoWorkerAdapter.buildArgument($request);
+        $request._startedAt = Date.now();
         let waitUntil;
         try {
             const ctx = c.executionCtx;
