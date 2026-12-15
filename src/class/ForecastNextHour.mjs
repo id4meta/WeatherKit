@@ -472,10 +472,10 @@ export default class ForecastNextHour {
         // 卡片文案雨系统一为 RAIN：柱高由 perceived 表达强弱，文案不具体分级，
         // 避免峰值刚过线即渲染为暴雨/毛毛雨与柱高割裂。仅 Condition 输出层归一，
         // minutes 的 condition 与 perceived 不动，雪系/冻雨/雨夹雪/冰雹保持原样。
-        const RAIN_TEXT_NORMALIZE = { DRIZZLE: "RAIN", HEAVY_RAIN: "RAIN", POSSIBLE_DRIZZLE: "RAIN", POSSIBLE_RAIN: "RAIN" };
+        const CONDITION_TEXT_NORMALIZE = { DRIZZLE: "RAIN", HEAVY_RAIN: "RAIN", POSSIBLE_DRIZZLE: "RAIN", POSSIBLE_RAIN: "RAIN", FLURRIES: "SNOW", HEAVY_SNOW: "SNOW", POSSIBLE_FLURRIES: "SNOW", POSSIBLE_SNOW: "SNOW" };
         const normalizedConditions = Conditions.map(condition => {
-            const begin = RAIN_TEXT_NORMALIZE[condition.beginCondition] ?? condition.beginCondition;
-            const end = RAIN_TEXT_NORMALIZE[condition.endCondition] ?? condition.endCondition;
+            const begin = CONDITION_TEXT_NORMALIZE[condition.beginCondition] ?? condition.beginCondition;
+            const end = CONDITION_TEXT_NORMALIZE[condition.endCondition] ?? condition.endCondition;
             return {
                 ...condition,
                 beginCondition: WK2_CONDITION_FALLBACK[begin] ?? begin,

@@ -40,7 +40,7 @@
 - 雨雪相态三级判定：显式文案优先（中英文词表，否定剥离），通用「降水」继承实况 skycon 相态，干球气温 0.5/2.5°C 双阈值兜底；不做温度硬覆盖，不用体感温度。单分钟相态优先于段相态。
 - 降水概率自适应归一化：同一接口并存 0–1 与 0–100 两种口径，按实际值判定并钳制 [0, 100]；缺失返回 undefined，不回填 0。`precipitation_2h` 非数组或为空返回 undefined，不产出空分钟锁缓存；异常时清除残缺对象。
 - 有效期动态分档：有降水或预告降水 300 秒，全无降水 3600 秒，以 forecastEnd 封顶。
-- 逐分钟卡片雨系文案统一：Condition 输出层 DRIZZLE/HEAVY_RAIN/POSSIBLE_DRIZZLE/POSSIBLE_RAIN 归一为 RAIN，不具体分级；雪系保持分级，minutes 的 condition 与 perceived 不动。
+- 逐分钟卡片雨系文案统一：Condition 输出层雨系（DRIZZLE/HEAVY_RAIN/POSSIBLE_DRIZZLE/POSSIBLE_RAIN）归一为 RAIN、雪系（FLURRIES/HEAVY_SNOW/POSSIBLE_FLURRIES/POSSIBLE_SNOW）归一为 SNOW，不具体分级，强弱由柱高表达；雨夹雪/冻雨/冰雹等独立相态不归并，minutes 的 condition 与 perceived 不动。
 - 段内平滑：连续降水段内部 3 点平滑 perceived，跨分档（>2 / >1 / ≥0.1）时保留原值，不改起雨与停雨边界；不做 1 分钟填坑与孤峰消除。
 - Summary/Condition 末段省略 endTime，与 Apple 原厂形态一致；Summary 覆盖上限 60 分钟。
 - 苹果逐分钟为空或 `temporarilyUnavailable` 时注入彩云数据；苹果下发非空逐分钟时保留原包。

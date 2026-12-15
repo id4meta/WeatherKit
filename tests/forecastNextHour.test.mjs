@@ -546,15 +546,21 @@ test("SmoothMinutes returns short arrays unchanged", () => {
     assert.equal(minutes[1].clear, false);
 });
 
-test("Condition normalizes rain text to RAIN and keeps snow grades", () => {
+test("Condition normalizes rain text to RAIN and snow text to SNOW", () => {
     const seg = (clear, maxCondition, i) => ({ clear, maxCondition, startTime: BASE_TIME + i * INTERVAL, endTime: BASE_TIME + (i + 1) * INTERVAL });
     for (const grade of ["DRIZZLE", "HEAVY_RAIN", "POSSIBLE_DRIZZLE", "POSSIBLE_RAIN"]) {
         const conditions = ForecastNextHour.Condition([seg(false, grade, 0), seg(true, "CLEAR", 1)], "v3");
         assert.equal(conditions[0].beginCondition, "RAIN", grade);
         assert.equal(conditions[0].endCondition, "RAIN", grade);
     }
-    for (const grade of ["HEAVY_SNOW", "SNOW"]) {
+    for (const grade of ["FLURRIES", "HEAVY_SNOW", "POSSIBLE_FLURRIES", "POSSIBLE_SNOW", "SNOW"]) {
         const conditions = ForecastNextHour.Condition([seg(false, grade, 0), seg(true, "CLEAR", 1)], "v3");
-        assert.equal(conditions[0].beginCondition, grade, grade);
+        assert.equal(conditions[0].beginCondition, "SNOW", grade);
+        assert.equal(conditions[0].endCondition, "SNOW", grade);
+    }
+    for (const grade of ["SLEET", "POSSIBLE_SLEET", "FREEZING_RAIN", "FREEZING_DRIZZLE", "HAIL", "POSSIBLE_HAIL"]) {
+        const conditions = ForecastNextHour.Condition([seg(false, grade, 0), seg(true, "CLEAR", 1)], "v3");
+        assert.notEqual(conditions[0].beginCondition, "SNOW", grade);
+        assert.notEqual(conditions[0].beginCondition, "RAIN", grade);
     }
 });
