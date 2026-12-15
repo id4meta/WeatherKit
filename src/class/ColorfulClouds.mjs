@@ -1433,7 +1433,7 @@ export default class ColorfulClouds {
             const phaseTemp = Number(rt.temperature);
             precipitationPhase = Number.isFinite(phaseTemp) && phaseTemp <= 0.5 ? "SNOW" : Number.isFinite(phaseTemp) && phaseTemp <= 2.5 ? "SLEET" : "RAIN";
         }
-        const perceivedIntensity = ForecastNextHour.ConvertPrecipitationIntensity(precipitationIntensity, "mmph", precipitationPhase);
+        const perceivedIntensity = ForecastNextHour.ConvertPrecipitationIntensity(precipitationIntensity, "caiyun_mmph", precipitationPhase);
         // 单实况自校准：skycon 无雨（或未知省略）但实况自身雨强已达有效降水时，
         // 按干球温度补 conditionCode，避免带雨量却显示多云（单独刷新 currentWeather 无 sync 兜底）。
         // NO_RAIN_REALTIME 集合仅含 ConvertWeatherCode 实际产出的无雨枚举（MOSTLY_CLOUDY/BREEZY 非产出值，不列）。

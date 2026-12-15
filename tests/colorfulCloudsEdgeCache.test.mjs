@@ -890,7 +890,7 @@ test("CurrentWeather self-calibrates conditionCode from local intensity when sky
     const originalCaches = globalThis.caches;
     globalThis.caches = undefined;
     try {
-        for (const [temperature, expected] of [[10, "DRIZZLE"], [0, "SNOW"]]) {
+        for (const [temperature, expected] of [[10, "DRIZZLE"], [0, "FLURRIES"]]) {
             const body = realtimeResponse(temperature, 0.5);
             body.result.realtime.skycon = "CLOUDY";
             globalThis.fetch = async () => new Response(JSON.stringify(body));
@@ -902,5 +902,19 @@ test("CurrentWeather self-calibrates conditionCode from local intensity when sky
     } finally {
         globalThis.fetch = originalFetch;
         globalThis.caches = originalCaches;
+    }
+});
+
+test("CurrentWeather snow perceived uses caiyun scale, LIGHT_SNOW upgrades to SNOW not HEAVY_SNOW", async () => {
+    const originalFetch = globalThis.fetch;
+    const payload = realtimeResponse(-1, 3.4412);
+    payload.result.realtime.skycon = "LIGHT_SNOW";
+    globalThis.fetch = async () => new Response(JSON.stringify(payload));
+    try {
+        const result = await newInstance().CurrentWeather();
+        assert.equal(result.perceivedPrecipitationIntensity, 1.666);
+        assert.equal(result.conditionCode, "SNOW");
+    } finally {
+        globalThis.fetch = originalFetch;
     }
 });
