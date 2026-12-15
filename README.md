@@ -40,6 +40,7 @@
 - 雨雪相态三级判定：显式文案优先（中英文词表，否定剥离），通用「降水」继承实况 skycon 相态，干球气温 0.5/2.5°C 双阈值兜底；不做温度硬覆盖，不用体感温度。单分钟相态优先于段相态。
 - 降水概率自适应归一化：同一接口并存 0–1 与 0–100 两种口径，按实际值判定并钳制 [0, 100]；缺失返回 undefined，不回填 0。`precipitation_2h` 非数组或为空返回 undefined，不产出空分钟锁缓存；异常时清除残缺对象。
 - 有效期动态分档：有降水或预告降水 300 秒，全无降水 3600 秒，以 forecastEnd 封顶。
+- 逐分钟卡片雨系文案统一：Condition 输出层 DRIZZLE/HEAVY_RAIN/POSSIBLE_DRIZZLE/POSSIBLE_RAIN 归一为 RAIN，不具体分级；雪系保持分级，minutes 的 condition 与 perceived 不动。
 - 段内平滑：连续降水段内部 3 点平滑 perceived，跨分档（>2 / >1 / ≥0.1）时保留原值，不改起雨与停雨边界；不做 1 分钟填坑与孤峰消除。
 - Summary/Condition 末段省略 endTime，与 Apple 原厂形态一致；Summary 覆盖上限 60 分钟。
 - 苹果逐分钟为空或 `temporarilyUnavailable` 时注入彩云数据；苹果下发非空逐分钟时保留原包。
@@ -53,6 +54,8 @@
 - 单实况同相态只升不降升格：彩云 skycon 档位偏弱但自身 perceived 已跨 1.0/2.0 分档时升格（DRIZZLE→RAIN→HEAVY_RAIN、FLURRIES→SNOW→HEAVY_SNOW）。
 - 非第三方注入的 Apple 原厂实况不改写（providerName 护栏）。
 - 实况自校准：skycon 无雨但 perceived ≥ 0.1 时按干球温度补 conditionCode。
+- 假雨退回门控：彩云 skycon 报轻降水但本地强度 < 0.03 mm/h 且最近雨带距离 ≥ 10 km（低温轻雪 ≥ 20 km）时退回干态，避免雷达距离外推的假雨；阈值为工程设计值，命中打 RealtimeDryGate 日志。sync 顺序不变，逐分钟报降水时 sync 翻回降水态作 UI 兜底。
+- 降水期实况有效期收紧 120 秒（工程设计值），无降水维持 300 秒，缓解客户端实况滞后。
 - 诊断日志：低温或相态冲突打 `MinutelyDiag`，单侧降水或同响应不一致打 `CurrentSyncDiag`，常温无雨零日志。
 
 ### 空气质量
@@ -78,6 +81,7 @@
 - 编码失败 fail-closed：失败数据集保留 Apple 原厂数据；注入返回暂时不可用时不覆盖原厂数据；非 200 响应原样透传，101/204/205/304 空体置 null。
 - 第三方图标与归属链接递归清理，界面只保留 Apple 原生形态。
 - 实际注入改写的响应删除缓存验证头并设 `Cache-Control: no-store`；未注入响应保持透传。
+- 溯源自检：响应头 `X-WK-Source` 标明各数据集来源（cw/nh/h/d 为 ColorfulClouds 或 Apple）；注入回退苹果原厂时打 WARN；CurrentSyncDiag 行尾固定附带 cwProv/nearDist/dryGate。
 - 实况字段级非空回填：彩云/和风返回的 null/undefined 字段不覆盖 Apple 原包的体感温度、风向、云量等有效值（metadata 与主对象均仅非空覆写）。
 - 外发 URL 规范化：强制 https、清除显式 :443 端口；`x-proxy-auth` 私有鉴权头列入黑名单，绝不转发给 Apple 上游。
 
