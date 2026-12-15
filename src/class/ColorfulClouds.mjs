@@ -4,6 +4,8 @@ import AirQuality from "./AirQuality.mjs";
 import ForecastNextHour from "./ForecastNextHour.mjs";
 import Weather from "./Weather.mjs";
 
+const PRECIPITATION_SKYCON_SET = new Set(["LIGHT_RAIN", "MODERATE_RAIN", "HEAVY_RAIN", "STORM_RAIN", "LIGHT_SNOW", "MODERATE_SNOW", "HEAVY_SNOW", "STORM_SNOW"]);
+
 const scaleFinite = (value, factor = 1, round = false) => {
     if (!Number.isFinite(value)) return undefined;
     const scaled = value * factor;
@@ -1010,6 +1012,16 @@ export default class ColorfulClouds {
         const days = [];
         for (let i = 0; i < dayCount; i++) {
             const timeStamp = Math.trunc(Date.parse(body?.result?.daily?.skycon?.[i]?.date) / 1000);
+            const rawDayProb = this.#NormalizeProbability(body?.result?.daily?.precipitation?.[i]?.probability, isDayProbPercent);
+            const rawDaytimeProb = this.#NormalizeProbability(body?.result?.daily?.precipitation_08h_20h?.[i]?.probability, isDaytimeProbPercent);
+            const rawOvernightProb = this.#NormalizeProbability(body?.result?.daily?.precipitation_20h_32h?.[i]?.probability, isOvernightProbPercent);
+            const partMaxProb = Math.max(rawDaytimeProb ?? 0, rawOvernightProb ?? 0);
+            let dayProb = rawDayProb;
+            if ((dayProb === undefined || dayProb === 0) && partMaxProb > 0) dayProb = partMaxProb;
+            const resolveDailyProb = (prob, skycon) => (prob === 0 && PRECIPITATION_SKYCON_SET.has(skycon) ? undefined : prob);
+            const precipitationChance = resolveDailyProb(dayProb, body?.result?.daily?.skycon?.[i]?.value);
+            const daytimePrecipitationChance = resolveDailyProb(rawDaytimeProb, body?.result?.daily?.skycon_08h_20h?.[i]?.value);
+            const overnightPrecipitationChance = resolveDailyProb(rawOvernightProb, body?.result?.daily?.skycon_20h_32h?.[i]?.value);
             days.push({
                 forecastStart: timeStamp,
                 forecastEnd: timeStamp + 24 * 3600, // 24 hours
@@ -1023,7 +1035,7 @@ export default class ColorfulClouds {
                 // Caiyun `avg` is an average rate (mm/h), not WeatherKit's accumulated amount (mm).
                 // Leave both amount fields absent so the merge keeps Apple's paired scalar/by-type totals.
                 // precipitationAmountByType: [], // Not given
-                precipitationChance: this.#NormalizeProbability(body?.result?.daily?.precipitation?.[i]?.probability, isDayProbPercent),
+                precipitationChance,
                 // precipitationType: "", // Not given
                 // snowfallAmount: 0, // Not given
                 // solarMidnight: 0, // Not given
@@ -1057,7 +1069,7 @@ export default class ColorfulClouds {
                     // humidityMin: Math.round(body?.result?.daily?.humidity?.[i]?.min * 100), // Not given
                     // Caiyun `avg` is mm/h and cannot replace WeatherKit's accumulated precipitation total.
                     // precipitationAmountByType: [], // Not given
-                    precipitationChance: this.#NormalizeProbability(body?.result?.daily?.precipitation_08h_20h?.[i]?.probability, isDaytimeProbPercent),
+                    precipitationChance: daytimePrecipitationChance,
                     // precipitationType: "", // Not given
                     // snowfallAmount: 0, // Not given
                     temperatureMax: body?.result?.daily?.temperature_08h_20h?.[i]?.max,
@@ -1081,7 +1093,7 @@ export default class ColorfulClouds {
                     // humidityMin: Math.round(body?.result?.daily?.humidity?.[i]?.min * 100), // Not given
                     // Caiyun `avg` is mm/h and cannot replace WeatherKit's accumulated precipitation total.
                     // precipitationAmountByType: [], // Not given
-                    precipitationChance: this.#NormalizeProbability(body?.result?.daily?.precipitation_20h_32h?.[i]?.probability, isOvernightProbPercent),
+                    precipitationChance: overnightPrecipitationChance,
                     // precipitationType: "", // Not given
                     // snowfallAmount: 0, // Not given
                     temperatureMax: body?.result?.daily?.temperature_20h_32h?.[i]?.max,

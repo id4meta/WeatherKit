@@ -195,3 +195,37 @@ test("P1-9 WeatherAlert checks status before JSON.parse", async () => {
         globalThis.fetch = originalFetch;
     }
 });
+
+test("P1 synonym canonical event matches Thunder Gust to 雷雨大风 without cross-matching 雷电", () => {
+    const appleAlerts = [
+        { areaName: "广州市", description: "Thunder Gust", phenomenon: "Other", severity: "MODERATE" },
+        { areaName: "广州市", description: "Lightning", phenomenon: "Other", severity: "MODERATE" },
+    ];
+    WeatherAlerts.mergeAlerts(appleAlerts, [
+        { areaName: "广州市", description: "广州市气象台发布雷电黄色预警信号", eventName: "雷电", guidelines: [], severity: "moderate", token: "lightning" },
+        { areaName: "广州市", description: "广州市气象台发布雷雨大风黄色预警信号", eventName: "雷雨大风", guidelines: [], severity: "moderate", token: "thunder-gale" },
+    ]);
+    assert.equal(appleAlerts[0].token, "thunder-gale");
+    assert.equal(appleAlerts[1].token, "lightning");
+});
+
+test("P2 pure cancellation alerts are filtered while partial cancellation is kept", async () => {
+    const originalFetch = globalThis.fetch;
+    const base = { issuedTime: "2026-08-12T09:50:00+08:00", senderName: "北京市气象台", areaName: "北京市", eventType: { name: "大风", code: 1001 }, severity: "minor" };
+    const bodies = [
+        { metadata: {}, alerts: [{ ...base, status: "Cancel", headline: "北京市气象台解除大风蓝色预警信号", description: "解除。" }] },
+        { metadata: {}, alerts: [{ ...base, headline: "北京市气象台解除大风蓝色预警信号", description: "解除。" }] },
+        { metadata: {}, alerts: [{ ...base, headline: "北京市气象台部分解除大风蓝色预警信号，仍维持部分区域", description: "部分解除，继续发布。" }] },
+        { metadata: {}, alerts: [{ ...base, status: "Cancel", headline: "北京市气象台变更大风预警", description: "部分区域解除，其余继续发布。" }] },
+    ];
+    try {
+        for (const [index, body] of bodies.entries()) {
+            globalThis.fetch = async () => new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
+            const provider = new QWeather({ country: "CN", language: "zh-CN", latitude: `39.9${index}`, longitude: "116.40" }, "test-token");
+            const result = await provider.WeatherAlert();
+            assert.equal(result.alerts.length, index < 2 ? 0 : 1);
+        }
+    } finally {
+        globalThis.fetch = originalFetch;
+    }
+});

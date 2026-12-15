@@ -312,3 +312,45 @@ test("CurrentWeather upgrades LIGHT_RAIN to RAIN when perceived exceeds 1.0 and 
         globalThis.fetch = originalFetch;
     }
 });
+
+test("Daily precipitation chance aggregates part-day max and protects rainy zero", async () => {
+    const originalFetch = globalThis.fetch;
+    try {
+        const body = dailyResponse();
+        body.result.daily.skycon[0].value = "LIGHT_RAIN";
+        body.result.daily.precipitation[0].probability = 0;
+        body.result.daily.precipitation_08h_20h[0].probability = 40;
+        body.result.daily.precipitation_20h_32h[0].probability = 0;
+        body.result.daily.skycon[1].value = "MODERATE_RAIN";
+        body.result.daily.skycon_08h_20h[1].value = "MODERATE_RAIN";
+        body.result.daily.skycon_20h_32h[1].value = "MODERATE_RAIN";
+        body.result.daily.precipitation[1].probability = 0;
+        body.result.daily.precipitation_08h_20h[1].probability = 0;
+        body.result.daily.precipitation_20h_32h[1].probability = 0;
+        globalThis.fetch = async () => new Response(JSON.stringify(body));
+        const colorfulClouds = new ColorfulClouds({ country: "CN", language: "zh-CN", latitude: "22.54", longitude: "114.06" }, "test-token");
+        const result = await colorfulClouds.Daily(2);
+        assert.equal(result.days[0].precipitationChance, 40);
+        assert.equal(result.days[1].precipitationChance, undefined);
+        assert.equal(result.days[1].daytimeForecast.precipitationChance, undefined);
+        assert.equal(result.days[1].overnightForecast.precipitationChance, undefined);
+    } finally {
+        globalThis.fetch = originalFetch;
+    }
+});
+
+test("Daily clear sky keeps zero precipitation chance", async () => {
+    const originalFetch = globalThis.fetch;
+    try {
+        const body = dailyResponse();
+        body.result.daily.precipitation[0].probability = 0;
+        body.result.daily.precipitation_08h_20h[0].probability = 0;
+        body.result.daily.precipitation_20h_32h[0].probability = 0;
+        globalThis.fetch = async () => new Response(JSON.stringify(body));
+        const colorfulClouds = new ColorfulClouds({ country: "CN", language: "zh-CN", latitude: "22.54", longitude: "114.06" }, "test-token");
+        const result = await colorfulClouds.Daily(2);
+        assert.equal(result.days[0].precipitationChance, 0);
+    } finally {
+        globalThis.fetch = originalFetch;
+    }
+});

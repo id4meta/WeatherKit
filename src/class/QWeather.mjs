@@ -1277,9 +1277,22 @@ export default class QWeather {
      * QWeather alerts[] item; senderName is the issuer, areaName is the affected area, onsetTime is the event onset, eventType.name is the localized event name, and eventType.code supplies the category and token.
      * @returns {object | undefined} 标准化后的预警记录 / Normalized alert record.
      */
+    #IsPureCancellationAlert(alert) {
+        const status = String(alert?.status ?? "").trim().toLowerCase();
+        const headline = String(alert?.headline ?? "").trim();
+        const description = String(alert?.description ?? "").trim();
+        const keepActivePattern = /部分解除|继续发布|仍维持|继续生效|变更为|升级为|降级为/;
+        if (status === "cancel" || status === "cancelled" || status === "canceled") {
+            return !keepActivePattern.test(headline) && !keepActivePattern.test(description);
+        }
+        if (/解除.{0,24}(?:预警|警报|預警|警報)/.test(headline) && !keepActivePattern.test(headline)) return true;
+        return false;
+    }
+
     #CreateWeatherAlert(alert) {
         const issuedTime = this.#DateISOString(alert?.issuedTime || alert?.effectiveTime);
         if (!issuedTime) return undefined;
+        if (this.#IsPureCancellationAlert(alert)) return undefined;
         const effectiveTime = this.#DateISOString(alert?.effectiveTime) || issuedTime;
         const expireTime = this.#DateISOString(alert?.expiresTime || alert?.expireTime);
         const eventOnsetTime = this.#DateISOString(alert?.eventOnsetTime || alert?.onsetTime || alert?.effectiveTime) || effectiveTime;

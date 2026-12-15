@@ -3,6 +3,27 @@ import { Console } from "@nsnanocat/util";
 // 通用 phenomenon 不作事件证据（评分时只读，模块级复用免逐对分配）。
 const GENERIC_PHENOMENA = new Set(["met", "other", "unknown", "weather"]);
 
+// 中英气象预警常见同义词规范化表：仅用于事件匹配辅助打分，不修改任何输出文案。
+const ALERT_EVENT_CANONICAL_PATTERNS = [
+    ["thunderstorm_gale", /雷雨大风|雷暴大风|thunderstormsandstrongwinds|thundergust|thunderstormgale|squall/],
+    ["thunderstorm", /雷电|雷暴|lightning|thunderstorm/],
+    ["gale", /大风|狂风|劲风|gale|strongwind|highwind/],
+    ["rainstorm", /暴雨|大暴雨|特大暴雨|rainstorm|heavyrain|torrentialrain/],
+    ["typhoon", /台风|热带气旋|热带风暴|typhoon|tropicalcyclone|tropicalstorm/],
+    ["hail", /冰雹|hail/],
+    ["heavy_fog", /大雾|浓雾|强浓雾|特强浓雾|heavyfog|densefog|fog/],
+    ["haze", /霾|灰霾|haze/],
+    ["high_temperature", /高温|酷热|hightemperature|heatwave|extremeheat/],
+    ["cold_wave", /寒潮|寒冷|强降温|coldwave|coldspell/],
+    ["frost", /霜冻|frost/],
+    ["road_icing", /道路结冰|路面结冰|roadicing|blackice/],
+    ["blizzard", /暴雪|大暴雪|blizzard|heavysnow|snowstorm/],
+    ["sandstorm", /沙尘暴|扬沙|浮尘|sandstorm|duststorm/],
+    ["forest_fire", /森林火险|森林草原火险|火险|forestfire|wildfire|firedanger/],
+    ["drought", /干旱|drought/],
+    ["geological", /地质灾害|山洪|泥石流|滑坡|geological|landslide|flashflood/],
+];
+
 /**
  * 从来源页面提取的预警记录。
  * Alert record extracted from a source page.
@@ -293,9 +314,18 @@ export default class WeatherAlerts {
 
     // 预规范化单条预警的全部匹配字段；两侧共用同一字段集，评分时只读。
     // 香港暴雨黄色预警英文 severity 为 amber、中文或作琥珀，统一归 moderate 后再比对。
+    static #CanonicalAlertEventKey(normalizedAlert) {
+        const haystack = [normalizedAlert.description, normalizedAlert.eventName, normalizedAlert.phenomenon].filter(Boolean).join("|");
+        if (!haystack) return "";
+        for (const [canonicalKey, pattern] of ALERT_EVENT_CANONICAL_PATTERNS) {
+            if (pattern.test(haystack)) return canonicalKey;
+        }
+        return "";
+    }
+
     static #NormalizeAlertMatchFields(alert) {
         const severity = WeatherAlerts.#NormalizeAlertMatchText(alert?.severity);
-        return {
+        const normalized = {
             areaId: WeatherAlerts.#NormalizeAlertMatchText(alert?.areaId),
             areaName: WeatherAlerts.#NormalizeAlertMatchText(alert?.areaName),
             token: WeatherAlerts.#NormalizeAlertMatchText(alert?.token),
@@ -305,6 +335,8 @@ export default class WeatherAlerts {
             phenomenon: WeatherAlerts.#NormalizeAlertMatchText(alert?.phenomenon),
             severity: severity === "amber" || severity === "琥珀" ? "moderate" : severity,
         };
+        normalized.canonicalEvent = WeatherAlerts.#CanonicalAlertEventKey(normalized);
+        return normalized;
     }
 
     static #ScoreSourceAlertBreakdown(apple, source) {
@@ -327,6 +359,7 @@ export default class WeatherAlerts {
         ) {
             eventScore += 30;
         }
+        if (eventScore < 30 && apple.canonicalEvent && source.canonicalEvent && apple.canonicalEvent === source.canonicalEvent) eventScore += 35;
         if (apple.severity && source.severity && apple.severity === source.severity && apple.severity !== "unknown") eventScore += 10;
         return { areaScore, eventScore, totalScore: eventScore + areaScore };
     }
