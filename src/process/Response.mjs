@@ -831,7 +831,10 @@ export function resolveCountryForResponse(url, parameters) {
         // 香港扣除西北角（深圳蛇口/深圳湾口岸）；澳门拆半岛与氹仔/路环双子矩形（释放横琴/湾仔）。
         if (lat >= 22.15 && lat <= 22.50 && lon >= 113.83 && lon <= 114.44 && !(lat >= 22.47 && lon <= 113.96)) return "HK";
         if ((lat >= 22.18 && lat <= 22.216 && lon >= 113.53 && lon <= 113.575) || (lat >= 22.105 && lat < 22.18 && lon >= 113.548 && lon <= 113.60)) return "MO";
-        if (lat >= 21.85 && lat <= 25.35 && lon >= 119.95 && lon <= 122.05) return "TW";
+        if (
+            (lat >= 21.85 && lat <= 25.35 && lon >= 119.95 && lon <= 122.05) ||
+            (lat >= 23.15 && lat <= 23.85 && lon >= 119.25 && lon <= 119.75)
+        ) return "TW";
         if (isInMainlandChina(lat, lon)) return "CN";
         if (parameters?.country === "CN") return undefined;
     }

@@ -84,6 +84,14 @@ export default new Hono()
                                     if (needRealtime) cc.prefetchRealTime();
                                     if (needMinutely) cc.prefetchMinutely();
                                 }
+                                const comparisonProvider = Settings?.AirQuality?.Comparison?.Yesterday?.IndexProvider;
+                                const usesColorfulCloudsComparison =
+                                    !comparisonProvider ||
+                                    comparisonProvider === "ColorfulCloudsCN" ||
+                                    comparisonProvider === "ColorfulCloudsUS";
+                                if (ds.has("airQuality") && usesColorfulCloudsComparison) {
+                                    cc.prefetchYesterdayAirQuality();
+                                }
                                 $request._prefetchedColorfulClouds = cc;
                             }
                         }

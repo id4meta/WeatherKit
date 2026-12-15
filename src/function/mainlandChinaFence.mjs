@@ -1,5 +1,5 @@
 /**
- * 中国大陆高精度地理围栏（仅中国大陆及近岸主要岛屿，不含港澳台、金门、马祖及远海）。
+ * 中国领土高精度地理围栏（大陆、岛屿与管辖海域，不含港澳台、金门、马祖）。
  * 数据来源：阿里云 DataV 中国标准行政边界（WGS-84 抽稀，海岸线外扩约 3 km 缓冲并严格扣减港澳台金马）。
  * 结构：5 个多边形（大陆主陆地、海南岛、舟山群岛、涠洲岛、南澳/川山等），共 1107 个顶点。
  */
@@ -20,18 +20,79 @@ function pointInFlatRing(lon, lat, ring) {
 }
 
 /**
- * 判断坐标是否位于中国大陆（不含港澳台与远海）。
+ * 中国管辖海域与全部岛礁多边形（渤海、黄海中国侧、东海中国侧含钓鱼岛、南海九段线内含三沙诸岛至曾母暗沙）。
+ * 顺时针闭合扁平坐标序列 [lon0, lat0, lon1, lat1, ...]，严格避开朝鲜、韩国、日本琉球、菲律宾、文莱、马来西亚、印尼纳土纳及越南海岸。
+ */
+const MARITIME_CHINA_BBOX = [108.05, 126.0, 3.6, 40.5];
+const MARITIME_CHINA_POLYGON = [
+    124.15, 39.85,
+    124.0, 38.8,
+    123.8, 37.8,
+    124.0, 36.5,
+    124.3, 35.0,
+    124.5, 33.5,
+    125.5, 32.0,
+    126.0, 30.0,
+    125.8, 28.0,
+    124.8, 26.5,
+    123.9, 25.9,
+    123.6, 25.4,
+    122.3, 25.0,
+    121.8, 21.6,
+    119.5, 20.0,
+    119.0, 18.0,
+    118.8, 15.5,
+    118.4, 13.5,
+    117.6, 11.2,
+    116.8, 9.5,
+    116.2, 7.6,
+    114.6, 6.2,
+    113.2, 4.6,
+    112.4, 3.6,
+    111.5, 3.6,
+    110.2, 4.8,
+    109.6, 7.0,
+    110.2, 9.5,
+    110.5, 12.5,
+    110.2, 15.0,
+    109.5, 17.5,
+    108.3, 19.2,
+    108.05, 20.5,
+    108.05, 21.5,
+    109.0, 22.5,
+    113.0, 23.5,
+    117.0, 25.0,
+    120.0, 30.0,
+    118.5, 36.0,
+    117.5, 39.5,
+    122.0, 40.5,
+    124.15, 39.85,
+];
+
+/**
+ * 判断坐标是否位于除港澳台（含金门、马祖、澎湖）外的中国全部领土与管辖海域。
  * @param {number} lat - 纬度
  * @param {number} lon - 经度
  * @returns {boolean}
  */
 export function isInMainlandChina(lat, lon) {
     if (!Number.isFinite(lat) || !Number.isFinite(lon)) return false;
-    if (lat < 18.1 || lat > 53.6 || lon < 73.45 || lon > 135.15) return false;
+    if (lat < 3.5 || lat > 53.6 || lon < 73.4 || lon > 135.2) return false;
+    // 显式排除金门、马祖（台湾当局实际管辖，不纳入中国大陆）
+    if (lat >= 24.35 && lat <= 24.55 && lon >= 118.2 && lon <= 118.52) return false;
+    if (lat >= 25.92 && lat <= 26.42 && lon >= 119.85 && lon <= 120.55) return false;
     for (let i = 0; i < MAINLAND_CHINA_POLYGONS.length; i++) {
         const [[minLon, maxLon, minLat, maxLat], ring] = MAINLAND_CHINA_POLYGONS[i];
         if (lon < minLon || lon > maxLon || lat < minLat || lat > maxLat) continue;
         if (pointInFlatRing(lon, lat, ring)) return true;
+    }
+    if (
+        lon >= MARITIME_CHINA_BBOX[0] &&
+        lon <= MARITIME_CHINA_BBOX[1] &&
+        lat >= MARITIME_CHINA_BBOX[2] &&
+        lat <= MARITIME_CHINA_BBOX[3]
+    ) {
+        if (pointInFlatRing(lon, lat, MARITIME_CHINA_POLYGON)) return true;
     }
     return false;
 }

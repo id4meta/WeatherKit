@@ -89,6 +89,8 @@ export default class ColorfulClouds {
 
     #inflight = {};
 
+    #inflightWeatherBegin;
+
     // 缓存命中来源与年龄（供 CurrentSyncDiag 诊断日志读取，不参与编码输出）
     #cacheMeta = {};
 
@@ -517,6 +519,11 @@ export default class ColorfulClouds {
         return this.#FetchMinutely().catch(() => undefined);
     }
 
+    prefetchYesterdayAirQuality() {
+        const targetTs = Math.trunc((Date.now() - 864e5) / 1000);
+        return this.#Hourly(1, targetTs).catch(() => ({}));
+    }
+
     #HourlyRequest(hourlysteps, begin) {
         const request = {
             url: `${this.endpoint}/hourly?hourlysteps=${hourlysteps}&unit=metric:v2&lang=${this.language}`,
@@ -600,6 +607,7 @@ export default class ColorfulClouds {
     async prefetchWeather({ begin, needRealtime = false, needMinutely = false, needHourly = false, needDaily = false } = {}) {
         Console.info("☑️ prefetchWeather", `begin: ${begin}`);
         if (this.#inflight.weather) return this.#inflight.weather;
+        this.#inflightWeatherBegin = begin !== undefined && begin !== null && Number.isFinite(Number(begin)) ? Number(begin) : undefined;
         const hasBegin = begin !== undefined && begin !== null && Number.isFinite(Number(begin));
         const beginHour = hasBegin ? Math.floor(Number(begin) / 3600) * 3600 : undefined;
         // 跨请求 Singleflight：同坐标/语言/begin 小时/需求标记的并发预热只回源一次 /weather，
@@ -632,6 +640,7 @@ export default class ColorfulClouds {
                 return undefined;
             } finally {
                 delete this.#inflight.weather;
+                this.#inflightWeatherBegin = undefined;
             }
         })();
         return this.#inflight.weather;
@@ -930,11 +939,16 @@ export default class ColorfulClouds {
     async #Hourly(hourlysteps = 273, begin = undefined) {
         Console.info("☑️ Hourly", `hourlysteps: ${hourlysteps}`, `begin: ${begin}`);
         const requestedSteps = Number(hourlysteps) || 273;
+        const hasBegin = begin !== undefined && begin !== null && Number.isFinite(Number(begin));
+        const isYesterdayQuery = hasBegin && requestedSteps <= 24;
         if (this.#HourlyCacheHit(requestedSteps, begin)) {
             Console.info("✅ Hourly", "Using cache");
             return this.#cache.hourly;
         }
-        if (this.#inflight.weather) {
+        // 昨日短查询：四合一 begin 在目标时刻之后（生产 dailyStart 为当日）时永远不会命中其
+        // 未来 273 小时缓存，跳过串行等待；begin 覆盖目标时刻时仍等待以复用缓存、避免多一次回源。
+        const weatherCoversYesterday = isYesterdayQuery && this.#inflightWeatherBegin !== undefined && this.#inflightWeatherBegin <= Number(begin) + 3600;
+        if ((!isYesterdayQuery || weatherCoversYesterday) && this.#inflight.weather) {
             try {
                 await this.#inflight.weather;
             } catch {}
@@ -943,9 +957,7 @@ export default class ColorfulClouds {
                 return this.#cache.hourly;
             }
         }
-        const hasBegin = begin !== undefined && begin !== null && Number.isFinite(Number(begin));
         const beginHour = hasBegin ? Math.floor(Number(begin) / 3600) * 3600 : undefined;
-        const isYesterdayQuery = hasBegin && requestedSteps <= 24;
         // 步数归一化：长周期统一按 273 步请求与缓存（与 prefetchWeather 的 steps=273 键一致），
         // 昨日短查询保持原步数；短查询不覆写全量 #cache.hourly 的守卫仍按 requestedSteps 判断。
         const fetchSteps = isYesterdayQuery ? requestedSteps : Math.max(requestedSteps, 273);

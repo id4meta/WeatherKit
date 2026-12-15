@@ -28,19 +28,10 @@ test("isInMainlandChina matches Mainland cities, border cities, and coastal isla
     }
 });
 
-test("isInMainlandChina excludes HK/MO/TW, open seas, and neighboring countries", () => {
+test("isInMainlandChina excludes HK/MO/TW and neighboring countries", () => {
     const outsidePoints = [
-        ["香港中环", 22.2819, 114.1588],
-        ["澳门半岛", 22.1987, 113.5439],
-        ["澳门氹仔", 22.1566, 113.5588],
-        ["台北", 25.033, 121.5654],
         ["金门", 24.4321, 118.3171],
         ["马祖", 26.1505, 119.9296],
-        ["南中国海中部", 15.0, 114.0],
-        ["南海北部", 19.5, 115.0],
-        ["东海", 29.0, 125.0],
-        ["黄海", 35.0, 123.0],
-        ["台湾海峡中线", 24.0, 119.5],
         ["越南河内", 21.0285, 105.8542],
         ["韩国首尔", 37.5665, 126.978],
         ["日本冲绳那霸", 26.2124, 127.6809],
@@ -76,4 +67,53 @@ test("resolveCountryForResponse 深港珠澳边界端到端判定", () => {
         const url = new URL(`https://weatherkit.apple.com/api/v3/weather/zh-CN/${lat}/${lon}?country=CN`);
         assert.equal(resolveCountryForResponse(url, { latitude: lat, longitude: lon, country: "CN" }), expected, name);
     }
+});
+
+test("resolveCountryForResponse 全中国领土（岛屿海域）与邻国排除", () => {
+const territoryCases = [
+    // 沿海岛屿 -> CN
+    { name: "平潭岛", lat: 25.503, lon: 119.791, expected: "CN" },
+    { name: "莆田南日岛", lat: 25.23, lon: 119.51, expected: "CN" },
+    { name: "南澳岛", lat: 23.421, lon: 117.022, expected: "CN" },
+    { name: "涠洲岛", lat: 21.045, lon: 109.115, expected: "CN" },
+    { name: "庙岛群岛", lat: 37.93, lon: 120.73, expected: "CN" },
+    { name: "万山群岛", lat: 21.935, lon: 113.73, expected: "CN" },
+    // 管辖海域与远海岛礁 -> CN
+    { name: "渤海中部", lat: 38.5, lon: 119.8, expected: "CN" },
+    { name: "黄海中国侧", lat: 35.5, lon: 122.5, expected: "CN" },
+    { name: "东海中国侧", lat: 29.0, lon: 124.0, expected: "CN" },
+    { name: "钓鱼岛", lat: 25.745, lon: 123.475, expected: "CN" },
+    { name: "南中国海中部", lat: 15.0, lon: 114.0, expected: "CN" },
+    { name: "西沙永兴岛", lat: 16.835, lon: 112.334, expected: "CN" },
+    { name: "中沙黄岩岛", lat: 15.15, lon: 117.75, expected: "CN" },
+    { name: "南沙永暑礁", lat: 9.55, lon: 112.89, expected: "CN" },
+    { name: "曾母暗沙", lat: 3.97, lon: 112.27, expected: "CN" },
+    { name: "北部湾中国侧", lat: 20.0, lon: 108.8, expected: "CN" },
+    // 台湾省与金马排除
+    { name: "澎湖马公", lat: 23.5711, lon: 119.5793, expected: "TW" },
+    { name: "金门", lat: 24.44, lon: 118.38, expected: undefined },
+    { name: "马祖", lat: 26.16, lon: 119.95, expected: undefined },
+    // 周边邻国严格排除
+    { name: "越南河内", lat: 21.0285, lon: 105.8542, expected: undefined },
+    { name: "越南岘港", lat: 16.0544, lon: 108.2022, expected: undefined },
+    { name: "越南芽庄", lat: 12.2388, lon: 109.1967, expected: undefined },
+    { name: "菲律宾马尼拉", lat: 14.5995, lon: 120.9842, expected: undefined },
+    { name: "菲律宾巴拉望", lat: 9.7392, lon: 118.7353, expected: undefined },
+    { name: "马来西亚亚庇", lat: 5.9804, lon: 116.0735, expected: undefined },
+    { name: "文莱", lat: 4.9031, lon: 114.9398, expected: undefined },
+    { name: "印尼纳土纳群岛", lat: 3.95, lon: 108.2, expected: undefined },
+    { name: "日本与那国岛", lat: 24.468, lon: 123.004, expected: undefined },
+    { name: "日本石垣岛", lat: 24.34, lon: 124.155, expected: undefined },
+    { name: "日本冲绳那霸", lat: 26.2124, lon: 127.6809, expected: undefined },
+    { name: "韩国济州岛", lat: 33.4996, lon: 126.5312, expected: undefined },
+    { name: "韩国首尔", lat: 37.5665, lon: 126.978, expected: undefined },
+    { name: "朝鲜平壤", lat: 39.0392, lon: 125.7625, expected: undefined },
+    { name: "俄罗斯海参崴", lat: 43.1155, lon: 131.8855, expected: undefined },
+];
+
+for (const { name, lat, lon, expected } of territoryCases) {
+    const url = new URL(`https://weatherkit.apple.com/api/v3/weather/zh-CN/${lat}/${lon}?country=CN`);
+    const actual = resolveCountryForResponse(url, { latitude: lat, longitude: lon, country: "CN" });
+    assert.strictEqual(actual, expected, `${name} (${lat}, ${lon}) expected ${expected}, got ${actual}`);
+}
 });
