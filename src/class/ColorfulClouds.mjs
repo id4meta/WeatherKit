@@ -812,7 +812,11 @@ export default class ColorfulClouds {
                             forecastNextHour.minutes.length = Math.min(85, forecastNextHour.minutes.length);
                             // 同点实况上下文供逐分钟相态判定（通用「降水」继承 skycon、气温兜底）：
                             // 只读实例缓存与 L1 热缓存，零额外网络请求；并发下读不到时字段为 undefined，走兜底链。
-                            const realtimeData = this.#cache.realtime?.result?.realtime ?? l1Get(this.#BuildCacheKey("realtime", "", 2))?.body?.result?.realtime;
+                            let realtimeData = this.#cache.realtime?.result?.realtime ?? l1Get(this.#BuildCacheKey("realtime", "", 2))?.body?.result?.realtime;
+                            if (!realtimeData && this.#inflight.realtime) {
+                                await Promise.race([this.#inflight.realtime.catch(() => {}), new Promise(resolve => setTimeout(resolve, 200))]);
+                                realtimeData = this.#cache.realtime?.result?.realtime ?? l1Get(this.#BuildCacheKey("realtime", "", 2))?.body?.result?.realtime;
+                            }
                             const precipContext = { skycon: realtimeData?.skycon, temperature: realtimeData?.temperature };
                             forecastNextHour.minutes = ForecastNextHour.SmoothMinutes(ForecastNextHour.Minute(forecastNextHour.minutes, body?.result?.minutely?.description, "caiyun_mmph", precipContext));
                             forecastNextHour.summary = ForecastNextHour.Summary(forecastNextHour.minutes, this.version);
@@ -1420,8 +1424,25 @@ export default class ColorfulClouds {
                 metadata: this.#Metadata(undefined, undefined, true, 5 * 60),
             };
         }
-        const precipitationIntensity = Math.trunc((rt.precipitation?.local?.intensity ?? 0) * 1000000) / 1000000;
+        let precipitationIntensity = Math.trunc((rt.precipitation?.local?.intensity ?? 0) * 1000000) / 1000000;
         const weatherCodeField = Weather.ConvertWeatherCodeField(rt.skycon);
+        // 雷达距离保守假雨退回：仅轻度降水、本地雨强近零、雷达覆盖有效且最近降雨带
+        // 距离足够远时按云量退回干态。距离阈值 10/20 km 与雨强阈值 0.03 为工程设计值。
+        const nearestPrecip = rt.precipitation?.nearest;
+        const nearestStatusOk = !nearestPrecip?.status || nearestPrecip.status === "ok";
+        const nearestDistance = Number(nearestPrecip?.distance);
+        const hasValidNearest = Boolean(nearestPrecip && typeof nearestPrecip === "object" && nearestStatusOk && Number.isFinite(nearestDistance));
+        const isLightPrecipSkycon = rt.skycon === "LIGHT_RAIN" || rt.skycon === "LIGHT_SNOW";
+        const dryGateMinDist = rt.skycon === "LIGHT_SNOW" && Number.isFinite(Number(rt.temperature)) && Number(rt.temperature) <= 0.5 ? 20 : 10;
+        let dryGateDowngraded = false;
+        if (isLightPrecipSkycon && precipitationIntensity < 0.03 && hasValidNearest && nearestDistance >= dryGateMinDist) {
+            const rawCloud = Number(rt.cloudrate);
+            const fallbackCondition = !Number.isFinite(rawCloud) || rawCloud > 0.8 ? "CLOUDY" : rawCloud > 0.2 ? "PARTLY_CLOUDY" : "CLEAR";
+            weatherCodeField.conditionCode = fallbackCondition;
+            precipitationIntensity = 0;
+            dryGateDowngraded = true;
+            Console.warn("RealtimeDryGate", `coord=${this.latitude},${this.longitude} skycon=${rt.skycon} -> ${fallbackCondition} loc=${rt.precipitation?.local?.intensity ?? 0} nearDist=${nearestDistance}km cloud=${rt.cloudrate ?? "na"} temp=${rt.temperature ?? "na"}`);
+        }
         // 相态透传：skycon 已判降水时按其相态选曲线；skycon 无雨但有雨量时
         // 按干球温度双阈值定相态，与下方自校准 conditionCode 同口径，
         // 避免 perceived 用雨曲线、condition 却补成雪的槽内矛盾。
@@ -1463,6 +1484,8 @@ export default class ColorfulClouds {
         this.#cacheMeta.lastRealtimeDiag = {
             skycon: rt.skycon ?? "",
             serverTime: realtime.server_time ?? realtime.result.server_time ?? 0,
+            nearDist: hasValidNearest ? nearestDistance : -1,
+            dryGate: dryGateDowngraded,
         };
         Console.info("✅ CurrentWeather");
         return {

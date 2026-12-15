@@ -918,3 +918,31 @@ test("CurrentWeather snow perceived uses caiyun scale, LIGHT_SNOW upgrades to SN
         globalThis.fetch = originalFetch;
     }
 });
+
+test("RealtimeDryGate downgrades light precip far from rain band, keeps near/local/unknown", async () => {
+    const originalFetch = globalThis.fetch;
+    const cases = [
+        [{ skycon: "LIGHT_RAIN", cloudrate: 0.95, nearest: { status: "ok", distance: 31 } }, 0, "CLOUDY"],
+        [{ skycon: "LIGHT_RAIN", cloudrate: 0.5, nearest: { status: "ok", distance: 31 } }, 0, "PARTLY_CLOUDY"],
+        [{ skycon: "LIGHT_RAIN", cloudrate: 0.1, nearest: { status: "ok", distance: 31 } }, 0, "CLEAR"],
+        [{ skycon: "LIGHT_RAIN", cloudrate: 0.95, nearest: { status: "ok", distance: 3.5 } }, 0, "DRIZZLE"],
+        [{ skycon: "LIGHT_RAIN", cloudrate: 0.95, nearest: { status: "ok", distance: 15 } }, 0.05, "DRIZZLE"],
+        [{ skycon: "LIGHT_RAIN", cloudrate: 0.95, nearest: undefined }, 0, "DRIZZLE"],
+        [{ skycon: "LIGHT_SNOW", cloudrate: 0.95, nearest: { status: "ok", distance: 15 } }, 0, "FLURRIES"],
+        [{ skycon: "LIGHT_SNOW", cloudrate: 0.95, nearest: { status: "ok", distance: 25 } }, 0, "CLOUDY"],
+    ];
+    try {
+        for (const [patch, intensity, expected] of cases) {
+            const payload = realtimeResponse(patch.skycon === "LIGHT_SNOW" ? -1 : 20, intensity);
+            Object.assign(payload.result.realtime, patch);
+            payload.result.realtime.precipitation.nearest = patch.nearest;
+            globalThis.fetch = async () => new Response(JSON.stringify(payload));
+            ColorfulClouds.clearL1Cache();
+            const result = await newInstance().CurrentWeather();
+            assert.equal(result.conditionCode, expected, JSON.stringify(patch));
+            if (expected === "CLOUDY" || expected === "PARTLY_CLOUDY" || expected === "CLEAR") assert.equal(result.perceivedPrecipitationIntensity, 0);
+        }
+    } finally {
+        globalThis.fetch = originalFetch;
+    }
+});

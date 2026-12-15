@@ -305,3 +305,12 @@ test("direct Response() without _wkContext still injects CN weather", async t =>
     const output = JSON.parse((await Response(req, response())).body);
     assert.equal(output.currentWeather.temperature, 27);
 });
+
+test("X-WK-Source marks fallback currentWeather as Apple and replaced sets as provider", async t => {
+    t.mock.method(ColorfulClouds.prototype, "CurrentWeather", async () => ({ metadata: { providerName: "彩云天气", temporarilyUnavailable: true } }));
+    t.mock.method(ColorfulClouds.prototype, "Daily", async () => ({ metadata: { providerName: "彩云天气" }, days: [{ forecastStart: time, temperatureMax: 30, conditionCode: "CLEAR" }] }));
+    t.mock.method(ColorfulClouds.prototype, "ForecastHourly", async () => ({ metadata: { providerName: "彩云天气" }, hours: [{ forecastStart: time, temperature: 28, conditionCode: "CLEAR" }] }));
+    const output = await Response(request(), response());
+    assert.equal(output.headers["X-WK-Source"], "cw=Apple;h=ColorfulClouds;d=ColorfulClouds");
+    assert.equal(JSON.parse(output.body).currentWeather.conditionCode, "RAIN");
+});

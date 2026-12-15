@@ -180,6 +180,7 @@ export async function Response($request, $response) {
                                     if (syncCurrentConditionWithNextHour(body.currentWeather, body.forecastNextHour)) changed = true;
                                     // 最终输出前兜底清理各数据集元数据：删第三方图标链接，第三方归属链接改苹果官方地址
                                     if (sanitizeResponseMetadata(body)) changed = true;
+                                    applyWkSourceHeader($response, enviroments);
                                 }
                                 skipDefaultWrite = true;
                                 // 仅在实际改写时序列化、重写并清理缓存验证头 / Serialize, rewrite and revalidate headers only when actually changed.
@@ -348,6 +349,7 @@ export async function Response($request, $response) {
                                     );
                                     syncCurrentConditionWithNextHour(body.currentWeather, body.forecastNextHour);
                                     sanitizeResponseMetadata(body);
+                                    applyWkSourceHeader($response, enviroments);
                                     rawBody = WeatherKit2.encode(ByteBuffer, body);
                                     rawBodyModified = true;
                                     if (dataSets.length > 0) tightenCacheHeaders($response);
@@ -494,6 +496,7 @@ export async function Response($request, $response) {
                                         synced,
                                     });
                                     sanitizeResponseMetadata(body, patch);
+                                    applyWkSourceHeader($response, enviroments);
                                     adaptWK3ConditionCode(patch);
                                     adaptWK3PrecipitationAmount(patch);
                                     if (Object.keys(patch).length > 0) {
@@ -543,6 +546,16 @@ function mergeDefinedFields(target, source) {
     return merged;
 }
 
+function markWkSource(enviroments, key, replaced, provider) {
+    if (!enviroments || typeof enviroments !== "object") return;
+    enviroments.__wkSource ??= {};
+    enviroments.__wkSource[key] = replaced ? provider || "ColorfulClouds" : "Apple";
+}
+function applyWkSourceHeader($response, enviroments) {
+    const source = enviroments?.__wkSource;
+    if (!source || !$response?.headers) return;
+    $response.headers["X-WK-Source"] = ["cw", "nh", "h", "d"].filter(key => source[key]).map(key => `${key}=${source[key]}`).join(";");
+}
 async function InjectCurrentWeather(currentWeather, Settings, enviroments) {
     Console.info("☑️ InjectCurrentWeather");
     if (!Settings?.Weather?.Replace?.includes(enviroments.country)) {
@@ -564,7 +577,12 @@ async function InjectCurrentWeather(currentWeather, Settings, enviroments) {
             break;
         }
     }
+    if (!(newCurrentWeather?.metadata && newCurrentWeather.metadata.temporarilyUnavailable !== true)) {
+        Console.warn("InjectCurrentWeather", `fallback to Apple upstream: provider=${Settings?.Weather?.Provider ?? "none"} country=${enviroments.country} unavailable=${newCurrentWeather?.metadata?.temporarilyUnavailable === true}`);
+        markWkSource(enviroments, "cw", false);
+    }
     if (newCurrentWeather?.metadata && newCurrentWeather.metadata.temporarilyUnavailable !== true) {
+        markWkSource(enviroments, "cw", true, Settings?.Weather?.Provider);
         const mergedMetadata = mergeDefinedFields(currentWeather?.metadata, newCurrentWeather.metadata);
         currentWeather = mergeDefinedFields(currentWeather, newCurrentWeather);
         currentWeather.metadata = mergedMetadata;
@@ -989,7 +1007,12 @@ async function InjectForecastDaily(forecastDaily, Settings, enviroments) {
             break;
         }
     }
+    if (!(newForecastDaily?.metadata && newForecastDaily.metadata.temporarilyUnavailable !== true)) {
+        Console.warn("InjectForecastDaily", `fallback to Apple upstream: provider=${Settings?.Weather?.Provider ?? "none"} country=${enviroments.country} unavailable=${newForecastDaily?.metadata?.temporarilyUnavailable === true}`);
+        markWkSource(enviroments, "d", false);
+    }
     if (newForecastDaily?.metadata && newForecastDaily.metadata.temporarilyUnavailable !== true) {
+        markWkSource(enviroments, "d", true, Settings?.Weather?.Provider);
         // 苹果 days 为空数组/缺失时 mergeForecast 只能返回空数组，此时直接使用第三方 days；
         // 苹果非空时按 forecastStart 合并（第三方缺失字段不覆盖苹果值，见 Weather.mergeForecast）。
         const appleDays = forecastDaily?.days;
@@ -1039,7 +1062,12 @@ async function InjectForecastHourly(forecastHourly, Settings, enviroments) {
             break;
         }
     }
+    if (!(newForecastHourly?.metadata && newForecastHourly.metadata.temporarilyUnavailable !== true)) {
+        Console.warn("InjectForecastHourly", `fallback to Apple upstream: provider=${Settings?.Weather?.Provider ?? "none"} country=${enviroments.country} unavailable=${newForecastHourly?.metadata?.temporarilyUnavailable === true}`);
+        markWkSource(enviroments, "h", false);
+    }
     if (newForecastHourly?.metadata && newForecastHourly.metadata.temporarilyUnavailable !== true) {
+        markWkSource(enviroments, "h", true, Settings?.Weather?.Provider);
         // 苹果 hours 为空数组/缺失时直接使用第三方 hours，否则按 forecastStart 合并。
         const appleHours = forecastHourly?.hours;
         const providerHours = Array.isArray(newForecastHourly?.hours) ? newForecastHourly.hours : [];
@@ -1072,6 +1100,7 @@ async function InjectForecastNextHour(forecastNextHour, Settings, enviroments) {
             "InjectForecastNextHour",
             `upstream present, skipped provider: coord=${forecastNextHour?.metadata?.latitude ?? ""},${forecastNextHour?.metadata?.longitude ?? ""} provider=${forecastNextHour?.metadata?.providerName ?? ""} clear=${forecastNextHour?.summary?.[0]?.clear} cond=${JSON.stringify(forecastNextHour?.summary?.[0]?.condition ?? null)}`,
         );
+        markWkSource(enviroments, "nh", false);
         Console.info("✅ InjectForecastNextHour");
         return forecastNextHour;
     }
@@ -1090,6 +1119,7 @@ async function InjectForecastNextHour(forecastNextHour, Settings, enviroments) {
             break;
         }
     }
+    markWkSource(enviroments, "nh", Boolean(newForecastNextHour?.metadata && newForecastNextHour.metadata.temporarilyUnavailable !== true), Settings?.NextHour?.Provider);
     if (newForecastNextHour?.metadata && newForecastNextHour.metadata.temporarilyUnavailable !== true) {
         newForecastNextHour.metadata = { ...forecastNextHour?.metadata, ...newForecastNextHour.metadata };
         forecastNextHour = { ...forecastNextHour, ...newForecastNextHour };
