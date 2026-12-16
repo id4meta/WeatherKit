@@ -94,6 +94,10 @@
 - 上游分层超时：彩云轻量 3000 ms、聚合 4500 ms，和风 3500 ms、预警页 4500 ms，Apple 大陆回源 4000 ms、非大陆透传响应头 8000 ms，AbortController 中止，超时走 fail-closed 降级。大陆回源二进制响应只保留字节体，不做 UTF-8 解码。
 - 请求参数按请求隔离，不写全局变量；静态配置记忆化与单请求上下文复用；流式 Gzip（≥2048 字节，204/304/HEAD 不压缩，Vary 追加不覆盖）；500 响应脱敏为 `Internal Server Error`。
 - `If-None-Match` 与 `If-Modified-Since` 仅在大陆与本地生成分支剥离，非大陆保留以恢复上游 304。
+- 冷启动：国家判定抽离为轻量模块，响应改写、WK2/WK3 编解码与供应商大模块按路径动态加载，非大陆透传不加载注入链路；访问控制校验结果按请求对象标记，中间件与入口不重复校验。
+- 注入阶段端到端预算 5200 ms（保底窗口 1500 ms）：超预算保留 Apple 原厂数据并打 WARN，不阻塞整城响应；聚合预取失败熔断，逐小时/逐日不二次回源，逐分钟仅快失败单次重试。
+- 和风历史空气与区划网格表走 L1 + 边缘缓存与 Singleflight，默认路径零额外请求；L1 按条目权重清扫，大条目优先淘汰。
+- 日志脱敏：坐标分桶、错误信息清洗后输出，不记录凭据与完整请求头。
 
 ## 目录结构
 
@@ -116,7 +120,11 @@
 | `src/function/mainlandChinaFence.mjs` | 大陆及管辖海域地理围栏 |
 | `src/function/resolveCountry.mjs` | 国家判定（轻量模块，冷启动不加载响应改写） |
 | `src/function/setENV.mjs` | 环境与参数解析、记忆化 |
+| `src/function/credentials.mjs` | 供应商凭据解析（环境变量优先）与 Host 白名单 |
+| `src/function/sanitizeLog.mjs` | 日志脱敏 |
+| `src/runtime/authMiddleware.mjs` | Pages 与 Hono 共用访问控制 |
 | `modules/` / `template/` | Surge 等客户端 Rewrite 模块与模板（QUIC 排除 mask-api.icloud.com，含 v3 与 airQualityScale 规则） |
+| `scripts/bench.mjs` | 热路径微基准 |
 | `tests/` | 单元测试（`node --test`） |
 
 ## 测试
