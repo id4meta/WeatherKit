@@ -12,8 +12,14 @@ function pointInFlatRing(lon, lat, ring) {
         const yi = ring[i + 1];
         const xj = ring[j];
         const yj = ring[j + 1];
-        if ((yi > lat) !== (yj > lat) && lon < ((xj - xi) * (lat - yi)) / (yj - yi) + xi) {
-            inside = !inside;
+        if ((yi > lat) !== (yj > lat)) {
+            // 交点横坐标介于 xi 与 xj 之间：lon 小于两者时必在交点左侧，
+            // 可短路除法直接翻转；水平边不跨纬度、不会进入此分支，分母非零。
+            if (lon < xi && lon < xj) {
+                inside = !inside;
+            } else if (lon < ((xj - xi) * (lat - yi)) / (yj - yi) + xi) {
+                inside = !inside;
+            }
         }
     }
     return inside;

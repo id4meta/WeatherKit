@@ -121,10 +121,29 @@ export default class ForecastNextHour {
         },
     };
 
+    // 静态常量提升：词表条目、否定模式、相态曲线与文案归一表只构造一次，
+    // 逐分钟/逐调用不再重复 Object.entries 与字面量分配；均为只读使用。
+    // 全局正则经 String.replace 使用时 lastIndex 自动归零，可安全复用。
+    static #WeatherConditionEntries = Object.entries(ForecastNextHour.#Configs.WeatherCondition);
+    static #PrecipitationTypeEntries = Object.entries(ForecastNextHour.#Configs.PrecipitationType);
+    static #NegationPatterns = [
+        /(?:不会(?:下|有)|无|没有)降?[雨雪水冰雹]+/g,
+        /\b(?:no|never|without|free\s+of|not\s+expecting|not)\s+(?:more\s+)?(?:rain|snow|sleet|hail|drizzle|flurries|precipitation|raining|snowing)\b/g,
+        /\b(?:won't|will not|isn't|is not|aren't|are not|don't|doesn't|do not|does not)\s+(?:be\s+)?(?:rain|snow|sleet|hail|drizzle|flurries|precipitation|raining|snowing)\b/g,
+        /\b(?:rain|snow|sleet|hail|drizzle|flurries)[-\s]?free\b/g,
+    ];
+    static #PhaseCurve = {
+        RAIN: { multiplier: 1.0, minThreshold: 0.08 },
+        SNOW: { multiplier: 3.35, minThreshold: 0.08 },
+        SLEET: { multiplier: 1.75, minThreshold: 0.08 },
+        HAIL: { multiplier: 1.5, minThreshold: 0.08 },
+    };
+    static #ConditionTextNormalize = { DRIZZLE: "RAIN", HEAVY_RAIN: "RAIN", POSSIBLE_DRIZZLE: "RAIN", POSSIBLE_RAIN: "RAIN", FLURRIES: "SNOW", HEAVY_SNOW: "SNOW", POSSIBLE_FLURRIES: "SNOW", POSSIBLE_SNOW: "SNOW" };
+
     static WeatherCondition(sentence) {
         Console.info("☑️ WeatherCondition", `sentence: ${sentence}`);
         // 完整短语排在通用词前，首次命中即可，避免“雨夹雪”又被“雪”覆盖。
-        const weatherCondition = Object.entries(ForecastNextHour.#Configs.WeatherCondition).find(([key]) => sentence.includes(key))?.[1] ?? "CLEAR";
+        const weatherCondition = ForecastNextHour.#WeatherConditionEntries.find(([key]) => sentence.includes(key))?.[1] ?? "CLEAR";
         Console.info(`✅ WeatherCondition: ${weatherCondition}`);
         return weatherCondition;
     }
@@ -161,15 +180,11 @@ export default class ForecastNextHour {
         Console.info("☑️ PrecipitationType", `sentence: ${sentence}`);
         // 英文大小写不敏感：先整体小写（中文不受影响），再剥离中英文否定短语，
         // 避免 "No rain" / "won't snow" 被误判为降水；三级相态判定顺序不变。
-        const normalizedSentence = String(sentence ?? "")
-            .toLowerCase()
-            .replace(/(?:不会(?:下|有)|无|没有)降?[雨雪水冰雹]+/g, "")
-            // 裁决形式 no/without/free of/not expecting 为主干；保留第 82 轮已验证的 never/not/no more 覆盖。
-            // "not only rain" 中 not 后接 only 不命中、"rain will stop" 无前置否定，均不剥离。
-            .replace(/\b(?:no|never|without|free\s+of|not\s+expecting|not)\s+(?:more\s+)?(?:rain|snow|sleet|hail|drizzle|flurries|precipitation|raining|snowing)\b/g, "")
-            .replace(/\b(?:won't|will not|isn't|is not|aren't|are not|don't|doesn't|do not|does not)\s+(?:be\s+)?(?:rain|snow|sleet|hail|drizzle|flurries|precipitation|raining|snowing)\b/g, "")
-            .replace(/\b(?:rain|snow|sleet|hail|drizzle|flurries)[-\s]?free\b/g, "");
-        const explicitType = Object.entries(ForecastNextHour.#Configs.PrecipitationType).find(([key]) => normalizedSentence.includes(key))?.[1];
+        // 裁决形式 no/without/free of/not expecting 为主干；保留第 82 轮已验证的 never/not/no more 覆盖。
+        // "not only rain" 中 not 后接 only 不命中、"rain will stop" 无前置否定，均不剥离。
+        let normalizedSentence = String(sentence ?? "").toLowerCase();
+        for (const pattern of ForecastNextHour.#NegationPatterns) normalizedSentence = normalizedSentence.replace(pattern, "");
+        const explicitType = ForecastNextHour.#PrecipitationTypeEntries.find(([key]) => normalizedSentence.includes(key))?.[1];
         let precipitationType = explicitType;
         if (precipitationType === undefined && ForecastNextHour.#Configs.GenericPrecipitation.some(word => normalizedSentence.includes(word))) {
             precipitationType =
@@ -484,10 +499,9 @@ export default class ForecastNextHour {
         // 卡片文案雨系统一为 RAIN：柱高由 perceived 表达强弱，文案不具体分级，
         // 避免峰值刚过线即渲染为暴雨/毛毛雨与柱高割裂。仅 Condition 输出层归一，
         // minutes 的 condition 与 perceived 不动，雪系/冻雨/雨夹雪/冰雹保持原样。
-        const CONDITION_TEXT_NORMALIZE = { DRIZZLE: "RAIN", HEAVY_RAIN: "RAIN", POSSIBLE_DRIZZLE: "RAIN", POSSIBLE_RAIN: "RAIN", FLURRIES: "SNOW", HEAVY_SNOW: "SNOW", POSSIBLE_FLURRIES: "SNOW", POSSIBLE_SNOW: "SNOW" };
         const normalizedConditions = Conditions.map(condition => {
-            const begin = CONDITION_TEXT_NORMALIZE[condition.beginCondition] ?? condition.beginCondition;
-            const end = CONDITION_TEXT_NORMALIZE[condition.endCondition] ?? condition.endCondition;
+            const begin = ForecastNextHour.#ConditionTextNormalize[condition.beginCondition] ?? condition.beginCondition;
+            const end = ForecastNextHour.#ConditionTextNormalize[condition.endCondition] ?? condition.endCondition;
             return {
                 ...condition,
                 beginCondition: WK2_CONDITION_FALLBACK[begin] ?? begin,
@@ -524,13 +538,7 @@ export default class ForecastNextHour {
             // RAIN 82 点 Weibull a=0.42809063、b=0.51650744，maxerr 0.000487；
             // SNOW/SLEET/HAIL 以等效乘数 k 放大强度后共用同一核；全相态统一归零下限 0.08 mm/h。
             // 不引入 precipitationChance 门控（彩云概率为粗粒度桶，会误杀阵雨）。
-            const PHASE_CURVE = {
-                RAIN: { multiplier: 1.0, minThreshold: 0.08 },
-                SNOW: { multiplier: 3.35, minThreshold: 0.08 },
-                SLEET: { multiplier: 1.75, minThreshold: 0.08 },
-                HAIL: { multiplier: 1.5, minThreshold: 0.08 },
-            };
-            const phaseConfig = PHASE_CURVE[ForecastNextHour.NormalizePrecipitationType(precipitationType)];
+            const phaseConfig = ForecastNextHour.#PhaseCurve[ForecastNextHour.NormalizePrecipitationType(precipitationType)];
             const multiplier = isCaiyunMmph ? 1.0 : phaseConfig.multiplier;
             const minThreshold = phaseConfig.minThreshold;
             if (precipitationIntensity >= minThreshold) {

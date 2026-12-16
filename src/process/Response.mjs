@@ -98,6 +98,7 @@ export async function Response($request, $response) {
             // v3 天气的 JSON 可能因 binary-body-mode 以 bodyBytes 到达；仅 200 且可解析时处理，否则原样透传。
             // v3 weather JSON may arrive as bodyBytes under binary-body-mode; process only 200 and parseable bodies, else pass through.
             const isWeatherKit3JSON = url.hostname === "weatherkit.apple.com" && url.pathname.startsWith("/api/v3/weather/");
+            const isAvailabilityJSON = url.hostname === "weatherkit.apple.com" && url.pathname.startsWith("/api/v1/availability/");
             let rawText;
             let skipDefaultWrite = false;
             if (isWeatherKit3JSON) {
@@ -111,7 +112,22 @@ export async function Response($request, $response) {
                     break;
                 }
                 if (!body || typeof body !== "object" || Array.isArray(body)) break;
-            } else body = JSON.parse($response.body);
+            } else {
+                // 非 v3 JSON 仅 availability 需要改写：其余原样透传，不解析、不重序列化，
+                // 避免格式变化后残留错误的 Content-Length；availability 的 bodyBytes
+                // 先解码，解码/解析失败同样原样透传。
+                // Non-v3 JSON is rewritten only for availability; everything else passes
+                // through unparsed and unreserialized so Content-Length stays valid.
+                skipDefaultWrite = true;
+                if (isAvailabilityJSON) {
+                    try {
+                        rawText = $response.bodyBytes ? UTF8_FATAL_DECODER.decode(toUint8ArrayView($response.bodyBytes)) : $response.body;
+                        body = JSON.parse(rawText);
+                    } catch {
+                        break;
+                    }
+                }
+            }
             switch (url.hostname) {
                 case "weatherkit.apple.com":
                     // 路径判断
@@ -202,8 +218,16 @@ export async function Response($request, $response) {
                             } else if (url.pathname.startsWith("/api/v1/availability/")) {
                                 if (Console.logLevel === "DEBUG" || Console.logLevel === "ALL") Console.debug(`body: ${JSON.stringify(body)}`);
                                 body = mergeWeatherKitAvailability(body, Configs?.Availability?.v2);
+                                // 先序列化成功再清理旧长度/缓存头并回写，失败保留原包。
+                                let availabilityText;
+                                try {
+                                    availabilityText = JSON.stringify(body);
+                                } catch {
+                                    break;
+                                }
                                 tightenCacheHeaders($response);
                                 delete $response.bodyBytes;
+                                $response.body = availabilityText;
                             }
                             break;
                     }

@@ -292,50 +292,22 @@ export default class AirQuality {
             }
         };
 
+        // 污染物单位表为静态常量（见 #PollutantUnitScales），只读使用：
+        // ConvertUnits 不改写传入的 scale 对象，Force 模式可直接共享。
         const getPollutantScales = pollutantScales => {
-            const { ugm3, ppb } = AirQuality.Config.Units.WeatherKit;
-            const { US, EU } = AirQuality.Config.STP_ConversionFactors;
-            const ugm3Scale = {
-                OZONE: { units: ugm3, stpConversionFactor: -1 },
-                NO2: { units: ugm3, stpConversionFactor: -1 },
-                SO2: { units: ugm3, stpConversionFactor: -1 },
-                CO: { units: ugm3, stpConversionFactor: -1 },
-                C6H6: { units: ugm3, stpConversionFactor: -1 },
-                NH3: { units: ugm3, stpConversionFactor: -1 },
-                NO: { units: ugm3, stpConversionFactor: -1 },
-            };
-            const usPpbScale = {
-                OZONE: { units: ppb, stpConversionFactor: US.OZONE },
-                NO2: { units: ppb, stpConversionFactor: US.NO2 },
-                SO2: { units: ppb, stpConversionFactor: US.SO2 },
-                CO: { units: ppb, stpConversionFactor: US.CO },
-                C6H6: { units: ppb, stpConversionFactor: US.C6H6 },
-                NH3: { units: ppb, stpConversionFactor: US.NH3 },
-                NO: { units: ppb, stpConversionFactor: US.NO },
-            };
-            const euPpbScale = {
-                OZONE: { units: ppb, stpConversionFactor: EU.OZONE },
-                NO2: { units: ppb, stpConversionFactor: EU.NO2 },
-                SO2: { units: ppb, stpConversionFactor: EU.SO2 },
-                CO: { units: ppb, stpConversionFactor: EU.CO },
-                C6H6: { units: ppb, stpConversionFactor: EU.C6H6 },
-                NH3: { units: ppb, stpConversionFactor: EU.NH3 },
-                NO: { units: ppb, stpConversionFactor: EU.NO },
-            };
-
             switch (unitsMode) {
                 case "ugm3":
-                    return { ...ugm3Scale, ...pollutantScales };
+                    return { ...AirQuality.#PollutantUnitScales.ugm3, ...pollutantScales };
                 case "EU_ppb":
-                    return { ...euPpbScale, ...pollutantScales };
+                    return { ...AirQuality.#PollutantUnitScales.euPpb, ...pollutantScales };
                 case "US_ppb":
-                    return { ...usPpbScale, ...pollutantScales };
+                    return { ...AirQuality.#PollutantUnitScales.usPpb, ...pollutantScales };
                 case "Force_ugm3":
-                    return ugm3Scale;
+                    return AirQuality.#PollutantUnitScales.ugm3;
                 case "Force_EU_ppb":
-                    return euPpbScale;
+                    return AirQuality.#PollutantUnitScales.euPpb;
                 case "Force_US_ppb":
-                    return usPpbScale;
+                    return AirQuality.#PollutantUnitScales.usPpb;
                 case "Scale":
                 default:
                     return pollutantScales;
@@ -371,7 +343,7 @@ export default class AirQuality {
     // Apple 的无版本 AQ scale 路径会解析到当前资源；仅自定义 scale 明确配置版本时才拼接。
     static ToWeatherKitScale = ({ name, version }) => (version ? `${name}.${version}` : name);
 
-    static ScaleMatches = (scale, name) => scale === name || (scale?.startsWith(`${name}.`) && /^\d+$/.test(scale.slice(name.length + 1)));
+    static ScaleMatches = (scale, name) => scale === name || (scale?.startsWith(`${name}.`) && AirQuality.#VersionSuffixPattern.test(scale.slice(name.length + 1)));
 
     /**
      * 根据“昨日对比指数来源”和当前空气质量 scale，选择用于昨日对比计算的算法。
@@ -2259,6 +2231,24 @@ export default class AirQuality {
         },
     };
 
+    // 静态常量提升：由 Config 派生的单位集合、污染物单位表与版本后缀模式
+    // 只构造一次；Config 本身已是静态共享配置，派生值与之同生命周期。
+    static #VersionSuffixPattern = /^\d+$/;
+    static #PpxUnits = new Set([AirQuality.Config.Units.WeatherKit.ppb, AirQuality.Config.Units.WeatherKit.ppm]);
+    static #ConvertibleUnits = new Set([
+        AirQuality.Config.Units.WeatherKit.ppb,
+        AirQuality.Config.Units.WeatherKit.ppm,
+        AirQuality.Config.Units.WeatherKit.ugm3,
+        AirQuality.Config.Units.WeatherKit.mgm3,
+    ]);
+    static #PollutantUnitScales = (() => {
+        const { ugm3, ppb } = AirQuality.Config.Units.WeatherKit;
+        const { US, EU } = AirQuality.Config.STP_ConversionFactors;
+        const build = (units, factors) =>
+            Object.fromEntries(["OZONE", "NO2", "SO2", "CO", "C6H6", "NH3", "NO"].map(type => [type, { units, stpConversionFactor: factors?.[type] ?? -1 }]));
+        return { ugm3: build(ugm3), usPpb: build(ppb, US), euPpb: build(ppb, EU) };
+    })();
+
     static ConvertUnit(amount, from, to, fromStpConversionFactor = -1, toStpConversionFactor = -1) {
         Console.info("☑️ ConvertUnit");
         const friendlyUnits = AirQuality.Config.Units.Friendly;
@@ -2275,15 +2265,13 @@ export default class AirQuality {
         const numAmount = Number(amount.toFixed(15));
 
         const { ugm3, mgm3, ppb, ppm } = AirQuality.Config.Units.WeatherKit;
-        const ppx = [ppb, ppm];
-        const units = [...ppx, ugm3, mgm3];
-        if (!units.includes(from) || !units.includes(to)) {
+        if (!AirQuality.#ConvertibleUnits.has(from) || !AirQuality.#ConvertibleUnits.has(to)) {
             Console.error("ConvertUnit", "不支持的单位", `from: ${from}`, `to: ${to}`);
             return -1;
         }
 
-        const isPpxFrom = ppx.includes(from);
-        const isPpxTo = ppx.includes(to);
+        const isPpxFrom = AirQuality.#PpxUnits.has(from);
+        const isPpxTo = AirQuality.#PpxUnits.has(to);
         const isBothPpx = isPpxFrom && isPpxTo;
         if (isBothPpx && fromStpConversionFactor !== toStpConversionFactor) {
             if (fromStpConversionFactor <= 0 || toStpConversionFactor <= 0) {

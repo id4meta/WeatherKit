@@ -31,6 +31,7 @@ beforeEach(() => {
     ColorfulClouds.clearL1Cache();
     QWeather.clearAlertPageL1Cache();
     QWeather.clearLocationsGridCache();
+    QWeather.clearHistoricalAirCache();
     delete globalThis.$httpClient;
     globalThis.$argument = {
         LogLevel: "OFF",

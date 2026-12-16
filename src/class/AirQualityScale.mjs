@@ -7,7 +7,8 @@ export default class AirQualityScale {
     static Version = "1.0.0";
     static Author = "Virgil Clyne & Wordless Echo";
 
-    #Config = {
+    // 静态配置：全实例共享一份，避免每次构造重复建立整张量表。
+    static #Config = {
         Headers: {
             "Content-Type": "application/json",
             // 一年强缓存：分级阈值变更时须同步缩短缓存期或保留版本号区分。
@@ -1162,14 +1163,25 @@ export default class AirQualityScale {
      * @param {string} scaleName
      * @returns {{ status: number, headers: Record<string, string>, body: string }|undefined}
      */
+    // 已序列化量表缓存：键只取配置中真实存在的 (scaleName, configLanguage)
+    // 组合，条目数以配置规模为界；body 为不可变字符串，headers 逐次复制，
+    // 调用方改写返回值不影响后续构建。
+    static #ScaleBodyCache = new Map();
+
     Build(language, scaleName) {
         const configLanguage = this.#GetConfigLanguage(language);
-        const scale = this.#Config.AirQualityScale[scaleName]?.[configLanguage];
+        const scale = AirQualityScale.#Config.AirQualityScale[scaleName]?.[configLanguage];
         if (!scale) return undefined;
+        const cacheKey = `${scaleName}\u0000${configLanguage}`;
+        let body = AirQualityScale.#ScaleBodyCache.get(cacheKey);
+        if (body === undefined) {
+            body = JSON.stringify(scale);
+            AirQualityScale.#ScaleBodyCache.set(cacheKey, body);
+        }
         return {
             status: 200,
-            headers: { ...this.#Config.Headers },
-            body: JSON.stringify(scale),
+            headers: { ...AirQualityScale.#Config.Headers },
+            body,
         };
     }
 
@@ -1180,6 +1192,6 @@ export default class AirQualityScale {
      * @returns {string|undefined}
      */
     #GetConfigLanguage(language) {
-        return this.#Config.Language[language?.toLowerCase()];
+        return AirQualityScale.#Config.Language[language?.toLowerCase()];
     }
 }

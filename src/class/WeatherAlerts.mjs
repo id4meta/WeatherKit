@@ -168,8 +168,8 @@ export default class WeatherAlerts {
         WeatherAlerts.#FillText(appleAlert, "areaName", sourceAlert.areaName);
         WeatherAlerts.#FillTime(appleAlert, "effectiveTime", sourceAlert.effectiveTime ?? sourceAlert.issuedTime);
         WeatherAlerts.#FillTime(appleAlert, "eventOnsetTime", sourceAlert.eventOnsetTime ?? sourceAlert.effectiveTime ?? sourceAlert.issuedTime ?? appleAlert.effectiveTime ?? appleAlert.issuedTime);
-        WeatherAlerts.#FillTime(appleAlert, "eventEndTime", sourceEventEndTime ?? sourceExpireTime ?? appleExpireTime);
-        WeatherAlerts.#FillTime(appleAlert, "expireTime", sourceExpireTime ?? sourceEventEndTime);
+        WeatherAlerts.#FillTime(appleAlert, "eventEndTime", sourceEventEndTime ?? sourceExpireTime ?? appleExpireTime, true);
+        WeatherAlerts.#FillTime(appleAlert, "expireTime", sourceExpireTime ?? sourceEventEndTime, true);
         WeatherAlerts.#FillTime(appleAlert, "issuedTime", sourceAlert.issuedTime ?? sourceAlert.effectiveTime);
         WeatherAlerts.#FillDescription(appleAlert, sourceAlert);
         WeatherAlerts.#FillText(appleAlert, "source", sourceAlert.source);
@@ -218,8 +218,11 @@ export default class WeatherAlerts {
         if (value) WeatherAlerts.#FillEnum(appleAlert, key, value, fallbackValues);
     }
 
-    static #FillTime(appleAlert, key, sourceValue) {
-        if (appleAlert?.[key]) return;
+    // replacePlaceholder 仅用于 expireTime/eventEndTime：Apple 侧占位远期时间
+    // （9999 年）视为缺失，允许来源真实时间覆盖；真实时间仍只补不改。
+    static #FillTime(appleAlert, key, sourceValue, replacePlaceholder = false) {
+        const current = appleAlert?.[key];
+        if (current && !(replacePlaceholder && WeatherAlerts.#IsPlaceholderExpireTime(current))) return;
         const value = WeatherAlerts.#ToUnixSeconds(sourceValue);
         if (value !== undefined) appleAlert[key] = value;
     }

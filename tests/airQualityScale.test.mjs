@@ -178,6 +178,8 @@ test("QWeather YesterdayAirQuality matches the CN hour by pubTime, not array ind
     assert.equal(result.categoryIndex, 2);
 
     // 有 pubTime 但无匹配小时：返回失败态，不静默回退 airHourly[0]
+    // 历史空气已按 (locationID, date) 缓存，清 L1 后才允许换一份上游数据验证。
+    QWeather.clearHistoricalAirCache();
     globalThis.$httpClient = {
         get(request, callback) {
             callback(

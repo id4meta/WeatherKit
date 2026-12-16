@@ -31,6 +31,33 @@ const alertPageL1Set = (key, value, ttlMs) => {
     }
 };
 
+// 历史空气质量缓存：昨日数据按 (locationID, YYYYMMDD) 不变，L1 64 槽 LRU 与
+// Edge Cache L2 双层，TTL 6 小时为工程设计值；L1 存 JSON 字符串，返回时逐次
+// 解析为副本，调用方改写不污染缓存。失败结果不写入任一层。
+const MAX_HISTORICAL_AIR_L1 = 64;
+const HISTORICAL_AIR_TTL_MS = 6 * 60 * 60 * 1000;
+const historicalAirL1 = new Map();
+const historicalAirInflight = new Map();
+const historicalAirL1Get = key => {
+    const entry = historicalAirL1.get(key);
+    if (!entry) return undefined;
+    if (Date.now() >= entry.expiresAt) {
+        historicalAirL1.delete(key);
+        return undefined;
+    }
+    historicalAirL1.delete(key);
+    historicalAirL1.set(key, entry);
+    return entry.text;
+};
+const historicalAirL1Set = (key, text, expiresAt) => {
+    if (historicalAirL1.has(key)) historicalAirL1.delete(key);
+    historicalAirL1.set(key, { text, expiresAt });
+    while (historicalAirL1.size > MAX_HISTORICAL_AIR_L1) {
+        historicalAirL1.delete(historicalAirL1.keys().next().value);
+    }
+};
+const isCacheableHistoricalAir = body => body?.code === "200" && Array.isArray(body.airHourly) && body.airHourly.length > 0;
+
 // 城市网格缓存：模块级 L1 与 Edge Cache L2 双层，30 天新鲜度；
 // 无持久存储的云端环境靠这两层避免每次回源。
 const LOCATIONS_GRID_TTL_MS = 30 * 24 * 60 * 60 * 1000;
@@ -74,6 +101,11 @@ export default class QWeather {
         alertPageL1.clear();
     }
 
+    static clearHistoricalAirCache() {
+        // 只清 L1 条目：在途任务由其 finally 自行移除，清掉会失去 singleflight 去重。
+        historicalAirL1.clear();
+    }
+
     static clearLocationsGridCache() {
         locationsGridL1 = null;
         locationsGridInflight = null;
@@ -102,6 +134,8 @@ export default class QWeather {
     #cache = {
         airQualityCurrent: {},
     };
+
+    #airQualityCurrentInflight = null;
 
     #Config = {
         Language: {
@@ -1015,7 +1049,19 @@ export default class QWeather {
             Console.info("✅ AirQualityCurrent", "Using cache");
             return this.#cache.airQualityCurrent;
         }
+        // 实例级 singleflight：并发调用合并为一次回源；失败不写实例缓存，
+        // 任务落定后移除标记，下一次调用可重试。
+        if (this.#airQualityCurrentInflight) return this.#airQualityCurrentInflight;
+        const task = this.#AirQualityCurrentOnce();
+        this.#airQualityCurrentInflight = task;
+        try {
+            return await task;
+        } finally {
+            if (this.#airQualityCurrentInflight === task) this.#airQualityCurrentInflight = null;
+        }
+    }
 
+    async #AirQualityCurrentOnce() {
         const request = {
             url: `${this.endpoint}/airquality/v1/current/${this.latitude}/${this.longitude}`,
             headers: this.headers,
@@ -1360,6 +1406,46 @@ export default class QWeather {
 
     async #HistoricalAir(locationID = "", date = formatCstYesterdayYmd()) {
         Console.info("☑️ HistoricalAir", `locationID: ${locationID}`, `date: ${date}`);
+        const cacheKey = `https://cache.internal/qweather/historical-air/${encodeURIComponent(locationID)}/${encodeURIComponent(date)}`;
+        const l1Text = historicalAirL1Get(cacheKey);
+        if (l1Text !== undefined) {
+            Console.info("✅ HistoricalAir", "Using L1 cache");
+            return JSON.parse(l1Text);
+        }
+        // Singleflight：同 (locationID, date) 并发合并为一次任务；任务只回传
+        // JSON 字符串，各调用方解析为独立副本，失败时各得空对象且不缓存。
+        const inflight = historicalAirInflight.get(cacheKey);
+        if (inflight) {
+            const text = await inflight;
+            return text === undefined ? {} : JSON.parse(text);
+        }
+        const task = this.#HistoricalAirOnce(locationID, date, cacheKey);
+        historicalAirInflight.set(cacheKey, task);
+        try {
+            const text = await task;
+            return text === undefined ? {} : JSON.parse(text);
+        } finally {
+            if (historicalAirInflight.get(cacheKey) === task) historicalAirInflight.delete(cacheKey);
+        }
+    }
+
+    async #HistoricalAirOnce(locationID, date, cacheKey) {
+        const cache = globalThis.caches?.default;
+        if (cache) {
+            try {
+                const cached = await cache.match(new Request(cacheKey, { method: "GET" }));
+                if (cached) {
+                    const parsed = await cached.json();
+                    const expiresAt = Number(parsed?.cachedAt) + HISTORICAL_AIR_TTL_MS;
+                    if (isCacheableHistoricalAir(parsed?.body) && Number.isFinite(expiresAt) && Date.now() < expiresAt) {
+                        const text = JSON.stringify(parsed.body);
+                        historicalAirL1Set(cacheKey, text, expiresAt);
+                        Console.info("✅ HistoricalAir", "Using L2 cache");
+                        return text;
+                    }
+                }
+            } catch {}
+        }
         const request = {
             url: `${this.endpoint}/v7/historical/air?location=${locationID}&date=${date}`,
             headers: this.headers,
@@ -1368,7 +1454,34 @@ export default class QWeather {
             const body = await QWeather.#FetchWithTimeout(request, 3500).then(response => JSON.parse(response?.body ?? "{}"));
             switch (body?.code) {
                 case "200": {
-                    return body;
+                    // 无逐小时数据的 200 不缓存，避免把暂时缺数毒化 6 小时。
+                    if (!isCacheableHistoricalAir(body)) return undefined;
+                    const cachedAt = Date.now();
+                    const text = JSON.stringify(body);
+                    historicalAirL1Set(cacheKey, text, cachedAt + HISTORICAL_AIR_TTL_MS);
+                    if (cache) {
+                        const putTask = async () => {
+                            try {
+                                await cache.put(
+                                    new Request(cacheKey, { method: "GET" }),
+                                    new Response(JSON.stringify({ cachedAt, body }), {
+                                        headers: {
+                                            "Content-Type": "application/json; charset=utf-8",
+                                            "Cache-Control": `public, max-age=${HISTORICAL_AIR_TTL_MS / 1000}`,
+                                        },
+                                    }),
+                                );
+                            } catch {}
+                        };
+                        if (typeof this.waitUntil === "function") {
+                            try {
+                                this.waitUntil(Promise.resolve().then(putTask));
+                            } catch {
+                                await putTask();
+                            }
+                        } else await putTask();
+                    }
+                    return text;
                 }
                 case "204":
                 case "400":
@@ -1384,10 +1497,9 @@ export default class QWeather {
         } catch (error) {
             Console.error(`HistoricalAir: ${error}`);
         } finally {
-            //Console.debug(`airQuality: ${JSON.stringify(airQuality, null, 2)}`);
             Console.info("✅ HistoricalAir");
         }
-        return {};
+        return undefined;
     }
 
     #CreateWeatherAlerts(body) {
