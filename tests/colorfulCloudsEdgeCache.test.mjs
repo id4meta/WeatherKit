@@ -404,7 +404,7 @@ test("prefetchWeather cold hit backfills 4 memory caches and 4 edge caches with 
         assert.equal(minutely.minutes.length, 85);
         const hourly = await cc.ForecastHourly(273, 1795415760);
         assert.equal(hourly.hours.length, 273);
-        const daily = await cc.Daily(11, 1795622400);
+        const daily = await cc.Daily(11, 1795536000);
         assert.equal(daily.days.length, 11);
         assert.equal(router.calls.length, 1, `downstream must make zero extra requests, got ${router.calls.length}`);
     } finally {
@@ -434,7 +434,7 @@ test("prefetchWeather semi-warm hit skips /weather and only refreshes realtime/m
         assert.equal(router.calls.length, 2, `only realtime and minutely may be fetched, got ${router.calls.join(", ")}`);
         const hourly = await cc.ForecastHourly(273, 1795415760);
         assert.equal(hourly.hours.length, 273);
-        const daily = await cc.Daily(11, 1795622400);
+        const daily = await cc.Daily(11, 1795536000);
         assert.equal(daily.days.length, 11);
         assert.equal(router.calls.length, 2, `downstream hourly/daily must reuse memory cache, got ${router.calls.length}`);
     } finally {

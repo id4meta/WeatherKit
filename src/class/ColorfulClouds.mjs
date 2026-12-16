@@ -46,7 +46,28 @@ const l1Get = cacheKey => {
     l1Cache.set(cacheKey, entry);
     return entry;
 };
+// 只读新鲜条目：超硬过期返回 undefined 并删除，未过期做 LRU 触碰。
+const l1GetFresh = cacheKey => {
+    const entry = l1Cache.get(cacheKey);
+    if (!entry) return undefined;
+    if (Date.now() - entry.cachedAt >= entry.hardTtlMs) {
+        l1Cache.delete(cacheKey);
+        return undefined;
+    }
+    l1Cache.delete(cacheKey);
+    l1Cache.set(cacheKey, entry);
+    return entry;
+};
+// 严格解析 L2 年龄头：非字符串、空串、非正数或非有限一律 NaN。
+const parseCachedAt = headerVal => {
+    if (typeof headerVal !== "string" || !headerVal.trim()) return NaN;
+    const n = Number(headerVal);
+    return Number.isFinite(n) && n > 0 ? n : NaN;
+};
 const l1Set = (cacheKey, body, softTtlMs, hardTtlMs, cachedAt = Date.now()) => {
+    // 单调守卫：已有更新条目时不被旧结果覆写。
+    const existing = l1Cache.get(cacheKey);
+    if (existing && existing.cachedAt > cachedAt) return;
     if (l1Cache.has(cacheKey)) l1Cache.delete(cacheKey);
     l1Cache.set(cacheKey, { body, cachedAt, softTtlMs, hardTtlMs });
     while (l1Cache.size > MAX_L1_ENTRIES) {
@@ -272,9 +293,12 @@ export default class ColorfulClouds {
         if (typeof this.waitUntil !== "function") return;
         if (swrInflight.has(cacheKey)) return;
         swrInflight.add(cacheKey);
+        const startedAt = Date.now();
         this.waitUntil((async () => {
             try {
                 const body = await fetcher();
+                // 慢刷新返回时若 L1 已有更新条目，放弃覆写 L1/L2。
+                if (l1Cache.get(cacheKey)?.cachedAt > startedAt) return;
                 if (body?.status === "ok" && (!subfield || body?.result?.[subfield]?.status === "ok")) {
                     l1Set(cacheKey, body, softTtlSeconds * 1000, hardTtlSeconds * 1000);
                     await this.#WriteEdgeCache(cacheKey, hardTtlSeconds, body);
@@ -337,18 +361,19 @@ export default class ColorfulClouds {
                 if (cached) {
                     const parsed = await cached.json();
                     if (isCacheable(parsed)) {
-                        const cachedAtHeader = cached.headers?.get?.("X-Cached-At");
-                        const cachedAt = cachedAtHeader === null || cachedAtHeader === undefined ? NaN : Number(cachedAtHeader);
-                        const age = Number.isFinite(cachedAt) ? Date.now() - cachedAt : 0;
+                        const cachedAt = parseCachedAt(cached.headers?.get?.("X-Cached-At"));
+                        // 年龄头缺失或无效时按软过期处理并回拨 L1 时间，触发 SWR 而非永久新鲜。
+                        const age = Number.isFinite(cachedAt) ? Math.max(0, Date.now() - cachedAt) : softTtlMs;
+                        const effectiveCachedAt = Number.isFinite(cachedAt) ? cachedAt : Date.now() - softTtlMs;
                         if (age < softTtlMs) {
-                            l1Set(cacheKey, parsed, softTtlMs, hardTtlMs, Number.isFinite(cachedAt) ? cachedAt : Date.now());
-                            recordMeta("l2", Number.isFinite(cachedAt) ? cachedAt : Date.now());
+                            l1Set(cacheKey, parsed, softTtlMs, hardTtlMs, effectiveCachedAt);
+                            recordMeta("l2", effectiveCachedAt);
                             return parsed;
                         }
                         if (age < hardTtlMs && softTtlMs < hardTtlMs) {
-                            l1Set(cacheKey, parsed, softTtlMs, hardTtlMs, Number.isFinite(cachedAt) ? cachedAt : Date.now());
+                            l1Set(cacheKey, parsed, softTtlMs, hardTtlMs, effectiveCachedAt);
                             this.#TriggerSwr(cacheKey, hardTtlSeconds, softTtlSeconds, fetcher, subfield);
-                            recordMeta("l2_swr", Number.isFinite(cachedAt) ? cachedAt : Date.now());
+                            recordMeta("l2_swr", effectiveCachedAt);
                             return parsed;
                         }
                     }
@@ -356,13 +381,17 @@ export default class ColorfulClouds {
             } catch {}
         }
 
+        const startedAt = Date.now();
         const body = await fetcher();
         if (isCacheable(body)) {
             const nowMs = Date.now();
-            l1Set(cacheKey, body, softTtlMs, hardTtlMs, nowMs);
             recordMeta("origin", nowMs);
-            const writeTask = this.#WriteEdgeCache(cacheKey, hardTtlSeconds, body);
-            if (typeof this.waitUntil !== "function") await writeTask;
+            // 回源期间若已有更新条目写入，仍返回本次结果但不覆写 L1/L2。
+            if (!(l1Cache.get(cacheKey)?.cachedAt > startedAt)) {
+                l1Set(cacheKey, body, softTtlMs, hardTtlMs, nowMs);
+                const writeTask = this.#WriteEdgeCache(cacheKey, hardTtlSeconds, body);
+                if (typeof this.waitUntil !== "function") await writeTask;
+            }
         }
         return body;
     }
@@ -567,11 +596,12 @@ export default class ColorfulClouds {
                 if (hit) {
                     const parsed = await hit.json();
                     if (parsed?.status === "ok" && parsed?.result?.[kind]?.status === "ok") {
-                        const cachedAtHeader = hit.headers?.get?.("X-Cached-At");
-                        const cachedAt = cachedAtHeader === null || cachedAtHeader === undefined ? NaN : Number(cachedAtHeader);
-                        const age = Number.isFinite(cachedAt) ? Date.now() - cachedAt : 0;
+                        const cachedAt = parseCachedAt(hit.headers?.get?.("X-Cached-At"));
+                        // 年龄头缺失或无效时按软过期处理并回拨 L1 时间，触发 SWR 而非永久新鲜。
+                        const age = Number.isFinite(cachedAt) ? Math.max(0, Date.now() - cachedAt) : softTtlMs;
+                        const effectiveCachedAt = Number.isFinite(cachedAt) ? cachedAt : Date.now() - softTtlMs;
                         if (age < hardTtlMs) {
-                            l1Set(cacheKey, parsed, softTtlMs, hardTtlMs, Number.isFinite(cachedAt) ? cachedAt : Date.now());
+                            l1Set(cacheKey, parsed, softTtlMs, hardTtlMs, effectiveCachedAt);
                             if (age >= softTtlMs) this.#TriggerSwr(cacheKey, hardTtlMs / 1000, softTtlMs / 1000, swrFetcher, kind);
                             return parsed;
                         }
@@ -594,7 +624,7 @@ export default class ColorfulClouds {
         const beginNum = begin !== undefined && begin !== null ? Number(begin) : undefined;
         const hasValidBegin = Number.isFinite(beginNum);
         if (Number(hourlysteps) <= 24) {
-            return hasValidBegin && firstTs <= beginNum + 3600 && lastTs >= beginNum + (Number(hourlysteps) - 1) * 3600;
+            return hasValidBegin && Array.isArray(series.air_quality?.aqi) && firstTs <= beginNum + 3600 && lastTs >= beginNum + (Number(hourlysteps) - 1) * 3600;
         }
         return (!hasValidBegin || firstTs <= beginNum + 3600) && Array.isArray(series.skycon) && series.skycon.length >= 200;
     }
@@ -608,7 +638,7 @@ export default class ColorfulClouds {
         if (!Number.isFinite(firstDayTs)) return false;
         const beginNum = begin !== undefined && begin !== null ? Number(begin) : undefined;
         const hasValidBegin = Number.isFinite(beginNum);
-        return (!hasValidBegin || firstDayTs <= beginNum + 3600) && Array.isArray(series.skycon) && series.skycon.length >= Math.min(dailysteps, 10);
+        return (!hasValidBegin || (firstDayTs > beginNum - 86400 && firstDayTs <= beginNum + 3600)) && Array.isArray(series.skycon) && series.skycon.length >= Math.min(dailysteps, 10);
     }
 
     async prefetchWeather({ begin, needRealtime = false, needMinutely = false, needHourly = false, needDaily = false } = {}) {
@@ -820,10 +850,10 @@ export default class ColorfulClouds {
                             forecastNextHour.minutes.length = Math.min(85, forecastNextHour.minutes.length);
                             // 同点实况上下文供逐分钟相态判定（通用「降水」继承 skycon、气温兜底）：
                             // 只读实例缓存与 L1 热缓存，零额外网络请求；并发下读不到时字段为 undefined，走兜底链。
-                            let realtimeData = this.#cache.realtime?.result?.realtime ?? l1Get(this.#BuildCacheKey("realtime", "", 2))?.body?.result?.realtime;
+                            let realtimeData = this.#cache.realtime?.result?.realtime ?? l1GetFresh(this.#BuildCacheKey("realtime", "", 2))?.body?.result?.realtime;
                             if (!realtimeData && this.#inflight.realtime) {
                                 await Promise.race([this.#inflight.realtime.catch(() => {}), new Promise(resolve => setTimeout(resolve, 200))]);
-                                realtimeData = this.#cache.realtime?.result?.realtime ?? l1Get(this.#BuildCacheKey("realtime", "", 2))?.body?.result?.realtime;
+                                realtimeData = this.#cache.realtime?.result?.realtime ?? l1GetFresh(this.#BuildCacheKey("realtime", "", 2))?.body?.result?.realtime;
                             }
                             const precipContext = { skycon: realtimeData?.skycon, temperature: realtimeData?.temperature };
                             forecastNextHour.minutes = ForecastNextHour.SmoothMinutes(ForecastNextHour.Minute(forecastNextHour.minutes, body?.result?.minutely?.description, "caiyun_mmph", precipContext));
@@ -952,7 +982,7 @@ export default class ColorfulClouds {
 
     async #Hourly(hourlysteps = 273, begin = undefined) {
         Console.info("☑️ Hourly", `hourlysteps: ${hourlysteps}`, `begin: ${begin}`);
-        const requestedSteps = Number(hourlysteps) || 273;
+        const requestedSteps = Math.max(1, Math.floor(Number(hourlysteps)) || 273);
         const hasBegin = begin !== undefined && begin !== null && Number.isFinite(Number(begin));
         const isYesterdayQuery = hasBegin && requestedSteps <= 24;
         if (this.#HourlyCacheHit(requestedSteps, begin)) {
@@ -1144,7 +1174,7 @@ export default class ColorfulClouds {
 
     async Daily(dailysteps = 11, begin = undefined) {
         Console.info("☑️ Daily");
-        const requestedSteps = Number(dailysteps) || 11;
+        const requestedSteps = Math.max(1, Math.floor(Number(dailysteps)) || 11);
         if (this.#DailyCacheHit(requestedSteps, begin)) {
             Console.info("✅ Daily", "Using cache");
             return this.#DailyFromCache(requestedSteps);

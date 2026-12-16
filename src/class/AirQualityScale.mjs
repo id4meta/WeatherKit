@@ -10,6 +10,7 @@ export default class AirQualityScale {
     #Config = {
         Headers: {
             "Content-Type": "application/json",
+            // 一年强缓存：分级阈值变更时须同步缩短缓存期或保留版本号区分。
             "Cache-Control": "max-age=31536000, public, s-maxage=31536000",
         },
         Language: {

@@ -164,7 +164,8 @@ test("request caches static AQHI scale responses per language and scale", async 
     const first = await Request({ headers: {}, method: "GET", url });
     const second = await Request({ headers: {}, method: "GET", url });
     assert.equal(first.$response.status, 200);
-    assert.equal(second.$response, first.$response, "second request must reuse the cached scale response object");
+    assert.deepEqual(second.$response, first.$response, "second request must reuse the cached scale response");
+    assert.notEqual(second.$response, first.$response, "cached scale response must be returned as a copy");
     assert.equal(build.mock.callCount(), 1, "AirQualityScale.Build must run once per language:scale");
     const other = await Request({ headers: {}, method: "GET", url: "https://weatherkit.apple.com/api/v1/airQualityScale/zh-Hant-TW/HK.AQHI.2414" });
     assert.notEqual(other.$response, first.$response, "a different language:scale must build its own response");
@@ -285,7 +286,8 @@ test("request bounds the air-quality scale cache at 32 entries", async t => {
     assert.notEqual(firstAgain.$response, responses[0], "the earliest entry must have been evicted past 32 entries");
     assert.equal(build.mock.callCount(), 34, "evicted entry must rebuild");
     const lastAgain = await Request({ headers: {}, method: "GET", url: `https://weatherkit.apple.com/api/v1/airQualityScale/${languages[32]}/HK.AQHI.2414` });
-    assert.equal(lastAgain.$response, responses[32], "the newest entry must still be cached");
+    assert.deepEqual(lastAgain.$response, responses[32], "the newest entry must still be cached");
+    assert.notEqual(lastAgain.$response, responses[32], "cached scale response must be returned as a copy");
     assert.equal(build.mock.callCount(), 34, "cached newest entry must not rebuild");
 });
 

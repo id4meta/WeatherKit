@@ -31,11 +31,44 @@ const alertPageL1Set = (key, value, ttlMs) => {
     }
 };
 
+// 城市网格缓存：模块级 L1 与 Edge Cache L2 双层，30 天新鲜度；
+// 无持久存储的云端环境靠这两层避免每次回源。
+const LOCATIONS_GRID_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const LOCATIONS_GRID_CACHE_KEY = "https://cache.internal/qweather/locations-grid";
+let locationsGridL1 = null;
+const isValidLocationsGridData = data => Boolean(data?.grid && data?.gridSize);
+const isFreshLocationsGrid = entry => Boolean(entry?.data && entry.lastUpdated && entry.lastUpdated + LOCATIONS_GRID_TTL_MS > Date.now());
+const writeLocationsGridL2 = (entry, waitUntil) => {
+    const cache = globalThis.caches?.default;
+    if (!cache) return;
+    const task = Promise.resolve()
+        .then(async () => {
+            try {
+                await cache.put(
+                    new Request(LOCATIONS_GRID_CACHE_KEY, { method: "GET" }),
+                    new Response(JSON.stringify(entry), {
+                        headers: {
+                            "Content-Type": "application/json; charset=utf-8",
+                            "Cache-Control": "public, max-age=2592000",
+                            "X-Cached-At": String(entry.lastUpdated),
+                        },
+                    }),
+                );
+            } catch {}
+        })
+        .catch(() => {});
+    if (typeof waitUntil === "function") waitUntil(task);
+};
+
 export default class QWeather {
     static #MaximumWeatherAlertPageSize = 2 * 1024 * 1024;
 
     static clearAlertPageL1Cache() {
         alertPageL1.clear();
+    }
+
+    static clearLocationsGridCache() {
+        locationsGridL1 = null;
     }
 
     constructor(parameters, token, host = "devapi.qweather.com", waitUntil) {
@@ -285,37 +318,75 @@ export default class QWeather {
         },
     };
 
-    static async GetLocationsGrid(qweatherCache, setCache) {
+    static async GetLocationsGrid(qweatherCache, setCache, waitUntil) {
         Console.info("☑️ GetLocationsGrid");
-        const locationsGrid = qweatherCache?.locationsGrid;
-        // cache within 30 days
-        if (locationsGrid?.lastUpdated && locationsGrid.lastUpdated + 30 * 24 * 60 * 60 * 1000 > Date.now()) {
+        // 候选旧条目取传入缓存、L1、L2 中更新时间最新者，供新鲜命中、协商与失败兜底共用。
+        let locationsGrid = qweatherCache?.locationsGrid?.data ? qweatherCache.locationsGrid : null;
+        if (locationsGridL1?.data && (!locationsGrid || (locationsGridL1.lastUpdated ?? 0) >= (locationsGrid.lastUpdated ?? 0))) locationsGrid = locationsGridL1;
+        if (isFreshLocationsGrid(locationsGrid)) {
             Console.info("✅ GetLocationsGrid", "Cache found!");
+            locationsGridL1 = locationsGrid;
+            if (qweatherCache?.locationsGrid?.lastUpdated !== locationsGrid.lastUpdated) setCache?.({ ...qweatherCache, locationsGrid });
             return locationsGrid.data;
-        } else {
-            Console.info("⚠️ GetLocationsGrid", "Cache not found or stale, fetching...");
-            const response = await QWeather.#FetchWithTimeout(
-                {
-                    headers: locationsGrid?.etag ? { "If-None-Match": locationsGrid?.etag } : undefined,
-                    url: "https://raw.githubusercontent.com/NSRingo/QWeather-Location-Grid/refs/heads/main/data/qweather-china-city-list-grid.json",
-                },
-                3500,
-            );
-
-            if (response.status === 304) {
-                Console.info("✅ GetLocationsGrid", "Cache not modified");
-                setCache({ ...qweatherCache, locationsGrid: { ...locationsGrid, lastUpdated: Date.now() } });
-                return locationsGrid.data;
-            }
-
-            const newLocationsGrid = JSON.parse(response.body);
-            setCache({
-                ...qweatherCache,
-                locationsGrid: { etag: response.headers.ETag, lastUpdated: Date.now(), data: newLocationsGrid },
-            });
-            Console.info("✅ GetLocationsGrid");
-            return newLocationsGrid;
         }
+        const cache = globalThis.caches?.default;
+        if (cache) {
+            try {
+                const cached = await cache.match(new Request(LOCATIONS_GRID_CACHE_KEY, { method: "GET" }));
+                if (cached) {
+                    const parsed = await cached.json();
+                    if (isValidLocationsGridData(parsed?.data) && parsed.lastUpdated && parsed.lastUpdated + LOCATIONS_GRID_TTL_MS > Date.now()) {
+                        Console.info("✅ GetLocationsGrid", "Cache found!");
+                        locationsGridL1 = parsed;
+                        if (qweatherCache?.locationsGrid?.lastUpdated !== parsed.lastUpdated) setCache?.({ ...qweatherCache, locationsGrid: parsed });
+                        return parsed.data;
+                    }
+                    if (isValidLocationsGridData(parsed?.data) && (!locationsGrid || (parsed.lastUpdated ?? 0) > (locationsGrid.lastUpdated ?? 0))) locationsGrid = parsed;
+                }
+            } catch {}
+        }
+        Console.info("⚠️ GetLocationsGrid", "Cache not found or stale, fetching...");
+        const response = await QWeather.#FetchWithTimeout(
+            {
+                headers: locationsGrid?.etag ? { "If-None-Match": locationsGrid.etag } : undefined,
+                url: "https://raw.githubusercontent.com/NSRingo/QWeather-Location-Grid/refs/heads/main/data/qweather-china-city-list-grid.json",
+            },
+            3500,
+        );
+        const status = response?.statusCode ?? response?.status;
+        if (status === 304 && locationsGrid?.data) {
+            Console.info("✅ GetLocationsGrid", "Cache not modified");
+            const updated = { ...locationsGrid, lastUpdated: Date.now() };
+            locationsGridL1 = updated;
+            writeLocationsGridL2(updated, waitUntil);
+            setCache?.({ ...qweatherCache, locationsGrid: updated });
+            return locationsGrid.data;
+        }
+        if (response?.ok === false || (Number.isFinite(status) && (status < 200 || status >= 300))) {
+            if (locationsGrid?.data) return locationsGrid.data;
+            throw new Error(`GetLocationsGrid failed with status ${status}`);
+        }
+        let newLocationsGrid;
+        try {
+            newLocationsGrid = JSON.parse(response.body);
+        } catch (error) {
+            if (locationsGrid?.data) return locationsGrid.data;
+            throw error;
+        }
+        if (!isValidLocationsGridData(newLocationsGrid)) {
+            if (locationsGrid?.data) return locationsGrid.data;
+            throw new Error("GetLocationsGrid returned invalid grid data");
+        }
+        const etag =
+            typeof response?.headers?.get === "function"
+                ? response.headers.get("etag")
+                : Object.entries(response?.headers ?? {}).find(([key]) => key.toLowerCase() === "etag")?.[1];
+        const entry = { etag, lastUpdated: Date.now(), data: newLocationsGrid };
+        locationsGridL1 = entry;
+        writeLocationsGridL2(entry, waitUntil);
+        setCache?.({ ...qweatherCache, locationsGrid: entry });
+        Console.info("✅ GetLocationsGrid");
+        return newLocationsGrid;
     }
 
     // Codes by Claude AI
@@ -538,7 +609,8 @@ export default class QWeather {
      * @returns {Promise<{alerts: Array<object>, areaName: string, source: string}>} 来源集合 / Source collection.
      */
     static async FetchWeatherAlertPage(identifier, language = "zh-CN", requestHeaders = {}, waitUntil) {
-        const sourceUrl = QWeather.BuildWeatherAlertPageURL(identifier, language);
+        const cleanId = String(identifier ?? "").trim();
+        const sourceUrl = QWeather.BuildWeatherAlertPageURL(cleanId, language);
         const normalizedHeaders = Object.fromEntries(Object.entries(requestHeaders).map(([key, value]) => [key.toLowerCase(), value]));
         const sourceHeaders = {
             Accept: "text/html,application/xhtml+xml",
@@ -547,7 +619,7 @@ export default class QWeather {
         };
         if (normalizedHeaders["user-agent"]) sourceHeaders["User-Agent"] = normalizedHeaders["user-agent"];
 
-        const cacheKey = `https://cache.internal/qweather/alert-page/${encodeURIComponent(identifier)}?lang=${encodeURIComponent(language)}`;
+        const cacheKey = `https://cache.internal/qweather/alert-page/${encodeURIComponent(cleanId)}?lang=${encodeURIComponent(language)}`;
         const l1Hit = alertPageL1Get(cacheKey);
         if (l1Hit) {
             Console.info("✅ QWeather.FetchWeatherAlertPage", "Using L1 cache");
@@ -557,7 +629,7 @@ export default class QWeather {
         // L2 命中、负缓存与 waitUntil 写缓存语义保留在 Once 内不变。
         const inflight = alertPageInflight.get(cacheKey);
         if (inflight) return inflight;
-        const task = QWeather.#FetchWeatherAlertPageOnce(identifier, language, sourceUrl, sourceHeaders, cacheKey, waitUntil);
+        const task = QWeather.#FetchWeatherAlertPageOnce(cleanId, language, sourceUrl, sourceHeaders, cacheKey, waitUntil);
         alertPageInflight.set(cacheKey, task);
         try {
             return await task;
@@ -627,7 +699,9 @@ export default class QWeather {
                 ...(extracted.areaName && !alert.areaName ? { areaName: extracted.areaName } : {}),
             })),
         };
-        if (status === 200) {
+        // 空结果仅在页面带预警页结构标记时负缓存，无标记视作拦截页不写缓存。
+        const hasPageStructure = html.includes("c-submenu__location") || html.includes("c-city-warning") || html.includes("data-source__txt");
+        if (status === 200 && (result.alerts.length > 0 || hasPageStructure)) {
             // 非空结果缓存 180 秒，空结果 60 秒负缓存；L1 同步写入，L2 经 waitUntil 非阻塞写入。
             const hasAlerts = Array.isArray(result.alerts) && result.alerts.length > 0;
             const ttlSeconds = hasAlerts ? 180 : 60;

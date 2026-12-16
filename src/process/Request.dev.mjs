@@ -11,6 +11,14 @@ import { resolveCountryForResponse } from "./Response.dev.mjs";
 // /api/v1/airQualityScale/ 静态构建响应缓存：key `${language}:${scaleName}`。
 const airQualityScaleCache = new Map();
 const MAX_SCALE_CACHE_ENTRIES = 32;
+// 大小写无关剥离条件请求头，避免混合大小写穿透上游返回 304。
+const stripConditionalHeaders = headers => {
+    if (!headers) return;
+    for (const key of Object.keys(headers)) {
+        const lower = key.toLowerCase();
+        if (lower === "if-none-match" || lower === "if-modified-since") delete headers[key];
+    }
+};
 /***************** Processing *****************/
 export async function Request($request) {
     // 构造回复数据
@@ -99,27 +107,18 @@ export async function Request($request) {
                     // 路径判断
                     switch (url.pathname) {
                         case "/api/v1/weatherAlerts": {
-                            delete $request?.headers?.["If-None-Match"];
-                            delete $request?.headers?.["if-none-match"];
-                            delete $request?.headers?.["If-Modified-Since"];
-                            delete $request?.headers?.["if-modified-since"];
+                            stripConditionalHeaders($request?.headers);
                             $response = await GetWeatherAlerts(url.searchParams.get("ids")?.trim(), parameters, Settings, $request.headers, $request._waitUntil);
                             break;
                         }
                         default:
                             switch (true) {
                                 case url.pathname.startsWith("/api/v1/availability/"): {
-                                    delete $request?.headers?.["If-None-Match"];
-                                    delete $request?.headers?.["if-none-match"];
-                                    delete $request?.headers?.["If-Modified-Since"];
-                                    delete $request?.headers?.["if-modified-since"];
+                                    stripConditionalHeaders($request?.headers);
                                     break;
                                 }
                                 case url.pathname.startsWith("/api/v1/airQualityScale/"): {
-                                    delete $request?.headers?.["If-None-Match"];
-                                    delete $request?.headers?.["if-none-match"];
-                                    delete $request?.headers?.["If-Modified-Since"];
-                                    delete $request?.headers?.["if-modified-since"];
+                                    stripConditionalHeaders($request?.headers);
                                     const { version, language } = parameters;
                                     const scaleName = parameters.scale?.replace(/\.\d+$/, "");
                                     if (version && language && scaleName) {
@@ -129,12 +128,13 @@ export async function Request($request) {
                                             case `/api/v1/airQualityScale/${language}/CN.AQHI`: {
                                                 const scaleCacheKey = `${language}:${scaleName}`;
                                                 const cachedScale = airQualityScaleCache.get(scaleCacheKey);
-                                                if (cachedScale) $response = cachedScale;
+                                                if (cachedScale) $response = { ...cachedScale, headers: { ...cachedScale.headers } };
                                                 else {
-                                                    $response = new AirQualityScale().Build(language, scaleName);
-                                                    if ($response) {
+                                                    const builtScale = new AirQualityScale().Build(language, scaleName);
+                                                    if (builtScale) {
+                                                        $response = { ...builtScale, headers: { ...builtScale.headers } };
                                                         if (airQualityScaleCache.has(scaleCacheKey)) airQualityScaleCache.delete(scaleCacheKey);
-                                                        airQualityScaleCache.set(scaleCacheKey, $response);
+                                                        airQualityScaleCache.set(scaleCacheKey, builtScale);
                                                         while (airQualityScaleCache.size > MAX_SCALE_CACHE_ENTRIES) {
                                                             airQualityScaleCache.delete(airQualityScaleCache.keys().next().value);
                                                         }
@@ -152,10 +152,7 @@ export async function Request($request) {
                                     // 由上游直接返回港澳台原厂 AQI（第 40 轮）。
                                     const resolvedCountry = resolveCountryForResponse(url, parameters);
                                     if (resolvedCountry === "CN") {
-                                        delete $request?.headers?.["If-None-Match"];
-                                        delete $request?.headers?.["if-none-match"];
-                                        delete $request?.headers?.["If-Modified-Since"];
-                                        delete $request?.headers?.["if-modified-since"];
+                                        stripConditionalHeaders($request?.headers);
                                     }
                                     const currentCountry = url.searchParams.get("country")?.toUpperCase();
                                     if (resolvedCountry === "HK" || resolvedCountry === "MO" || resolvedCountry === "TW") {

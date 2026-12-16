@@ -24,7 +24,8 @@ const UTF8_FATAL_DECODER = new TextDecoder("utf-8", { fatal: true });
 const REWRITE_DROP_HEADERS = new Set(["content-length", "content-encoding", "etag", "last-modified", "content-md5", "digest", "cache-control"]);
 const toUint8ArrayView = buf => (buf instanceof Uint8Array ? buf : new Uint8Array(buf));
 function tightenCacheHeaders($response) {
-    for (const key of Object.keys($response.headers ?? {})) if (REWRITE_DROP_HEADERS.has(key.toLowerCase())) delete $response.headers[key];
+    $response.headers = $response.headers ?? {};
+    for (const key of Object.keys($response.headers)) if (REWRITE_DROP_HEADERS.has(key.toLowerCase())) delete $response.headers[key];
     $response.headers["Cache-Control"] = "no-store";
 }
 
@@ -352,7 +353,7 @@ export async function Response($request, $response) {
                                     applyWkSourceHeader($response, enviroments);
                                     rawBody = WeatherKit2.encode(ByteBuffer, body);
                                     rawBodyModified = true;
-                                    if (dataSets.length > 0) tightenCacheHeaders($response);
+                                    if (rawBodyModified) tightenCacheHeaders($response);
                                     break;
                                 }
                                 case url.pathname.startsWith("/api/v3/weather/"): {
@@ -523,7 +524,10 @@ export async function Response($request, $response) {
             }
             // 写入二进制数据：仅实际改写（重编码）或原 body 缺失时写回，
             // 未改写时保留原始 body 引用与形态（bodyBytes 仍在，writeResponse 会兜底取用）。
-            if (rawBodyModified || $response.body == null) $response.body = rawBody;
+            if (rawBodyModified || $response.body == null) {
+                $response.body = rawBody;
+                if (rawBodyModified) $response.bodyBytes = undefined;
+            }
             break;
         }
     }
@@ -1446,11 +1450,12 @@ async function InjectComparison(airQuality, currentIndexProvider, Settings, Cach
     const qweatherComparison = async (currentCategoryIndex, pollutantsToAirQuality) => {
         Console.info("☑️ qweatherComparison", `currentCategoryIndex: ${currentCategoryIndex}`);
         const setQWeatherCache = qweatherCache => {
+            const latest = Storage.getItem("@iRingo.WeatherKit.Caches") ?? {};
             Caches.qweather = qweatherCache;
-            Storage.setItem("@iRingo.WeatherKit.Caches", { ...Caches, qweather: qweatherCache });
+            Storage.setItem("@iRingo.WeatherKit.Caches", { ...latest, ...Caches, qweather: qweatherCache });
         };
 
-        const locationsGrid = await QWeather.GetLocationsGrid(Caches?.qweather, setQWeatherCache);
+        const locationsGrid = await QWeather.GetLocationsGrid(Caches?.qweather ?? Storage.getItem("@iRingo.WeatherKit.Caches")?.qweather, setQWeatherCache, enviroments.qWeather?.waitUntil);
         const { latitude, longitude } = enviroments.qWeather;
         const locationInfo = QWeather.GetLocationInfo(locationsGrid, latitude, longitude);
 

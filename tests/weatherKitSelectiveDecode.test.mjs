@@ -842,7 +842,7 @@ test("CurrentSyncDiag tags ds from raw parameters.dataSets, not the filtered lis
 });
 
 // 第 73 轮：二进制分支实际注入改写后收紧缓存头，未注入时原样透传。
-test("binary injection tightens cache headers, untouched responses keep them", async t => {
+test("binary injection tightens cache headers, empty filtered dataSets still tighten them", async t => {
     const originalArgument = globalThis.$argument;
     const originalHttpClient = globalThis.$httpClient;
     globalThis.$argument = { DataSets: "forecastNextHour", LogLevel: "OFF", NextHour: { Provider: "QWeather" }, Storage: "Argument" };
@@ -875,8 +875,10 @@ test("binary injection tightens cache headers, untouched responses keep them", a
                 { url: "https://weatherkit.apple.com/api/v2/weather/zh-Hans-CN/22.5431/114.0579?country=CN&dataSets=news" },
                 { bodyBytes: new Uint8Array([0]), headers: staleHeaders() },
             );
-            assert.equal(untouched.headers["Cache-Control"], "max-age=3600");
-            assert.equal(untouched.headers.ETag, '"stale-etag"');
+            // 过滤后 dataSets 为空但响应体已重编码，旧缓存头仍须清理。
+            assert.equal(untouched.headers["Cache-Control"], "no-store");
+            assert.equal(untouched.headers.ETag, undefined);
+            assert.equal(untouched.bodyBytes, undefined);
         }
     } finally {
         globalThis.$argument = originalArgument;

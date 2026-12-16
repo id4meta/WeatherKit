@@ -49,7 +49,12 @@ const buildMemoizedReturn = cached => {
         memoizedConfigs.i18n = { ...memoizedConfigs.i18n };
         for (const type in memoizedConfigs.i18n) memoizedConfigs.i18n[type] = new Map(memoizedConfigs.i18n[type]);
     }
-    return { Settings: { ...cached.Settings }, Caches: {}, Configs: memoizedConfigs };
+    const memoizedSettings = { ...cached.Settings };
+    for (const [key, value] of Object.entries(memoizedSettings)) {
+        if (Array.isArray(value)) memoizedSettings[key] = value.slice();
+        else if (value && typeof value === "object" && Object.getPrototypeOf(value) === Object.prototype) memoizedSettings[key] = { ...value };
+    }
+    return { Settings: memoizedSettings, Caches: {}, Configs: memoizedConfigs };
 };
 
 export default function setENV(name, platforms, database, argumentOverride = undefined) {
