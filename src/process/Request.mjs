@@ -14,6 +14,12 @@ const MAX_SCALE_CACHE_ENTRIES = 32;
 // 大小写无关剥离条件请求头，避免混合大小写穿透上游返回 304。
 const stripConditionalHeaders = headers => {
     if (!headers) return;
+    if (typeof headers.delete === "function") {
+        try {
+            headers.delete("if-none-match");
+            headers.delete("if-modified-since");
+        } catch {}
+    }
     for (const key of Object.keys(headers)) {
         const lower = key.toLowerCase();
         if (lower === "if-none-match" || lower === "if-modified-since") delete headers[key];
@@ -118,29 +124,26 @@ export async function Request($request) {
                                     break;
                                 }
                                 case url.pathname.startsWith("/api/v1/airQualityScale/"): {
-                                    stripConditionalHeaders($request?.headers);
                                     const { version, language } = parameters;
                                     const scaleName = parameters.scale?.replace(/\.\d+$/, "");
-                                    if (version && language && scaleName) {
-                                        url.pathname = `/api/${version}/airQualityScale/${language}/${scaleName}`;
-                                        switch (url.pathname) {
-                                            case `/api/v1/airQualityScale/${language}/HK.AQHI`:
-                                            case `/api/v1/airQualityScale/${language}/CN.AQHI`: {
-                                                const scaleCacheKey = `${language}:${scaleName}`;
-                                                const cachedScale = airQualityScaleCache.get(scaleCacheKey);
-                                                if (cachedScale) $response = { ...cachedScale, headers: { ...cachedScale.headers } };
-                                                else {
-                                                    const builtScale = new AirQualityScale().Build(language, scaleName);
-                                                    if (builtScale) {
-                                                        $response = { ...builtScale, headers: { ...builtScale.headers } };
-                                                        if (airQualityScaleCache.has(scaleCacheKey)) airQualityScaleCache.delete(scaleCacheKey);
-                                                        airQualityScaleCache.set(scaleCacheKey, builtScale);
-                                                        while (airQualityScaleCache.size > MAX_SCALE_CACHE_ENTRIES) {
-                                                            airQualityScaleCache.delete(airQualityScaleCache.keys().next().value);
-                                                        }
-                                                    }
+                                    // 仅本地量表实际命中时才剥离条件头并改写路径；
+                                    // 其他透传量表保留 304 缓存与版本号后缀原样回源。
+                                    if (version === "v1" && language && (scaleName === "HK.AQHI" || scaleName === "CN.AQHI")) {
+                                        const scaleCacheKey = `${language.toLowerCase()}:${scaleName}`;
+                                        const cachedScale = airQualityScaleCache.get(scaleCacheKey);
+                                        const builtScale = cachedScale ?? new AirQualityScale().Build(language, scaleName);
+                                        if (builtScale) {
+                                            stripConditionalHeaders($request?.headers);
+                                            url.pathname = `/api/v1/airQualityScale/${language}/${scaleName}`;
+                                            $response = { ...builtScale, headers: { ...builtScale.headers } };
+                                            if (cachedScale) {
+                                                airQualityScaleCache.delete(scaleCacheKey);
+                                                airQualityScaleCache.set(scaleCacheKey, cachedScale);
+                                            } else {
+                                                airQualityScaleCache.set(scaleCacheKey, builtScale);
+                                                while (airQualityScaleCache.size > MAX_SCALE_CACHE_ENTRIES) {
+                                                    airQualityScaleCache.delete(airQualityScaleCache.keys().next().value);
                                                 }
-                                                break;
                                             }
                                         }
                                     }
@@ -166,12 +169,13 @@ export async function Request($request) {
                                     const strippedInvalidCN = resolvedCountry === undefined && currentCountry === "CN";
                                     // 解决 macOS 天气 app 如果使用国际版 Maps 时，country 丢失不显示未来一小时降水的问题
                                     switch (true) {
-                                        case $request.headers["User-Agent"]?.startsWith("WeatherKit_Weather_macOS_Version"):
-                                        case $request.headers["user-agent"]?.startsWith("WeatherKit_Weather_macOS_Version"):
+                                        case $request.headers?.["User-Agent"]?.startsWith("WeatherKit_Weather_macOS_Version"):
+                                        case $request.headers?.["user-agent"]?.startsWith("WeatherKit_Weather_macOS_Version"):
                                             if (url.searchParams.has("country") || strippedInvalidCN) {
                                             } else {
                                                 const gcc = Storage.getItem("@iRingo.Location.Caches")?.pep?.gcc;
-                                                if (gcc) url.searchParams.set("country", gcc);
+                                                // 海外/海洋坐标不得用 gcc 把 country=CN 写回。
+                                                if (typeof gcc === "string" && gcc.trim() && !(gcc === "CN" && resolvedCountry !== "CN")) url.searchParams.set("country", gcc);
                                             }
                                             break;
                                     }

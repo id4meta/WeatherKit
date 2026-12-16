@@ -94,24 +94,26 @@ export default class AirQuality {
         Console.info("☑️ ConvertUnits");
 
         const friendlyUnits = AirQuality.Config.Units.Friendly;
+        if (!Array.isArray(pollutants)) return [];
 
         const convertedPollutants = pollutants.map(pollutant => {
-            const pollutantScale = pollutantScales[pollutant.pollutantType];
+            if (!pollutant || typeof pollutant !== "object") return pollutant;
+            const pollutantScale = pollutantScales?.[pollutant.pollutantType];
 
             if (!pollutantScale) {
                 Console.info("ConvertUnits", `No scale for ${pollutant.pollutantType}, skip`);
-                return pollutant;
+                return { ...pollutant };
             }
 
             Console.info("ConvertUnits", `Converting ${pollutant.pollutantType}`);
             const amount = AirQuality.ConvertUnit(pollutant.amount, pollutant.units, pollutantScale.units, stpConversionFactors?.[pollutant.pollutantType] || -1, pollutantScale?.stpConversionFactor || -1);
-            if (amount < 0) {
+            if (!Number.isFinite(amount) || amount < 0) {
                 Console.error(
                     "ConvertUnits",
                     `无法转换${pollutant.pollutantType}的单位`,
                     `${pollutant.amount} ${friendlyUnits[pollutant.units] ?? pollutant.units} (STP conversion factor: ${stpConversionFactors?.[pollutant.pollutantType] || -1}) -> ${amount} ${friendlyUnits[pollutantScale.units] ?? pollutantScale.units} (STP conversion factor: ${pollutantScale?.stpConversionFactor || -1})`,
                 );
-                return pollutant;
+                return { ...pollutant };
             }
 
             Console.info("ConvertUnits", `Converted ${pollutant.pollutantType}: ${amount} ${friendlyUnits[pollutantScale.units] ?? pollutantScale.units}`);
@@ -346,11 +348,12 @@ export default class AirQuality {
         const scaleName = replaceUnits.find(name => AirQuality.ScaleMatches(currentScale, name));
 
         const pollutants = injectedPollutants?.metadata && !injectedPollutants.metadata.temporarilyUnavailable ? injectedPollutants.pollutants : airQuality?.pollutants;
+        if (!Array.isArray(pollutants)) return [];
         Console.info("✅ ConvertPollutants");
         if (replaceUnits.includes(scaleName)) {
             if (isIndexInjected && Settings?.AirQuality?.Current?.Index?.Provider === "Calculate" && unitsMode === "Scale") {
                 Console.info("ConvertPollutants", `Use pollutants from iRingo`);
-                return injectedIndex.pollutants;
+                return Array.isArray(injectedIndex.pollutants) ? injectedIndex.pollutants : [];
             } else {
                 const scale = getScale(scaleName);
                 if (!scale) {
@@ -550,7 +553,7 @@ export default class AirQuality {
         }
 
         const indexesWithCategory = pollutants
-            .filter(({ index }) => Number.isFinite(index))
+            .filter(pollutant => pollutant && Number.isFinite(pollutant.index) && pollutant.index >= 0)
             .map(pollutant => ({
                 ...pollutant,
                 categoryIndex: AirQuality.CategoryIndex(pollutant.index, categories),
@@ -687,13 +690,14 @@ export default class AirQuality {
                 Console.warn("PollutantsToAQHI", `${type} 单位不是 µg/m³（${p.units}），跳过`);
                 return null;
             }
-            return p.amount;
+            return Number.isFinite(p.amount) ? p.amount : null;
         };
 
         const { betas } = scale;
         const ar = (beta, concentration) => {
-            if (concentration === null || concentration < 0) return 0;
-            return (Math.exp(beta * concentration) - 1) * 100;
+            if (!Number.isFinite(beta) || !Number.isFinite(concentration) || concentration < 0) return 0;
+            const value = (Math.exp(beta * concentration) - 1) * 100;
+            return Number.isFinite(value) ? value : 0;
         };
 
         const arNO2 = ar(betas.NO2 || 0, getAmount("NO2"));
@@ -767,22 +771,22 @@ export default class AirQuality {
                 Console.warn("PollutantsToAQHIMulti", `${type} 单位不是 µg/m³（${p.units}），跳过`);
                 return null;
             }
-            return p.amount;
+            return Number.isFinite(p.amount) ? p.amount : null;
         };
 
         const { beta, weights } = scale;
         const contributions = {
-            OZONE: (weights.O3 || 0) * Math.max(getAmount("OZONE") || 0, 0),
-            NO2: (weights.NO2 || 0) * Math.max(getAmount("NO2") || 0, 0),
-            PM10: (weights.PM10 || 0) * Math.max(getAmount("PM10") || 0, 0),
-            PM2_5: (weights.PM2_5 || 0) * Math.max(getAmount("PM2_5") || 0, 0),
-            SO2: (weights.SO2 || 0) * Math.max(getAmount("SO2") || 0, 0),
+            OZONE: (Number.isFinite(weights.O3) ? weights.O3 : 0) * Math.max(getAmount("OZONE") || 0, 0),
+            NO2: (Number.isFinite(weights.NO2) ? weights.NO2 : 0) * Math.max(getAmount("NO2") || 0, 0),
+            PM10: (Number.isFinite(weights.PM10) ? weights.PM10 : 0) * Math.max(getAmount("PM10") || 0, 0),
+            PM2_5: (Number.isFinite(weights.PM2_5) ? weights.PM2_5 : 0) * Math.max(getAmount("PM2_5") || 0, 0),
+            SO2: (Number.isFinite(weights.SO2) ? weights.SO2 : 0) * Math.max(getAmount("SO2") || 0, 0),
         };
         // When risk(PM 10) > 1.2 * risk(PM 2.5)
         const usePM10 = contributions.PM10 > 0 && (contributions.PM2_5 <= 0 || contributions.PM10 > contributions.PM2_5 * 1.2);
         const pmContribution = usePM10 ? contributions.PM10 : contributions.PM2_5;
         const totalWeighted = contributions.OZONE + contributions.NO2 + contributions.SO2 + pmContribution;
-        const totalRisk = (beta || 0) * totalWeighted;
+        const totalRisk = (Number.isFinite(beta) ? beta : 0) * totalWeighted;
 
         Console.info(
             "PollutantsToAQHIMulti",

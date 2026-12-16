@@ -74,7 +74,7 @@ test("FetchWeatherAlertPage caches non-empty results for 180 seconds and reuses 
         assert.equal(first.alerts.length, 1);
         assert.equal(fetchCalls, 1);
         assert.equal(mockCache.putCalls.length, 1);
-        assert.equal(mockCache.putCalls[0].url, "https://cache.internal/qweather/alert-page/jianye-101190110?lang=zh-CN");
+        assert.equal(mockCache.putCalls[0].url, "https://cache.internal/qweather/alert-page/jianye-101190110?lang=zh");
         assert.ok(mockCache.putCalls[0].cacheControl.includes("max-age=180"), `Cache-Control must contain max-age=180, got ${mockCache.putCalls[0].cacheControl}`);
         const second = await QWeather.FetchWeatherAlertPage("jianye-101190110", "zh-CN", {});
         assert.equal(fetchCalls, 1, "second call must reuse the cache without fetching upstream");
@@ -168,7 +168,7 @@ test("WeatherAlertWeb passes waitUntil through to FetchWeatherAlertPage for non-
         assert.equal(waitUntilCalls.length, 1, "cache write must be handed to the instance waitUntil");
         await waitUntilCalls[0];
         assert.equal(mockCache.putCalls.length, 1, "cache write must complete via waitUntil");
-        assert.equal(mockCache.putCalls[0].url, "https://cache.internal/qweather/alert-page/jianye-101190110?lang=zh-CN");
+        assert.equal(mockCache.putCalls[0].url, "https://cache.internal/qweather/alert-page/jianye-101190110?lang=zh");
     } finally {
         globalThis.fetch = originalFetch;
         globalThis.caches = originalCaches;

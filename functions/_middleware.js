@@ -4,15 +4,27 @@ const ALERTS_WEBVIEW_UA_PATTERN = /AppleWebKit/i;
 const ALERTS_ORIGIN = "https://weatherkit.apple.com";
 const TEXT_ENCODER = new TextEncoder();
 
-function timingSafeEqualString(a, b) {
+async function timingSafeEqualString(a, b) {
+  // 先哈希为定长摘要再恒时比较，避免长度差异形成侧信道。
+  if (typeof crypto?.subtle?.digest === "function") {
+    const [digestA, digestB] = await Promise.all([
+      crypto.subtle.digest("SHA-256", TEXT_ENCODER.encode(a)),
+      crypto.subtle.digest("SHA-256", TEXT_ENCODER.encode(b)),
+    ]);
+    const bytesA = new Uint8Array(digestA);
+    const bytesB = new Uint8Array(digestB);
+    if (typeof crypto.subtle.timingSafeEqual === "function") {
+      return crypto.subtle.timingSafeEqual(bytesA, bytesB);
+    }
+    let diff = 0;
+    for (let i = 0; i < bytesA.byteLength; i++) diff |= bytesA[i] ^ bytesB[i];
+    return diff === 0;
+  }
   const bytesA = TEXT_ENCODER.encode(a);
   const bytesB = TEXT_ENCODER.encode(b);
-  if (bytesA.byteLength !== bytesB.byteLength) return false;
-  if (typeof crypto?.subtle?.timingSafeEqual === "function") {
-    return crypto.subtle.timingSafeEqual(bytesA, bytesB);
-  }
-  let diff = 0;
-  for (let i = 0; i < bytesA.byteLength; i++) diff |= bytesA[i] ^ bytesB[i];
+  let diff = bytesA.byteLength ^ bytesB.byteLength;
+  const length = Math.max(bytesA.byteLength, bytesB.byteLength);
+  for (let i = 0; i < length; i++) diff |= (bytesA[i] ?? 0) ^ (bytesB[i] ?? 0);
   return diff === 0;
 }
 
@@ -24,7 +36,7 @@ export async function onRequest(context) {
 
   // 苹果天气预警详情页用内置 Safari WebView 打开 /api/v1/weatherAlerts：
   // 该请求不带天气 App 的 UA，改为校验 AppleWebKit + weatherkit.apple.com 来源头。
-  const isAlertsPage = url.pathname === "/api/v1/weatherAlerts";
+  const isAlertsPage = url.pathname === "/api/v1/weatherAlerts" || url.pathname === "/weatherkit.apple.com/api/v1/weatherAlerts";
   const origin = context.request.headers.get("origin") || "";
   const referer = context.request.headers.get("referer") || "";
   const alertsOriginOk = (value) => value === ALERTS_ORIGIN || value.startsWith(`${ALERTS_ORIGIN}/`);
@@ -39,7 +51,7 @@ export async function onRequest(context) {
   const expectedSecret = typeof context.env?.PROXY_AUTH_SECRET === "string" ? context.env.PROXY_AUTH_SECRET.trim() : "";
   if (expectedSecret) {
     const providedSecret = context.request.headers.get("x-proxy-auth") || "";
-    if (!providedSecret || !timingSafeEqualString(providedSecret, expectedSecret)) {
+    if (!providedSecret || !(await timingSafeEqualString(providedSecret, expectedSecret))) {
       return new Response("Forbidden", { status: 403 });
     }
   }

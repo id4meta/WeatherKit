@@ -1,4 +1,4 @@
-import { Lodash as _, Console, fetch, time } from "@nsnanocat/util";
+import { Lodash as _, Console, fetch } from "@nsnanocat/util";
 import AirQuality from "../class/AirQuality.mjs";
 import providerNameToLogo from "../function/providerNameToLogo.mjs";
 import ForecastNextHour from "./ForecastNextHour.mjs";
@@ -36,8 +36,15 @@ const alertPageL1Set = (key, value, ttlMs) => {
 const LOCATIONS_GRID_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const LOCATIONS_GRID_CACHE_KEY = "https://cache.internal/qweather/locations-grid";
 let locationsGridL1 = null;
-const isValidLocationsGridData = data => Boolean(data?.grid && data?.gridSize);
-const isFreshLocationsGrid = entry => Boolean(entry?.data && entry.lastUpdated && entry.lastUpdated + LOCATIONS_GRID_TTL_MS > Date.now());
+let locationsGridInflight = null;
+const isValidLocationsGridData = data => Boolean(data && typeof data.grid === "object" && data.grid !== null && Number.isFinite(Number(data.gridSize)) && Number(data.gridSize) > 0);
+const isFreshLocationsGrid = entry => Boolean(isValidLocationsGridData(entry?.data) && entry.lastUpdated && entry.lastUpdated + LOCATIONS_GRID_TTL_MS > Date.now());
+// 北京时间昨日日期（UTC+8），避免 UTC 运行时在北京时间凌晨错拉前天。
+const formatCstYesterdayYmd = (nowMs = Date.now()) => {
+    const d = new Date(nowMs + 8 * 3600 * 1000 - 24 * 3600 * 1000);
+    return `${d.getUTCFullYear()}${String(d.getUTCMonth() + 1).padStart(2, "0")}${String(d.getUTCDate()).padStart(2, "0")}`;
+};
+const NEARBY_WARNING_PATTERN = /<div\b[^>]*\bclass=["'][^"']*\bc-city-warning-around\b/i;
 const writeLocationsGridL2 = (entry, waitUntil) => {
     const cache = globalThis.caches?.default;
     if (!cache) return;
@@ -69,6 +76,7 @@ export default class QWeather {
 
     static clearLocationsGridCache() {
         locationsGridL1 = null;
+        locationsGridInflight = null;
     }
 
     constructor(parameters, token, host = "devapi.qweather.com", waitUntil) {
@@ -134,6 +142,7 @@ export default class QWeather {
         },
         Units: {
             "μg/m3": "MICROGRAMS_PER_CUBIC_METER",
+            "µg/m3": "MICROGRAMS_PER_CUBIC_METER",
             "mg/m3": "MILLIGRAMS_PER_CUBIC_METER",
             ppb: "PARTS_PER_BILLION",
             ppm: "PARTS_PER_MILLION",
@@ -319,10 +328,22 @@ export default class QWeather {
     };
 
     static async GetLocationsGrid(qweatherCache, setCache, waitUntil) {
+        // Singleflight：冷启动并发只下载解析一次网格，后到者加入同一任务。
+        if (locationsGridInflight) return locationsGridInflight;
+        const task = QWeather.#GetLocationsGridOnce(qweatherCache, setCache, waitUntil);
+        locationsGridInflight = task;
+        try {
+            return await task;
+        } finally {
+            if (locationsGridInflight === task) locationsGridInflight = null;
+        }
+    }
+
+    static async #GetLocationsGridOnce(qweatherCache, setCache, waitUntil) {
         Console.info("☑️ GetLocationsGrid");
         // 候选旧条目取传入缓存、L1、L2 中更新时间最新者，供新鲜命中、协商与失败兜底共用。
-        let locationsGrid = qweatherCache?.locationsGrid?.data ? qweatherCache.locationsGrid : null;
-        if (locationsGridL1?.data && (!locationsGrid || (locationsGridL1.lastUpdated ?? 0) >= (locationsGrid.lastUpdated ?? 0))) locationsGrid = locationsGridL1;
+        let locationsGrid = isValidLocationsGridData(qweatherCache?.locationsGrid?.data) ? qweatherCache.locationsGrid : null;
+        if (isValidLocationsGridData(locationsGridL1?.data) && (!locationsGrid || (locationsGridL1.lastUpdated ?? 0) >= (locationsGrid.lastUpdated ?? 0))) locationsGrid = locationsGridL1;
         if (isFreshLocationsGrid(locationsGrid)) {
             Console.info("✅ GetLocationsGrid", "Cache found!");
             locationsGridL1 = locationsGrid;
@@ -346,15 +367,22 @@ export default class QWeather {
             } catch {}
         }
         Console.info("⚠️ GetLocationsGrid", "Cache not found or stale, fetching...");
-        const response = await QWeather.#FetchWithTimeout(
-            {
-                headers: locationsGrid?.etag ? { "If-None-Match": locationsGrid.etag } : undefined,
-                url: "https://raw.githubusercontent.com/NSRingo/QWeather-Location-Grid/refs/heads/main/data/qweather-china-city-list-grid.json",
-            },
-            3500,
-        );
-        const status = response?.statusCode ?? response?.status;
-        if (status === 304 && locationsGrid?.data) {
+        let response;
+        try {
+            response = await QWeather.#FetchWithTimeout(
+                {
+                    headers: locationsGrid?.etag ? { "If-None-Match": locationsGrid.etag } : undefined,
+                    url: "https://raw.githubusercontent.com/NSRingo/QWeather-Location-Grid/refs/heads/main/data/qweather-china-city-list-grid.json",
+                },
+                3500,
+            );
+        } catch (error) {
+            // 超时/断网时有有效旧网格直接降级，不让昨日对比整段失败。
+            if (isValidLocationsGridData(locationsGrid?.data)) return locationsGrid.data;
+            throw error;
+        }
+        const status = Number(response?.statusCode ?? response?.status);
+        if (status === 304 && isValidLocationsGridData(locationsGrid?.data)) {
             Console.info("✅ GetLocationsGrid", "Cache not modified");
             const updated = { ...locationsGrid, lastUpdated: Date.now() };
             locationsGridL1 = updated;
@@ -363,18 +391,18 @@ export default class QWeather {
             return locationsGrid.data;
         }
         if (response?.ok === false || (Number.isFinite(status) && (status < 200 || status >= 300))) {
-            if (locationsGrid?.data) return locationsGrid.data;
+            if (isValidLocationsGridData(locationsGrid?.data)) return locationsGrid.data;
             throw new Error(`GetLocationsGrid failed with status ${status}`);
         }
         let newLocationsGrid;
         try {
             newLocationsGrid = JSON.parse(response.body);
         } catch (error) {
-            if (locationsGrid?.data) return locationsGrid.data;
+            if (isValidLocationsGridData(locationsGrid?.data)) return locationsGrid.data;
             throw error;
         }
         if (!isValidLocationsGridData(newLocationsGrid)) {
-            if (locationsGrid?.data) return locationsGrid.data;
+            if (isValidLocationsGridData(locationsGrid?.data)) return locationsGrid.data;
             throw new Error("GetLocationsGrid returned invalid grid data");
         }
         const etag =
@@ -515,8 +543,8 @@ export default class QWeather {
 
         for (const [index, start] of starts.entries()) {
             let end = index + 1 < starts.length ? starts[index + 1].index : sourceHtml.length;
-            const nearby = sourceHtml.indexOf('<div class="c-city-warning-around">', start.contentStart);
-            if (nearby !== -1 && nearby < end) end = nearby;
+            const nearbyMatch = NEARBY_WARNING_PATTERN.exec(sourceHtml.slice(start.contentStart, end));
+            if (nearbyMatch) end = start.contentStart + nearbyMatch.index;
             const block = sourceHtml.slice(start.contentStart, end);
             const description = QWeather.#FirstWeatherAlertPageMatch(block, /<h3[^>]*>([\s\S]*?)<\/h3>/i);
             const issueText = QWeather.#FirstWeatherAlertPageMatch(block, /<p[^>]*>\s*((?:Issue\s+date|发布\s*日期|發布\s*日期)\s*[:：][\s\S]*?)<\/p>/i)
@@ -524,7 +552,9 @@ export default class QWeather {
                 .trim();
             const message = QWeather.#FirstWeatherAlertPageMatch(block, /<p[^>]*class=["'][^"']*warning-events__txt[^"']*["'][^>]*>([\s\S]*?)<\/p>/i);
             const standardBlock = QWeather.#ExtractWeatherAlertPageDivBlock(block, "warning-explain");
-            const standard = QWeather.#FirstWeatherAlertPageMatch(standardBlock, /<h4[^>]*>[\s\S]*?<\/h4>[\s\S]*?<p[^>]*>([\s\S]*?)<\/p>/i);
+            // 先切片到 </h4> 之后再匹配 <p>，避免整块二次方回溯。
+            const standardHeadingEnd = standardBlock.toLowerCase().indexOf("</h4>");
+            const standard = standardHeadingEnd === -1 ? "" : QWeather.#FirstWeatherAlertPageMatch(standardBlock.slice(standardHeadingEnd + 5), /<p[^>]*>([\s\S]*?)<\/p>/i);
             const guideBlock = QWeather.#ExtractWeatherAlertPageDivBlock(block, "warning-defense__txt");
             const guidelines = Array.from(guideBlock.matchAll(/<p[^>]*>([\s\S]*?)<\/p>/gi), match =>
                 QWeather.#DecodeWeatherAlertPageHTML(match[1])
@@ -538,26 +568,47 @@ export default class QWeather {
             const parsedHeadline = QWeather.#ParseWeatherAlertPageHeadline(headline);
             const source = parsedHeadline.source || dataSource || "QWeather";
 
-            const severitySource = `${start.className} ${description}`.toLowerCase();
-            let severity = "unknown";
+            // 颜色优先严格匹配 className，仅 unknown 时回退标题文本，
+            // 防止“解除红色变更为蓝色”被标题中的红色误判。
             // 港澳暴雨黑色为最高级，广东白色为最低级；繁体紅/黃/藍与简体同级。
+            const className = String(start.className ?? "").toLowerCase();
+            const descriptionText = String(description ?? "").toLowerCase();
+            let severity = "unknown";
             switch (true) {
-                case /warning--black|黑色|\bblack\b/.test(severitySource):
+                case /warning--black\b/.test(className):
                     severity = "extreme";
                     break;
-                case /warning--red|红色|紅色|\bred\b/.test(severitySource):
+                case /warning--red\b/.test(className):
                     severity = "extreme";
                     break;
-                case /warning--orange|橙色|\borange\b/.test(severitySource):
+                case /warning--orange\b/.test(className):
                     severity = "severe";
                     break;
-                case /warning--yellow|黄色|黃色|\byellow\b|\bamber\b|琥珀/.test(severitySource):
+                case /warning--yellow\b/.test(className):
                     severity = "moderate";
                     break;
-                case /warning--blue|蓝色|藍色|\bblue\b/.test(severitySource):
+                case /warning--blue\b/.test(className):
                     severity = "minor";
                     break;
-                case /warning--white|白色|\bwhite\b/.test(severitySource):
+                case /warning--white\b/.test(className):
+                    severity = "minor";
+                    break;
+                case /黑色|\bblack\b/.test(descriptionText):
+                    severity = "extreme";
+                    break;
+                case /红色|紅色|\bred\b/.test(descriptionText):
+                    severity = "extreme";
+                    break;
+                case /橙色|\borange\b/.test(descriptionText):
+                    severity = "severe";
+                    break;
+                case /黄色|黃色|\byellow\b|\bamber\b|琥珀/.test(descriptionText):
+                    severity = "moderate";
+                    break;
+                case /蓝色|藍色|\bblue\b/.test(descriptionText):
+                    severity = "minor";
+                    break;
+                case /白色|\bwhite\b/.test(descriptionText):
                     severity = "minor";
                     break;
             }
@@ -609,6 +660,7 @@ export default class QWeather {
      * @returns {Promise<{alerts: Array<object>, areaName: string, source: string}>} 来源集合 / Source collection.
      */
     static async FetchWeatherAlertPage(identifier, language = "zh-CN", requestHeaders = {}, waitUntil) {
+        language = String(language ?? "zh-CN").trim() || "zh-CN";
         const cleanId = String(identifier ?? "").trim();
         const sourceUrl = QWeather.BuildWeatherAlertPageURL(cleanId, language);
         const normalizedHeaders = Object.fromEntries(Object.entries(requestHeaders).map(([key, value]) => [key.toLowerCase(), value]));
@@ -619,7 +671,9 @@ export default class QWeather {
         };
         if (normalizedHeaders["user-agent"]) sourceHeaders["User-Agent"] = normalizedHeaders["user-agent"];
 
-        const cacheKey = `https://cache.internal/qweather/alert-page/${encodeURIComponent(cleanId)}?lang=${encodeURIComponent(language)}`;
+        // 实际 URL 只分 en/zh，缓存键语言归一化后跨入口共享。
+        const cacheLang = language.toLowerCase().startsWith("en") ? "en" : "zh";
+        const cacheKey = `https://cache.internal/qweather/alert-page/${encodeURIComponent(cleanId)}?lang=${cacheLang}`;
         const l1Hit = alertPageL1Get(cacheKey);
         if (l1Hit) {
             Console.info("✅ QWeather.FetchWeatherAlertPage", "Using L1 cache");
@@ -663,7 +717,7 @@ export default class QWeather {
             },
             4500,
         );
-        const status = sourceResponse.statusCode ?? sourceResponse.status;
+        const status = Number(sourceResponse.statusCode ?? sourceResponse.status);
         const headerEntries = Object.entries(sourceResponse.headers ?? {});
         const contentType = String(
             headerEntries.find(([key]) => key.toLowerCase() === "content-type")?.[1] ??
@@ -783,7 +837,7 @@ export default class QWeather {
         let weatherAlerts = failedWeatherAlerts;
         try {
             const response = await QWeather.#FetchWithTimeout(request, 3500);
-            const status = response?.statusCode ?? response?.status;
+            const status = Number(response?.statusCode ?? response?.status);
             if (response?.ok === false || (Number.isFinite(status) && (status < 200 || status >= 300))) {
                 Console.warn("WeatherAlert", `upstreamStatus: ${status}`);
                 return failedWeatherAlerts;
@@ -843,7 +897,7 @@ export default class QWeather {
             const body = await QWeather.#FetchWithTimeout(request, 3500).then(response => JSON.parse(response?.body ?? "{}"));
             switch (body?.code) {
                 case "200": {
-                    const timeStamp = (Date.now() / 1000) | 0;
+                    const timeStamp = Math.trunc(Date.now() / 1000);
                     const rawPrecip = Number.parseFloat(body?.now?.precip);
                     const precipitationIntensity = Number.isFinite(rawPrecip) && rawPrecip >= 0 ? rawPrecip : 0;
                     const weatherCodeField = Weather.ConvertWeatherCodeField(body?.now?.text);
@@ -858,7 +912,7 @@ export default class QWeather {
                             providerLogo: providerNameToLogo("和风天气", this.version),
                             providerName: "和风天气",
                             readTime: timeStamp,
-                            reportedTime: (new Date(body?.now?.pubTime).getTime() / 1000) | 0,
+                            reportedTime: Number.isFinite(new Date(body?.now?.pubTime).getTime()) ? Math.trunc(new Date(body?.now?.pubTime).getTime() / 1000) : undefined,
                             temporarilyUnavailable: false,
                             sourceType: "STATION",
                         },
@@ -908,7 +962,7 @@ export default class QWeather {
             const body = await QWeather.#FetchWithTimeout(request, 3500).then(response => JSON.parse(response?.body ?? "{}"));
             switch (body?.code) {
                 case "200": {
-                    const timeStamp = (Date.now() / 1000) | 0;
+                    const timeStamp = Math.trunc(Date.now() / 1000);
                     airQuality = {
                         metadata: {
                             attributionUrl: body?.fxLink,
@@ -919,7 +973,7 @@ export default class QWeather {
                             providerLogo: providerNameToLogo("和风天气", this.version),
                             providerName: "和风天气",
                             readTime: timeStamp,
-                            reportedTime: (new Date(body?.now?.pubTime).getTime() / 1000) | 0,
+                            reportedTime: Number.isFinite(new Date(body?.now?.pubTime).getTime()) ? Math.trunc(new Date(body?.now?.pubTime).getTime() / 1000) : undefined,
                             temporarilyUnavailable: false,
                             sourceType: "STATION",
                         },
@@ -1002,7 +1056,8 @@ export default class QWeather {
             const body = await QWeather.#FetchWithTimeout(request, 3500).then(response => JSON.parse(response?.body ?? "{}"));
             switch (body?.code) {
                 case "200": {
-                    const timeStamp = (Date.now() / 1000) | 0;
+                    if (!Array.isArray(body?.minutely)) throw Error("minutely is not an array");
+                    const timeStamp = Math.trunc(Date.now() / 1000);
                     const reportedTime = Math.trunc(new Date(body?.updateTime).getTime() / 1000);
                     let minuteStemp = new Date(body?.updateTime).setSeconds(0, 0);
                     minuteStemp = minuteStemp.valueOf() / 1000;
@@ -1023,14 +1078,14 @@ export default class QWeather {
                         condition: [],
                         forecastEnd: 0,
                         forecastStart: minuteStemp,
-                        minutes: body?.minutely
-                            ?.map((minutely, index) => {
+                        minutes: body.minutely
+                            .map((minutely, index) => {
                                 const minute = {
                                     perceivedPrecipitationIntensity: 0,
                                     precipitationChance: 0,
-                                    precipitationIntensity: Number.parseFloat(minutely.precip) * 12,
-                                    precipitationType: minutely.type,
-                                    startTime: new Date(minutely.fxTime) / 1000,
+                                    precipitationIntensity: Number.parseFloat(minutely?.precip) * 12,
+                                    precipitationType: minutely?.type,
+                                    startTime: Math.trunc(new Date(minutely?.fxTime).getTime() / 1000),
                                 };
                                 let minutes = [{ ...minute }, { ...minute }, { ...minute }, { ...minute }, { ...minute }];
                                 minutes = minutes.map((minute, index) => {
@@ -1043,7 +1098,9 @@ export default class QWeather {
                         summary: [],
                     };
                     forecastNextHour.minutes.length = Math.min(85, forecastNextHour.minutes.length);
-                    forecastNextHour.forecastEnd = minuteStemp + 60 * forecastNextHour.minutes.length;
+                    // 以首个分钟的实际 startTime 锚定起止，避免 updateTime 与 fxTime 不对齐。
+                    if (Number.isFinite(forecastNextHour.minutes[0]?.startTime)) forecastNextHour.forecastStart = forecastNextHour.minutes[0].startTime;
+                    forecastNextHour.forecastEnd = forecastNextHour.forecastStart + 60 * forecastNextHour.minutes.length;
                     forecastNextHour.minutes = ForecastNextHour.SmoothMinutes(ForecastNextHour.Minute(forecastNextHour.minutes, body?.summary, "mmph"));
                     forecastNextHour.summary = ForecastNextHour.Summary(forecastNextHour.minutes, this.version);
                     forecastNextHour.condition = ForecastNextHour.Condition(forecastNextHour.summary, this.version);
@@ -1086,7 +1143,7 @@ export default class QWeather {
             const body = await QWeather.#FetchWithTimeout(request, 3500).then(response => JSON.parse(response?.body ?? "{}"));
             switch (body?.code) {
                 case "200": {
-                    const timeStamp = (Date.now() / 1000) | 0;
+                    const timeStamp = Math.trunc(Date.now() / 1000);
                     forecastHourly = {
                         metadata: {
                             attributionUrl: body?.fxLink,
@@ -1110,7 +1167,7 @@ export default class QWeather {
                                 // cloudCoverMidAltPct: 0, // Not given
                                 ...Weather.ConvertWeatherCodeField(hourly?.text),
                                 // daylight: false, // Not given
-                                forecastStart: (new Date(hourly?.fxTime).getTime() / 1000) | 0,
+                                forecastStart: Number.isFinite(new Date(hourly?.fxTime).getTime()) ? Math.trunc(new Date(hourly?.fxTime).getTime() / 1000) : undefined,
                                 humidity: Number.parseInt(hourly?.humidity, 10),
                                 // perceivedPrecipitationIntensity: "", // Not given
                                 precipitationAmount: Number.parseFloat(hourly?.precip),
@@ -1165,7 +1222,7 @@ export default class QWeather {
             const body = await QWeather.#FetchWithTimeout(request, 3500).then(response => JSON.parse(response?.body ?? "{}"));
             switch (body?.code) {
                 case "200": {
-                    const timeStamp = (Date.now() / 1000) | 0;
+                    const timeStamp = Math.trunc(Date.now() / 1000);
                     const reportedTime = new Date(body?.updateTime);
                     const metadata = {
                         attributionUrl: body?.fxLink,
@@ -1301,7 +1358,7 @@ export default class QWeather {
         return forecastDaily;
     }
 
-    async #HistoricalAir(locationID = new Number(), date = time("yyyyMMdd", Date.now() - 24 * 60 * 60 * 1000)) {
+    async #HistoricalAir(locationID = "", date = formatCstYesterdayYmd()) {
         Console.info("☑️ HistoricalAir", `locationID: ${locationID}`, `date: ${date}`);
         const request = {
             url: `${this.endpoint}/v7/historical/air?location=${locationID}&date=${date}`,
@@ -1441,12 +1498,13 @@ export default class QWeather {
         if (Console.logLevel === "DEBUG" || Console.logLevel === "ALL") Console.debug(`pollutantsObj: ${JSON.stringify(pollutantsObj)}`);
 
         // TODO: what is ppmC? https://dev.qweather.com/docs/resource/air-info/#pollutants
-        const pollutants = pollutantsObj
-            .filter(pollutant => pollutant.concentration.unit !== "ppmC")
-            .map(({ code, concentration, subIndexes = [] }) => {
-                const { value, unit } = concentration;
+        const pollutants = (Array.isArray(pollutantsObj) ? pollutantsObj : [])
+            .filter(pollutant => pollutant?.concentration && pollutant.concentration.unit !== "ppmC")
+            .map(({ code, concentration, subIndexes }) => {
+                const { unit } = concentration;
+                const value = concentration.value === null || concentration.value === undefined || concentration.value === "" ? -1 : concentration.value;
                 const pollutantType = this.#Config.Pollutants[code];
-                const indexObj = subIndexes.find(subIndex => subIndex.code === scaleCode);
+                const indexObj = (Array.isArray(subIndexes) ? subIndexes : []).find(subIndex => subIndex?.code === scaleCode);
                 if (scaleCode && !indexObj) Console.warn("CreatePollutants", `No index for ${pollutantType} was found for required scale`);
 
                 const friendlyUnits = AirQuality.Config.Units.Friendly;
@@ -1476,7 +1534,7 @@ export default class QWeather {
         if (Console.logLevel === "DEBUG" || Console.logLevel === "ALL") Console.debug(`pollutantsObj: ${JSON.stringify(pollutantsObj)}`);
 
         const { mgm3, ugm3 } = AirQuality.Config.Units.WeatherKit;
-        const pollutants = Object.entries(pollutantsObj)
+        const pollutants = Object.entries(pollutantsObj && typeof pollutantsObj === "object" ? pollutantsObj : {})
             .map(([name, amount]) => {
                 const parsedAmount = Number.parseFloat(amount);
                 const safeAmount = Number.isFinite(parsedAmount) ? parsedAmount : -1;
@@ -1524,8 +1582,8 @@ export default class QWeather {
             Console.info("☑️ findSupportedIndex");
 
             const supportedCodes = ["cn-mee", "cn-mee-1h", "eu-eea", "us-epa", "us-epa-nc"];
-            for (const index of indexes) {
-                if (supportedCodes.includes(index.code)) {
+            for (const index of Array.isArray(indexes) ? indexes : []) {
+                if (supportedCodes.includes(index?.code)) {
                     Console.info("✅ indexCodeToScale", `index.code: ${index.code}`);
                     return index;
                 }
@@ -1586,7 +1644,7 @@ export default class QWeather {
         };
 
         if (!supportedIndex?.code || !scale?.categories) {
-            Console.error("AirQuality", "No supported index found", `airQualityCurrent.indexes[].code = ${JSON.stringify(airQualityCurrent.indexes?.map(({ code }) => code))}`);
+            Console.error("AirQuality", "No supported index found", `airQualityCurrent.indexes[].code = ${JSON.stringify(Array.isArray(airQualityCurrent.indexes) ? airQualityCurrent.indexes.map(index => index?.code) : [])}`);
             return {
                 ...particularAirQuality,
                 index: -1,
@@ -1597,7 +1655,7 @@ export default class QWeather {
             };
         }
 
-        const index = Number(supportedIndex.aqi);
+        const index = supportedIndex.aqi === null || supportedIndex.aqi === undefined || supportedIndex.aqi === "" ? NaN : Number(supportedIndex.aqi);
         const suppliedCategoryIndex = Number.parseInt(supportedIndex.level, 10);
         // QWeather 允许 level 为 null；此时按同一 scale 的区间回算，避免 NaN 编码成无效等级 0。
         const categoryIndex = Number.isFinite(suppliedCategoryIndex) && suppliedCategoryIndex > 0 ? suppliedCategoryIndex : AirQuality.CategoryIndex(index, scale.categories);
@@ -1649,7 +1707,7 @@ export default class QWeather {
         }
 
         // Some locationID at Hong Kong and Macau with length 9 is supported
-        if (!locationInfo || locationInfo.iso === "TW" || locationInfo.id.length !== 9) {
+        if (!locationInfo || locationInfo.iso === "TW" || String(locationInfo?.id ?? "").length !== 9) {
             Console.error("YesterdayAirQuality", "Unsupported location");
             return failedAirQuality;
         }
@@ -1765,6 +1823,12 @@ export default class QWeather {
     static #NormalizeWeatherAlertPageIssueText(issueText) {
         const text = String(issueText ?? "").trim();
         if (!text) return text;
+        const chinese = text.match(/^(\d{4})年(\d{1,2})月(\d{1,2})日(?:\s*(\d{1,2})[时時](\d{1,2})分(?:(\d{1,2})秒)?)?$/);
+        if (chinese) {
+            const [, year, month, day, hour = "0", minute = "0", second = "0"] = chinese;
+            const pad = value => String(value).padStart(2, "0");
+            return `${year}-${pad(month)}-${pad(day)}T${pad(hour)}:${pad(minute)}:${pad(second)}+08:00`;
+        }
         const match = text.match(/^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})(?:[T\s]+(\d{1,2}):(\d{2})(?::(\d{2})(\.\d+)?)?)?\s*(Z|[+-]\d{2}:?\d{2})?$/i);
         if (!match) return text;
         const [, year, month, day, hour = "0", minute = "0", second = "0", fraction = "", zone] = match;

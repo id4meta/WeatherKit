@@ -21,7 +21,7 @@ import setENV from "../function/setENV.mjs";
 // 响应不含逐分钟产品，其 Cache-Control/ETag 若原样透传，可能阻断客户端
 // 在逐分钟倒计时跨段时自动刷新。未改写时不调用，保持原样透传。
 const UTF8_FATAL_DECODER = new TextDecoder("utf-8", { fatal: true });
-const REWRITE_DROP_HEADERS = new Set(["content-length", "content-encoding", "etag", "last-modified", "content-md5", "digest", "cache-control"]);
+const REWRITE_DROP_HEADERS = new Set(["content-length", "content-encoding", "etag", "last-modified", "content-md5", "digest", "cache-control", "transfer-encoding", "expires", "age", "pragma"]);
 const toUint8ArrayView = buf => (buf instanceof Uint8Array ? buf : new Uint8Array(buf));
 function tightenCacheHeaders($response) {
     $response.headers = $response.headers ?? {};
@@ -101,7 +101,7 @@ export async function Response($request, $response) {
             let rawText;
             let skipDefaultWrite = false;
             if (isWeatherKit3JSON) {
-                if ($response.status !== 200) break;
+                if (responseStatus !== 200) break;
                 // JSON 最多 4 MiB；超限、非对象或解析失败均原样透传 / JSON is capped at 4 MiB; oversize, non-object or parse failures pass through untouched.
                 rawText = $response.bodyBytes ? UTF8_FATAL_DECODER.decode(toUint8ArrayView($response.bodyBytes)) : $response.body;
                 if ((typeof rawText === "string" ? rawText.length : 0) > 4 * 1024 * 1024) break;
@@ -141,7 +141,7 @@ export async function Response($request, $response) {
                                         try {
                                             const copy = name === "weatherAlerts" && Array.isArray(original?.alerts) && original.alerts.length > 0 ? structuredClone(original) : original;
                                             const result = await inject(copy);
-                                            if (!result || result === original) return;
+                                            if (!result || result === original || enviroments.__injectBudget?.expired) return;
                                             if (result?.metadata && result.metadata.temporarilyUnavailable !== true) {
                                                 body[name] = result;
                                                 changed = true;
@@ -196,14 +196,14 @@ export async function Response($request, $response) {
                                     // 改写后移除旧正文长度、编码与缓存验证头；bodyBytes 旧载荷一并移除。
                                     // After rewriting, drop stale length/encoding/cache-validation headers and any old bodyBytes payload.
                                     tightenCacheHeaders($response);
-                                    $response.bodyBytes = undefined;
+                                    delete $response.bodyBytes;
                                     $response.body = text;
                                 }
                             } else if (url.pathname.startsWith("/api/v1/availability/")) {
                                 if (Console.logLevel === "DEBUG" || Console.logLevel === "ALL") Console.debug(`body: ${JSON.stringify(body)}`);
                                 body = mergeWeatherKitAvailability(body, Configs?.Availability?.v2);
                                 tightenCacheHeaders($response);
-                                $response.bodyBytes = undefined;
+                                delete $response.bodyBytes;
                             }
                             break;
                     }
@@ -268,7 +268,7 @@ export async function Response($request, $response) {
                                                     }
                                                     try {
                                                         const airQualityResult = await InjectAirQuality(body.airQuality, Settings, Caches, enviroments);
-                                                        if (airQualityResult !== undefined) body.airQuality = airQualityResult;
+                                                        if (airQualityResult !== undefined && !enviroments.__injectBudget?.expired) body.airQuality = airQualityResult;
                                                     } catch (error) {
                                                         Console.warn("WeatherKit.api.v2.weather", `preserved airQuality: ${error?.name ?? "Error"}`);
                                                     }
@@ -280,7 +280,8 @@ export async function Response($request, $response) {
                                                         matchEnum.pressureTrend();
                                                     }
                                                     try {
-                                                        body.currentWeather = await InjectCurrentWeather(body.currentWeather, Settings, enviroments);
+                                                        const currentWeatherResult = await InjectCurrentWeather(body.currentWeather, Settings, enviroments);
+                                                        if (!enviroments.__injectBudget?.expired) body.currentWeather = currentWeatherResult;
                                                     } catch (error) {
                                                         Console.warn("WeatherKit.api.v2.weather", `preserved currentWeather: ${error?.name ?? "Error"}`);
                                                     }
@@ -288,7 +289,8 @@ export async function Response($request, $response) {
                                                 }
                                                 case "forecastDaily": {
                                                     try {
-                                                        body.forecastDaily = await InjectForecastDaily(body.forecastDaily, Settings, enviroments);
+                                                        const forecastDailyResult = await InjectForecastDaily(body.forecastDaily, Settings, enviroments);
+                                                        if (!enviroments.__injectBudget?.expired) body.forecastDaily = forecastDailyResult;
                                                     } catch (error) {
                                                         Console.warn("WeatherKit.api.v2.weather", `preserved forecastDaily: ${error?.name ?? "Error"}`);
                                                     }
@@ -296,7 +298,8 @@ export async function Response($request, $response) {
                                                 }
                                                 case "forecastHourly": {
                                                     try {
-                                                        body.forecastHourly = await InjectForecastHourly(body.forecastHourly, Settings, enviroments);
+                                                        const forecastHourlyResult = await InjectForecastHourly(body.forecastHourly, Settings, enviroments);
+                                                        if (!enviroments.__injectBudget?.expired) body.forecastHourly = forecastHourlyResult;
                                                     } catch (error) {
                                                         Console.warn("WeatherKit.api.v2.weather", `preserved forecastHourly: ${error?.name ?? "Error"}`);
                                                     }
@@ -309,7 +312,8 @@ export async function Response($request, $response) {
                                                         matchEnum.forecastToken();
                                                     }
                                                     try {
-                                                        body.forecastNextHour = await InjectForecastNextHour(body.forecastNextHour, Settings, enviroments);
+                                                        const forecastNextHourResult = await InjectForecastNextHour(body.forecastNextHour, Settings, enviroments);
+                                                        if (!enviroments.__injectBudget?.expired) body.forecastNextHour = forecastNextHourResult;
                                                     } catch (error) {
                                                         Console.warn("WeatherKit.api.v2.weather", `preserved forecastNextHour: ${error?.name ?? "Error"}`);
                                                     }
@@ -332,7 +336,8 @@ export async function Response($request, $response) {
                                                         matchEnum.responseType();
                                                     }
                                                     try {
-                                                        body.weatherAlerts = await InjectWeatherAlerts(body.weatherAlerts, Settings, enviroments);
+                                                        const weatherAlertsResult = await InjectWeatherAlerts(body.weatherAlerts, Settings, enviroments);
+                                                        if (!enviroments.__injectBudget?.expired) body.weatherAlerts = weatherAlertsResult;
                                                     } catch (error) {
                                                         Console.warn("WeatherKit.api.v2.weather", `preserved weatherAlerts: ${error?.name ?? "Error"}`);
                                                     }
@@ -402,7 +407,7 @@ export async function Response($request, $response) {
                                             const isAlerts = name === "weatherAlerts";
                                             const copy = isAlerts && Array.isArray(original?.alerts) && original.alerts.length > 0 ? structuredClone(original) : original;
                                             const result = await inject(copy, Settings, enviroments);
-                                            if (!result || result === original) return;
+                                            if (!result || result === original || enviroments.__injectBudget?.expired) return;
                                             if (result?.metadata && result.metadata.temporarilyUnavailable !== true) {
                                                 if (!isAlerts) {
                                                     patch[name] = result;
@@ -446,8 +451,10 @@ export async function Response($request, $response) {
                                                     }
                                                     try {
                                                         const airQualityResult = await InjectAirQuality(body.airQuality, Settings, Caches, enviroments);
-                                                        if (airQualityResult !== undefined) patch.airQuality = airQualityResult;
-                                                        else delete patch.airQuality;
+                                                        if (!enviroments.__injectBudget?.expired) {
+                                                            if (airQualityResult !== undefined) patch.airQuality = airQualityResult;
+                                                            else delete patch.airQuality;
+                                                        }
                                                     } catch (error) {
                                                         Console.warn("WeatherKit.api.v3.weather", `preserved airQuality: ${error?.name ?? "Error"}`);
                                                     }
@@ -526,7 +533,7 @@ export async function Response($request, $response) {
             // 未改写时保留原始 body 引用与形态（bodyBytes 仍在，writeResponse 会兜底取用）。
             if (rawBodyModified || $response.body == null) {
                 $response.body = rawBody;
-                if (rawBodyModified) $response.bodyBytes = undefined;
+                if (rawBodyModified) delete $response.bodyBytes;
             }
             break;
         }
@@ -565,15 +572,30 @@ const TOTAL_INJECT_DEADLINE_MS = 5200;
 const MIN_INJECT_WINDOW_MS = 1500;
 const INJECT_SOURCE_KEYS = { currentWeather: "cw", forecastNextHour: "nh", forecastHourly: "h", forecastDaily: "d" };
 async function runInjectTasksWithBudget(tasks, $request, enviroments) {
-    const startedAt = Number($request?._startedAt);
-    const elapsed = Number.isFinite(startedAt) ? Date.now() - startedAt : 0;
-    const remainingMs = Math.max(MIN_INJECT_WINDOW_MS, TOTAL_INJECT_DEADLINE_MS - elapsed);
+    // 过期令牌：截止后置 expired，各注入回调提交 body/patch/Storage 前检查，
+    // 迟到结果不得脏写已返回的响应对象。
+    const budget = { expired: false };
+    if (enviroments && typeof enviroments === "object") enviroments.__injectBudget = budget;
+    if (!Array.isArray(tasks) || tasks.length === 0) return;
+    const rawStartedAt = $request?._startedAt;
+    const startedAt = typeof rawStartedAt === "number" && Number.isFinite(rawStartedAt) && rawStartedAt > 0 ? rawStartedAt : undefined;
+    const elapsed = startedAt === undefined ? 0 : Math.max(0, Date.now() - startedAt);
+    const remainingMs = Math.min(TOTAL_INJECT_DEADLINE_MS, Math.max(MIN_INJECT_WINDOW_MS, TOTAL_INJECT_DEADLINE_MS - elapsed));
     const done = new Set();
     const all = Promise.all(tasks.map(task => Promise.resolve().then(task.run).then(() => done.add(task.dataSet), () => done.add(task.dataSet))));
     let timer;
-    const deadline = new Promise(resolve => { timer = setTimeout(resolve, remainingMs); });
-    const finished = await Promise.race([all.then(() => true), deadline.then(() => false)]);
-    clearTimeout(timer);
+    let finished;
+    try {
+        const deadline = new Promise(resolve => {
+            timer = setTimeout(() => {
+                budget.expired = true;
+                resolve(false);
+            }, remainingMs);
+        });
+        finished = await Promise.race([all.then(() => true), deadline]);
+    } finally {
+        clearTimeout(timer);
+    }
     if (!finished) {
         for (const task of tasks) {
             if (done.has(task.dataSet)) continue;
@@ -1202,6 +1224,7 @@ async function InjectWeatherAlerts(weatherAlerts, Settings, enviroments) {
         }
     }
     if (
+        !enviroments.__injectBudget?.expired &&
         newWeatherAlerts?.metadata &&
         newWeatherAlerts.metadata.temporarilyUnavailable !== true &&
         Array.isArray(newWeatherAlerts.alerts) &&
@@ -1229,9 +1252,17 @@ async function InjectAirQuality(airQuality, Settings, Caches, enviroments) {
     // Step 1. Fix pollutant units.
     airQuality = AirQuality.FixPollutantsUnits(airQuality, { appleProduct: true });
 
-    // Step2. 判断原始污染物是否为空，并在需要时注入污染物数据
+    // Step2. 判断原始污染物是否为空，并在需要时注入污染物数据。
+    // Index 供应商非 Calculate 时不依赖污染物结果，与 Pollutants 并行发起；
+    // 是否采用指数结果仍由 needInjectIndex 决定，投机结果可丢弃。
     const isPollutantEmpty = !Array.isArray(airQuality?.pollutants) || airQuality.pollutants.length === 0;
-    const injectedPollutants = isPollutantEmpty ? await InjectPollutants(Settings, enviroments) : airQuality;
+    const indexProvider = Settings?.AirQuality?.Current?.Index?.Provider;
+    const canParallelIndex = isPollutantEmpty && ["QWeather", "ColorfulCloudsUS", "ColorfulCloudsCN", "WAQI"].includes(indexProvider);
+    const pollutantsPromise = isPollutantEmpty ? InjectPollutants(Settings, enviroments) : Promise.resolve(airQuality);
+    const indexPromise = canParallelIndex
+        ? InjectIndex(airQuality, Settings, enviroments).then(value => ({ value }), error => ({ error }))
+        : undefined;
+    const injectedPollutants = await pollutantsPromise;
     const needPollutants = isPollutantEmpty && !!(injectedPollutants?.metadata && !injectedPollutants.metadata.temporarilyUnavailable);
 
     // 海域/空 AQ 短路：原始苹果 airQuality 缺失且彩云未成功注入污染物时，
@@ -1242,7 +1273,16 @@ async function InjectAirQuality(airQuality, Settings, Caches, enviroments) {
 
     // Step3. 根据污染物补齐情况与替换配置，决定是否注入 AQI 指数
     const needInjectIndex = needPollutants || Settings?.AirQuality?.Current?.Index?.Replace?.some(scaleName => AirQuality.ScaleMatches(airQuality?.scale, scaleName));
-    const injectedIndex = needInjectIndex ? await InjectIndex(injectedPollutants, Settings, enviroments) : injectedPollutants;
+    let injectedIndex;
+    if (!needInjectIndex) {
+        injectedIndex = injectedPollutants;
+    } else if (indexPromise) {
+        const indexResult = await indexPromise;
+        if (indexResult.error) throw indexResult.error;
+        injectedIndex = indexResult.value;
+    } else {
+        injectedIndex = await InjectIndex(injectedPollutants, Settings, enviroments);
+    }
 
     // Step4. 计算昨日对比是否需要重算；若未知则注入昨日对比结果
     const weatherKitComparison = airQuality?.previousDayComparison ?? AirQuality.Config.CompareCategoryIndexes.UNKNOWN;
@@ -1408,7 +1448,10 @@ async function InjectComparison(airQuality, currentIndexProvider, Settings, Cach
 
     const colorfulCloudsComparison = async (useUsa, currentCategoryIndex) => {
         Console.info("☑️ colorfulCloudsComparison", `currentCategoryIndex: ${currentCategoryIndex}`);
-        const yesterdayAirQuality = await enviroments.colorfulClouds.YesterdayAirQuality(useUsa);
+        // 当前等级缺失时昨日与今日并行拉取，省一个 RTT。
+        const [yesterdayAirQuality, colorfulCloudsCurrent] = currentCategoryIndex
+            ? [await enviroments.colorfulClouds.YesterdayAirQuality(useUsa), undefined]
+            : await Promise.all([enviroments.colorfulClouds.YesterdayAirQuality(useUsa), enviroments.colorfulClouds.CurrentAirQuality(useUsa)]);
 
         const getMetadata = (temporarilyUnavailable = false) => ({
             ...yesterdayAirQuality.metadata,
@@ -1426,7 +1469,6 @@ async function InjectComparison(airQuality, currentIndexProvider, Settings, Cach
                 Console.info("✅ colorfulCloudsComparison");
                 return comparisonAirQuality;
             } else {
-                const colorfulCloudsCurrent = await enviroments.colorfulClouds.CurrentAirQuality(useUsa);
                 if (!colorfulCloudsCurrent.metadata.temporarilyUnavailable) {
                     Console.debug(`colorfulCloudsCurrent?.index: ${colorfulCloudsCurrent?.index}`);
                     const comparisonAirQuality = {
@@ -1450,16 +1492,23 @@ async function InjectComparison(airQuality, currentIndexProvider, Settings, Cach
     const qweatherComparison = async (currentCategoryIndex, pollutantsToAirQuality) => {
         Console.info("☑️ qweatherComparison", `currentCategoryIndex: ${currentCategoryIndex}`);
         const setQWeatherCache = qweatherCache => {
+            if (enviroments.__injectBudget?.expired) return;
             const latest = Storage.getItem("@iRingo.WeatherKit.Caches") ?? {};
             Caches.qweather = qweatherCache;
-            Storage.setItem("@iRingo.WeatherKit.Caches", { ...latest, ...Caches, qweather: qweatherCache });
+            Storage.setItem("@iRingo.WeatherKit.Caches", { ...Caches, ...latest, qweather: qweatherCache });
         };
 
         const locationsGrid = await QWeather.GetLocationsGrid(Caches?.qweather ?? Storage.getItem("@iRingo.WeatherKit.Caches")?.qweather, setQWeatherCache, enviroments.qWeather?.waitUntil);
         const { latitude, longitude } = enviroments.qWeather;
         const locationInfo = QWeather.GetLocationInfo(locationsGrid, latitude, longitude);
 
-        const yesterdayQWeather = await enviroments.qWeather.YesterdayAirQuality(locationInfo);
+        const [yesterdayQWeather, qweatherCurrent] = currentCategoryIndex
+            ? [await enviroments.qWeather.YesterdayAirQuality(locationInfo), undefined]
+            : await Promise.all([
+                  enviroments.qWeather.YesterdayAirQuality(locationInfo),
+                  // CurrentAirQuality 签名为 (forcePrimaryPollutant = true)，locationInfo 仅供 YesterdayAirQuality 使用，不得错位传入。
+                  enviroments.qWeather.CurrentAirQuality(Settings?.AirQuality?.Current?.Index?.ForceCNPrimaryPollutants ?? true),
+              ]);
 
         const getMetadata = (indexProvider, temporarilyUnavailable = false) => ({
             ...yesterdayQWeather.metadata,
@@ -1495,8 +1544,6 @@ async function InjectComparison(airQuality, currentIndexProvider, Settings, Cach
                 Console.info("✅ qweatherComparison");
                 return comparisonAirQuality;
             } else {
-                // CurrentAirQuality 签名为 (forcePrimaryPollutant = true)，locationInfo 仅供 YesterdayAirQuality 使用，不得错位传入。
-                const qweatherCurrent = await enviroments.qWeather.CurrentAirQuality(Settings?.AirQuality?.Current?.Index?.ForceCNPrimaryPollutants ?? true);
                 if (!qweatherCurrent.metadata.temporarilyUnavailable) {
                     Console.debug(`qweatherCurrent?.index: ${qweatherCurrent?.index}`);
 

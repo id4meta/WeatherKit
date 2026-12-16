@@ -36,38 +36,55 @@ const hasPersistentOverride = (name, platforms) => Storage.getItem(`@${name}.${p
 
 // 记忆化返回：深拷贝 Settings/Configs（structuredClone 可克隆 Map，含 Locale/i18n），
 // 避免嵌套对象跨请求共享可变引用；全新 Caches: {}。运行环境无 structuredClone
-// 或克隆失败（如含函数值）时回退浅拷贝外壳 + Map 副本。
+// 或克隆失败（如含函数值）时回退递归深拷贝（Map/Set/数组/普通对象）。
+const cloneFallback = (value, seen = new WeakMap()) => {
+    if (!value || typeof value !== "object") return value;
+    if (seen.has(value)) return seen.get(value);
+    if (value instanceof Map) {
+        const copy = new Map();
+        seen.set(value, copy);
+        for (const [key, entry] of value) copy.set(cloneFallback(key, seen), cloneFallback(entry, seen));
+        return copy;
+    }
+    if (value instanceof Set) {
+        const copy = new Set();
+        seen.set(value, copy);
+        for (const entry of value) copy.add(cloneFallback(entry, seen));
+        return copy;
+    }
+    if (Array.isArray(value)) {
+        const copy = [];
+        seen.set(value, copy);
+        for (const entry of value) copy.push(cloneFallback(entry, seen));
+        return copy;
+    }
+    if (Object.getPrototypeOf(value) !== Object.prototype && Object.getPrototypeOf(value) !== null) return value;
+    const copy = {};
+    seen.set(value, copy);
+    for (const [key, entry] of Object.entries(value)) copy[key] = cloneFallback(entry, seen);
+    return copy;
+};
 const buildMemoizedReturn = cached => {
     if (typeof structuredClone === "function") {
         try {
             return { Settings: structuredClone(cached.Settings), Caches: {}, Configs: structuredClone(cached.Configs) };
         } catch {}
     }
-    const memoizedConfigs = { ...cached.Configs };
-    if (memoizedConfigs.Locale) memoizedConfigs.Locale = new Map(memoizedConfigs.Locale);
-    if (memoizedConfigs.i18n) {
-        memoizedConfigs.i18n = { ...memoizedConfigs.i18n };
-        for (const type in memoizedConfigs.i18n) memoizedConfigs.i18n[type] = new Map(memoizedConfigs.i18n[type]);
-    }
-    const memoizedSettings = { ...cached.Settings };
-    for (const [key, value] of Object.entries(memoizedSettings)) {
-        if (Array.isArray(value)) memoizedSettings[key] = value.slice();
-        else if (value && typeof value === "object" && Object.getPrototypeOf(value) === Object.prototype) memoizedSettings[key] = { ...value };
-    }
-    return { Settings: memoizedSettings, Caches: {}, Configs: memoizedConfigs };
+    return { Settings: cloneFallback(cached.Settings), Caches: {}, Configs: cloneFallback(cached.Configs) };
 };
 
 export default function setENV(name, platforms, database, argumentOverride = undefined) {
     Console.info("☑️ Set Environment Variables");
+    const platformsKey = Array.isArray(platforms) ? platforms.join(",") : String(platforms);
     const effectiveArgument = argumentOverride !== undefined ? argumentOverride : globalThis.$argument;
     const hasOverride = argumentOverrideKeys(effectiveArgument).length > 0;
     if (
         cachedDefaultEnv &&
         cachedDefaultEnv.name === name &&
-        cachedDefaultEnv.platforms === platforms &&
+        cachedDefaultEnv.platforms === platformsKey &&
         cachedDefaultEnv.database === database &&
         !hasOverride &&
-        !hasPersistentOverride(name, platforms)
+        !hasPersistentOverride(name, platformsKey)
     ) {
         Console.info("✅ Set Environment Variables");
         return buildMemoizedReturn(cachedDefaultEnv);
@@ -82,7 +99,8 @@ export default function setENV(name, platforms, database, argumentOverride = und
         if (shouldSwapArgument) globalThis.$argument = prevArgument;
     }
     const { Settings, Caches, Configs } = env;
-    if (Console.logLevel === "INFO" || Console.logLevel === "DEBUG" || Console.logLevel === "ALL") Console.info(`typeof Settings: ${typeof Settings}`, `Settings: ${JSON.stringify(Settings, null, 2)}`);
+    if (Settings?.LogLevel) Console.logLevel = Settings.LogLevel;
+    if (Console.logLevel === "INFO" || Console.logLevel === "DEBUG" || Console.logLevel === "ALL") Console.info(`typeof Settings: ${typeof Settings}`, `Settings: ${JSON.stringify(Settings, (key, value) => (key === "Token" ? "***" : value), 2)}`);
     string2array("DataSets");
     string2array("Weather.Replace");
     string2array("AirQuality.Current.Index.Replace");
@@ -90,8 +108,8 @@ export default function setENV(name, platforms, database, argumentOverride = und
     if (Configs.Locale) Configs.Locale = new Map(Configs.Locale);
     if (Configs.i18n) for (const type in Configs.i18n) Configs.i18n[type] = new Map(Configs.i18n[type]);
     Console.info("✅ Set Environment Variables");
-    if (!hasOverride && !hasPersistentOverride(name, platforms)) {
-        cachedDefaultEnv = { name, platforms, database, Settings, Configs };
+    if (!hasOverride && !hasPersistentOverride(name, platformsKey)) {
+        cachedDefaultEnv = { name, platforms: platformsKey, database, Settings, Configs };
         return buildMemoizedReturn(cachedDefaultEnv);
     }
     return { Settings, Caches, Configs };

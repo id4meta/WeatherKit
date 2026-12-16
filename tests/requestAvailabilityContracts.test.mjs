@@ -114,11 +114,11 @@ test("request preserves WeatherKit dataSets independently of the response proces
     }
 });
 
-test("request strips numeric versions from every air-quality scale", async () => {
+test("request leaves non-local air-quality scales untouched for Apple passthrough", async () => {
     const cases = [
-        ["CA.AQHI.2414", "CA.AQHI"],
-        ["EU.EAQI.2604", "EU.EAQI"],
-        ["EPA_NowCast.2604", "EPA_NowCast"],
+        ["CA.AQHI.2414", "CA.AQHI.2414"],
+        ["EU.EAQI.2604", "EU.EAQI.2604"],
+        ["EPA_NowCast.2604", "EPA_NowCast.2604"],
     ];
 
     for (const handler of [Request, RequestDev]) {
@@ -180,7 +180,7 @@ test("request leaves unsupported custom-scale languages to Apple", async () => {
             url: "https://weatherkit.apple.com/api/v1/airQualityScale/fr-FR/HK.AQHI.2414",
         });
 
-        assert.equal(new URL($request.url).pathname, "/api/v1/airQualityScale/fr-FR/HK.AQHI");
+        assert.equal(new URL($request.url).pathname, "/api/v1/airQualityScale/fr-FR/HK.AQHI.2414");
         assert.equal($response, undefined);
     }
 });

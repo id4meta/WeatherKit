@@ -58,11 +58,28 @@ const l1GetFresh = cacheKey => {
     l1Cache.set(cacheKey, entry);
     return entry;
 };
-// 严格解析 L2 年龄头：非字符串、空串、非正数或非有限一律 NaN。
+// 严格解析 L2 年龄头：非字符串、空串、非正数或非有限一律 NaN；
+// 未来时钟钳制：超前 60 秒以上视为无效，60 秒内钳到当前时刻。
 const parseCachedAt = headerVal => {
     if (typeof headerVal !== "string" || !headerVal.trim()) return NaN;
     const n = Number(headerVal);
-    return Number.isFinite(n) && n > 0 ? n : NaN;
+    if (!Number.isFinite(n) || n <= 0) return NaN;
+    const now = Date.now();
+    if (n > now + 60_000) return NaN;
+    return Math.min(n, now);
+};
+// begin 解析：null/undefined/空串/非有限一律 undefined，避免 Number("") 强转 0。
+const parseBegin = begin => {
+    if (begin === undefined || begin === null || begin === "") return undefined;
+    const n = Number(begin);
+    return Number.isFinite(n) ? n : undefined;
+};
+// 空值安全数值：null/undefined/空串/非有限一律 NaN，避免误判 0。
+const toFiniteNum = value => (value !== null && value !== undefined && value !== "" && Number.isFinite(Number(value)) ? Number(value) : NaN);
+// 步数校验：非有限或小于 1 时回退默认值。
+const normalizeSteps = (steps, fallback) => {
+    const n = Number(steps);
+    return Number.isFinite(n) && n >= 1 ? Math.floor(n) : fallback;
 };
 const l1Set = (cacheKey, body, softTtlMs, hardTtlMs, cachedAt = Date.now()) => {
     // 单调守卫：已有更新条目时不被旧结果覆写。
@@ -113,6 +130,10 @@ export default class ColorfulClouds {
     #inflight = {};
 
     #inflightWeatherBegin;
+
+    #yesterdayInflight;
+
+    #yesterdayTargetHourTs;
 
     // 聚合预取实际发起且失败时置位，熔断重端点二次回源。
     #weatherPrefetchFailed = false;
@@ -238,10 +259,14 @@ export default class ColorfulClouds {
     };
 
     #BuildCacheKey(kind, extraQuery = "", coordPrecision = 3) {
-        const lon = Number(this.longitude);
-        const lat = Number(this.latitude);
-        const lonKey = Number.isFinite(lon) ? lon.toFixed(coordPrecision) : String(this.longitude ?? "");
-        const latKey = Number.isFinite(lat) ? lat.toFixed(coordPrecision) : String(this.latitude ?? "");
+        const coordKey = value => {
+            const n = toFiniteNum(value);
+            if (!Number.isFinite(n)) return String(value ?? "");
+            const fixed = n.toFixed(coordPrecision);
+            return /^-0(\.0+)?$/.test(fixed) ? fixed.slice(1) : fixed;
+        };
+        const lonKey = coordKey(this.longitude);
+        const latKey = coordKey(this.latitude);
         const suffix = extraQuery ? `&${extraQuery}` : "";
         return `https://cache.internal/caiyun/v2.6/${kind}/${lonKey},${latKey}?lang=${encodeURIComponent(this.language)}${suffix}`;
     }
@@ -258,12 +283,18 @@ export default class ColorfulClouds {
             }, timeoutMs);
         });
         const reqWithSignal = controller && request && typeof request === "object" ? { ...request, signal: controller.signal } : request;
-        const fetchPromise = fetch(reqWithSignal);
+        let fetchPromise;
+        try {
+            fetchPromise = fetch(reqWithSignal);
+        } catch (error) {
+            clearTimeout(timeoutId);
+            throw error;
+        }
         fetchPromise.catch(() => {});
         return Promise.race([fetchPromise, timeoutPromise]).finally(() => clearTimeout(timeoutId));
     }
 
-    #WriteEdgeCache(cacheKey, ttlSeconds, body) {
+    #WriteEdgeCache(cacheKey, ttlSeconds, body, { defer = true, cachedAt } = {}) {
         const cache = globalThis.caches?.default;
         if (!cache || !cacheKey || !(ttlSeconds > 0)) return Promise.resolve();
         const run = async () => {
@@ -272,18 +303,21 @@ export default class ColorfulClouds {
                     headers: {
                         "Content-Type": "application/json; charset=utf-8",
                         "Cache-Control": `public, max-age=${ttlSeconds}`,
-                        "X-Cached-At": String(Date.now()),
+                        "X-Cached-At": String(Number.isFinite(cachedAt) ? cachedAt : Date.now()),
                     },
                 });
                 await cache.put(new Request(cacheKey, { method: "GET" }), cacheResp);
             } catch {}
         };
-        if (typeof this.waitUntil === "function") {
+        if (defer && typeof this.waitUntil === "function") {
             // 延迟序列化：run() 直接调用会在当前调用栈同步 JSON.stringify 大包，
             // 推到微任务后执行，移出响应主链路。返回任务本身：需要涵盖写完成的
-            // 调用方（如 SWR 后台刷新）await 它，主链路调用方不 await、靠 waitUntil 保活。
+            // 调用方 await 它，主链路调用方不 await、靠 waitUntil 保活。
+            // 已在 waitUntil 内部的调用方传 defer:false，避免二次注册抛错。
             const task = Promise.resolve().then(run);
-            this.waitUntil(task);
+            try {
+                this.waitUntil(task);
+            } catch {}
             return task;
         }
         return run();
@@ -294,19 +328,23 @@ export default class ColorfulClouds {
         if (swrInflight.has(cacheKey)) return;
         swrInflight.add(cacheKey);
         const startedAt = Date.now();
-        this.waitUntil((async () => {
-            try {
-                const body = await fetcher();
-                // 慢刷新返回时若 L1 已有更新条目，放弃覆写 L1/L2。
-                if (l1Cache.get(cacheKey)?.cachedAt > startedAt) return;
-                if (body?.status === "ok" && (!subfield || body?.result?.[subfield]?.status === "ok")) {
-                    l1Set(cacheKey, body, softTtlSeconds * 1000, hardTtlSeconds * 1000);
-                    await this.#WriteEdgeCache(cacheKey, hardTtlSeconds, body);
+        try {
+            this.waitUntil((async () => {
+                try {
+                    const body = await fetcher();
+                    // 慢刷新返回时若 L1 已有更新条目，放弃覆写 L1/L2。
+                    if (l1Cache.get(cacheKey)?.cachedAt > startedAt) return;
+                    if (body?.status === "ok" && (!subfield || body?.result?.[subfield]?.status === "ok")) {
+                        l1Set(cacheKey, body, softTtlSeconds * 1000, hardTtlSeconds * 1000, startedAt);
+                        await this.#WriteEdgeCache(cacheKey, hardTtlSeconds, body, { defer: false, cachedAt: startedAt });
+                    }
+                } catch {} finally {
+                    swrInflight.delete(cacheKey);
                 }
-            } catch {} finally {
-                swrInflight.delete(cacheKey);
-            }
-        })());
+            })());
+        } catch {
+            swrInflight.delete(cacheKey);
+        }
     }
 
     async #FetchJsonWithEdgeCache(cacheKey, hardTtlSeconds, fetcher, subfield = "", softTtlSeconds = hardTtlSeconds, metaKind = "") {
@@ -388,8 +426,8 @@ export default class ColorfulClouds {
             recordMeta("origin", nowMs);
             // 回源期间若已有更新条目写入，仍返回本次结果但不覆写 L1/L2。
             if (!(l1Cache.get(cacheKey)?.cachedAt > startedAt)) {
-                l1Set(cacheKey, body, softTtlMs, hardTtlMs, nowMs);
-                const writeTask = this.#WriteEdgeCache(cacheKey, hardTtlSeconds, body);
+                l1Set(cacheKey, body, softTtlMs, hardTtlMs, startedAt);
+                const writeTask = this.#WriteEdgeCache(cacheKey, hardTtlSeconds, body, { cachedAt: startedAt });
                 if (typeof this.waitUntil !== "function") await writeTask;
             }
         }
@@ -401,6 +439,16 @@ export default class ColorfulClouds {
 
         if (this.#cache.realtime?.result?.realtime?.status === "ok") {
             Console.info("✅ RealTime", "Using cache");
+            return this.#cache.realtime;
+        }
+        // L1 软新鲜快查：等待 /weather 之前先命中，避免新鲜实况被聚合包阻塞；
+        // 软过期条目不走快路径，保留 FetchJson 的 SWR 刷新语义。
+        const l1Realtime = l1GetFresh(this.#BuildCacheKey("realtime", "", 2));
+        if (l1Realtime && Date.now() - l1Realtime.cachedAt < l1Realtime.softTtlMs && l1Realtime.body?.result?.realtime?.status === "ok") {
+            this.#cache.realtime = l1Realtime.body;
+            if (l1Realtime.body?.result?.alert?.status === "ok") this.#cache.alert = l1Realtime.body.result.alert;
+            this.#cacheMeta.realtime = { source: "l1", ageSec: Math.max(0, Math.round((Date.now() - l1Realtime.cachedAt) / 1000)) };
+            Console.info("✅ RealTime", "Using L1 cache");
             return this.#cache.realtime;
         }
         if (!skipWeatherWait && this.#inflight.weather) {
@@ -438,16 +486,14 @@ export default class ColorfulClouds {
                                 this.#cache.realtime = body;
                                 break;
                             }
-                            case "error":
-                            case undefined:
+                            default:
                                 throw Error(JSON.stringify({ status: body?.result?.realtime?.status, reason: body?.result?.realtime }));
                         }
                         switch (body?.result?.alert?.status) {
                             case "ok":
                                 this.#cache.alert = body.result.alert;
                                 break;
-                            case "error":
-                            case undefined:
+                            default:
                                 break;
                         }
                         Console.info("✅ RealTime");
@@ -474,6 +520,13 @@ export default class ColorfulClouds {
 
         if (this.#cache.minutely?.result?.minutely?.status === "ok") {
             Console.info("✅ FetchMinutely", "Using cache");
+            return this.#cache.minutely;
+        }
+        const l1Minutely = l1GetFresh(this.#BuildCacheKey("minutely", "", 2));
+        if (l1Minutely && Date.now() - l1Minutely.cachedAt < l1Minutely.softTtlMs && l1Minutely.body?.result?.minutely?.status === "ok") {
+            this.#cache.minutely = l1Minutely.body;
+            this.#cacheMeta.minutely = { source: "l1", ageSec: Math.max(0, Math.round((Date.now() - l1Minutely.cachedAt) / 1000)) };
+            Console.info("✅ FetchMinutely", "Using L1 cache");
             return this.#cache.minutely;
         }
         if (!skipWeatherWait && this.#inflight.weather) {
@@ -557,7 +610,12 @@ export default class ColorfulClouds {
 
     prefetchYesterdayAirQuality() {
         const targetTs = Math.trunc((Date.now() - 864e5) / 1000);
-        return this.#Hourly(1, targetTs).catch(() => ({}));
+        const targetHourTs = Math.floor(targetTs / 3600) * 3600;
+        // 同实例同目标小时只拉一次：跨整点才换目标，失败也不在同请求内重试。
+        if (this.#yesterdayInflight && this.#yesterdayTargetHourTs === targetHourTs) return this.#yesterdayInflight;
+        this.#yesterdayTargetHourTs = targetHourTs;
+        this.#yesterdayInflight = this.#Hourly(1, targetTs).catch(() => ({}));
+        return this.#yesterdayInflight;
     }
 
     #HourlyRequest(hourlysteps, begin) {
@@ -621,12 +679,15 @@ export default class ColorfulClouds {
         const firstTs = firstDatetime ? Date.parse(firstDatetime) / 1000 : NaN;
         const lastTs = lastDatetime ? Date.parse(lastDatetime) / 1000 : NaN;
         if (!Number.isFinite(firstTs) || !Number.isFinite(lastTs)) return false;
-        const beginNum = begin !== undefined && begin !== null ? Number(begin) : undefined;
-        const hasValidBegin = Number.isFinite(beginNum);
-        if (Number(hourlysteps) <= 24) {
-            return hasValidBegin && Array.isArray(series.air_quality?.aqi) && firstTs <= beginNum + 3600 && lastTs >= beginNum + (Number(hourlysteps) - 1) * 3600;
+        const beginNum = parseBegin(begin);
+        const hasValidBegin = beginNum !== undefined;
+        const steps = normalizeSteps(hourlysteps, 273);
+        if (steps <= 24) {
+            // 短查询目标小时必须被 [firstTs, lastTs] 严格覆盖，晚一小时不算命中。
+            return hasValidBegin && Array.isArray(series.air_quality?.aqi) && firstTs <= beginNum && lastTs >= beginNum + (steps - 1) * 3600;
         }
-        return (!hasValidBegin || firstTs <= beginNum + 3600) && Array.isArray(series.skycon) && series.skycon.length >= 200;
+        // 长周期保留首小时容差（合并时苹果首小时兜底），尾部至少覆盖 200 小时。
+        return (!hasValidBegin || (firstTs <= beginNum + 3600 && lastTs >= beginNum + (Math.min(steps, 200) - 1) * 3600)) && Array.isArray(series.skycon) && series.skycon.length >= 200;
     }
 
     #DailyCacheHit(dailysteps, begin) {
@@ -636,22 +697,24 @@ export default class ColorfulClouds {
         const firstDate = series.skycon?.[0]?.date;
         const firstDayTs = firstDate ? Date.parse(firstDate) / 1000 : NaN;
         if (!Number.isFinite(firstDayTs)) return false;
-        const beginNum = begin !== undefined && begin !== null ? Number(begin) : undefined;
-        const hasValidBegin = Number.isFinite(beginNum);
-        return (!hasValidBegin || (firstDayTs > beginNum - 86400 && firstDayTs <= beginNum + 3600)) && Array.isArray(series.skycon) && series.skycon.length >= Math.min(dailysteps, 10);
+        const beginNum = parseBegin(begin);
+        const hasValidBegin = beginNum !== undefined;
+        return (!hasValidBegin || (firstDayTs > beginNum - 86400 && firstDayTs <= beginNum + 3600)) && Array.isArray(series.skycon) && series.skycon.length >= Math.min(normalizeSteps(dailysteps, 11), 10);
     }
 
     async prefetchWeather({ begin, needRealtime = false, needMinutely = false, needHourly = false, needDaily = false } = {}) {
         Console.info("☑️ prefetchWeather", `begin: ${begin}`);
         if (this.#inflight.weather) return this.#inflight.weather;
-        this.#inflightWeatherBegin = begin !== undefined && begin !== null && Number.isFinite(Number(begin)) ? Number(begin) : undefined;
-        const hasBegin = begin !== undefined && begin !== null && Number.isFinite(Number(begin));
-        const beginHour = hasBegin ? Math.floor(Number(begin) / 3600) * 3600 : undefined;
-        // 跨请求 Singleflight：同坐标/语言/begin 小时/需求标记的并发预热只回源一次 /weather，
-        // 需求标记入键，避免先到者的半量 bundle 让后到者缺产品；各实例再把 bundle 填充进私有 #cache。
+        const parsedBegin = parseBegin(begin);
+        this.#inflightWeatherBegin = parsedBegin;
+        const hasBegin = parsedBegin !== undefined;
+        const beginHour = hasBegin ? Math.floor(parsedBegin / 3600) * 3600 : undefined;
+        // 跨请求 Singleflight：同坐标/语言/begin 小时/需求标记的并发预热只回源一次 /weather。
+        // /weather 始终拉全量，realtime/minutely 需求不入键；hourly/daily 入键，
+        // 避免先到者的半量 bundle 让后到者缺产品；各实例再把 bundle 填充进私有 #cache。
         const weatherKey = this.#BuildCacheKey(
             "weather",
-            `${beginHour !== undefined ? `steps=273&dsteps=11&begin=${beginHour}` : "steps=273&dsteps=11"}&r=${needRealtime ? 1 : 0}&m=${needMinutely ? 1 : 0}&h=${needHourly ? 1 : 0}&d=${needDaily ? 1 : 0}`,
+            `${beginHour !== undefined ? `steps=273&dsteps=11&begin=${beginHour}` : "steps=273&dsteps=11"}&h=${needHourly ? 1 : 0}&d=${needDaily ? 1 : 0}`,
             2,
         );
         let shared = inflightWeathers.get(weatherKey);
@@ -740,10 +803,19 @@ export default class ColorfulClouds {
                 headers: this.headers,
             };
             weatherAttempted = true;
+            const startedAt = Date.now();
             const body = await this.#FetchWithTimeout(request, FETCH_TIMEOUT_MS.AGGREGATE).then(response => JSON.parse(response?.body ?? "{}"));
             if (body?.status !== "ok") return { hourlyCached, dailyCached, body, weatherFailed: true };
             const writeTasks = [];
             const slices = {};
+            // 单调守卫：回源期间 L1 已有更新条目时保留更新条目作切片，不覆写 L1/L2。
+            const applySlice = (cacheKey, slice, softTtlSeconds, hardTtlSeconds) => {
+                const existing = l1Cache.get(cacheKey);
+                if (existing && existing.cachedAt > startedAt) return existing.body;
+                l1Set(cacheKey, slice, softTtlSeconds * 1000, hardTtlSeconds * 1000, startedAt);
+                writeTasks.push(this.#WriteEdgeCache(cacheKey, hardTtlSeconds, slice, { cachedAt: startedAt }));
+                return slice;
+            };
             const serverTime = body.server_time;
             const location = body.location;
             if (body?.result?.realtime?.status === "ok") {
@@ -754,26 +826,23 @@ export default class ColorfulClouds {
                         break;
                 }
                 const realtimeKey = this.#BuildCacheKey("realtime", "", 2);
-                l1Set(realtimeKey, slices.realtime, CACHE_TTL.REALTIME_SOFT * 1000, CACHE_TTL.REALTIME_HARD * 1000);
-                writeTasks.push(this.#WriteEdgeCache(realtimeKey, CACHE_TTL.REALTIME_HARD, slices.realtime));
+                slices.realtime = applySlice(realtimeKey, slices.realtime, CACHE_TTL.REALTIME_SOFT, CACHE_TTL.REALTIME_HARD);
+                if (slices.realtime?.result?.alert?.status === "ok") slices.alert = slices.realtime.result.alert;
             }
             if (body?.result?.minutely?.status === "ok") {
                 slices.minutely = { status: "ok", server_time: serverTime, location, result: { minutely: body.result.minutely } };
                 const minutelyKey = this.#BuildCacheKey("minutely", "", 2);
-                l1Set(minutelyKey, slices.minutely, CACHE_TTL.MINUTELY_SOFT * 1000, CACHE_TTL.MINUTELY_HARD * 1000);
-                writeTasks.push(this.#WriteEdgeCache(minutelyKey, CACHE_TTL.MINUTELY_HARD, slices.minutely));
+                slices.minutely = applySlice(minutelyKey, slices.minutely, CACHE_TTL.MINUTELY_SOFT, CACHE_TTL.MINUTELY_HARD);
             }
             if (body?.result?.hourly?.status === "ok") {
                 slices.hourly = { status: "ok", server_time: serverTime, location, result: { hourly: body.result.hourly } };
                 const hourlyKey = this.#BuildCacheKey("hourly", beginHour !== undefined ? `steps=273&begin=${beginHour}` : "steps=273", 2);
-                l1Set(hourlyKey, slices.hourly, CACHE_TTL.HOURLY_SOFT * 1000, CACHE_TTL.HOURLY_HARD * 1000);
-                writeTasks.push(this.#WriteEdgeCache(hourlyKey, CACHE_TTL.HOURLY_HARD, slices.hourly));
+                slices.hourly = applySlice(hourlyKey, slices.hourly, CACHE_TTL.HOURLY_SOFT, CACHE_TTL.HOURLY_HARD);
             }
             if (body?.result?.daily?.status === "ok") {
                 slices.daily = { status: "ok", server_time: serverTime, location, result: { daily: body.result.daily } };
                 const dailyKey = this.#BuildCacheKey("daily", beginHour !== undefined ? `steps=11&begin=${beginHour}` : "steps=11", 2);
-                l1Set(dailyKey, slices.daily, CACHE_TTL.DAILY_SOFT * 1000, CACHE_TTL.DAILY_HARD * 1000);
-                writeTasks.push(this.#WriteEdgeCache(dailyKey, CACHE_TTL.DAILY_HARD, slices.daily));
+                slices.daily = applySlice(dailyKey, slices.daily, CACHE_TTL.DAILY_SOFT, CACHE_TTL.DAILY_HARD);
             }
             if (typeof this.waitUntil !== "function") await Promise.all(writeTasks);
             Console.info("✅ prefetchWeather");
@@ -851,8 +920,14 @@ export default class ColorfulClouds {
                             // 同点实况上下文供逐分钟相态判定（通用「降水」继承 skycon、气温兜底）：
                             // 只读实例缓存与 L1 热缓存，零额外网络请求；并发下读不到时字段为 undefined，走兜底链。
                             let realtimeData = this.#cache.realtime?.result?.realtime ?? l1GetFresh(this.#BuildCacheKey("realtime", "", 2))?.body?.result?.realtime;
-                            if (!realtimeData && this.#inflight.realtime) {
-                                await Promise.race([this.#inflight.realtime.catch(() => {}), new Promise(resolve => setTimeout(resolve, 200))]);
+                            const hasRawPrecip = precipitation2h.some(value => toFiniteNum(value) > 0);
+                            if (!realtimeData && this.#inflight.realtime && hasRawPrecip) {
+                                let waitTimer;
+                                try {
+                                    await Promise.race([this.#inflight.realtime.catch(() => {}), new Promise(resolve => { waitTimer = setTimeout(resolve, 200); })]);
+                                } finally {
+                                    clearTimeout(waitTimer);
+                                }
                                 realtimeData = this.#cache.realtime?.result?.realtime ?? l1GetFresh(this.#BuildCacheKey("realtime", "", 2))?.body?.result?.realtime;
                             }
                             const precipContext = { skycon: realtimeData?.skycon, temperature: realtimeData?.temperature };
@@ -982,8 +1057,8 @@ export default class ColorfulClouds {
 
     async #Hourly(hourlysteps = 273, begin = undefined) {
         Console.info("☑️ Hourly", `hourlysteps: ${hourlysteps}`, `begin: ${begin}`);
-        const requestedSteps = Math.max(1, Math.floor(Number(hourlysteps)) || 273);
-        const hasBegin = begin !== undefined && begin !== null && Number.isFinite(Number(begin));
+        const requestedSteps = normalizeSteps(hourlysteps, 273);
+        const hasBegin = parseBegin(begin) !== undefined;
         const isYesterdayQuery = hasBegin && requestedSteps <= 24;
         if (this.#HourlyCacheHit(requestedSteps, begin)) {
             Console.info("✅ Hourly", "Using cache");
@@ -1028,8 +1103,7 @@ export default class ColorfulClouds {
                             Console.info("✅ Hourly");
                             return body;
                         }
-                        case "error":
-                        case undefined:
+                        default:
                             throw Error(JSON.stringify({ status: body?.result?.hourly?.status, reason: body?.result?.hourly }));
                     }
                     break;
@@ -1174,7 +1248,7 @@ export default class ColorfulClouds {
 
     async Daily(dailysteps = 11, begin = undefined) {
         Console.info("☑️ Daily");
-        const requestedSteps = Math.max(1, Math.floor(Number(dailysteps)) || 11);
+        const requestedSteps = normalizeSteps(dailysteps, 11);
         if (this.#DailyCacheHit(requestedSteps, begin)) {
             Console.info("✅ Daily", "Using cache");
             return this.#DailyFromCache(requestedSteps);
@@ -1189,7 +1263,7 @@ export default class ColorfulClouds {
             }
         }
         if (this.#weatherPrefetchFailed) return undefined;
-        const hasBegin = begin !== undefined && begin !== null && Number.isFinite(Number(begin));
+        const hasBegin = parseBegin(begin) !== undefined;
         const beginHour = hasBegin ? Math.floor(Number(begin) / 3600) * 3600 : undefined;
         // 步数归一化：统一按 11 步请求与缓存（与 prefetchWeather 的 steps=11 键一致），返回仍按 requestedSteps 裁剪。
         const fetchSteps = Math.max(requestedSteps, 11);
@@ -1231,8 +1305,7 @@ export default class ColorfulClouds {
                             };
                             break;
                         }
-                        case "error":
-                        case undefined:
+                        default:
                             throw Error(JSON.stringify({ status: body?.result?.daily?.status, reason: body?.result?.daily }));
                     }
                     break;
@@ -1278,7 +1351,7 @@ export default class ColorfulClouds {
 
     #Metadata(reportedTime, location = [this.latitude, this.longitude], temporarilyUnavailable = false, expireInterval = 60 * 60) {
         const timeStamp = Math.trunc(Date.now() / 1000);
-        const [latitude, longitude] = location;
+        const [latitude, longitude] = Array.isArray(location) && location.length >= 2 ? location : [this.latitude, this.longitude];
         return {
             longitude,
             providerName: "彩云天气",
@@ -1464,19 +1537,20 @@ export default class ColorfulClouds {
                 metadata: this.#Metadata(undefined, undefined, true, 5 * 60),
             };
         }
-        let precipitationIntensity = Math.trunc((rt.precipitation?.local?.intensity ?? 0) * 1000000) / 1000000;
+        const rawIntensity = toFiniteNum(rt.precipitation?.local?.intensity);
+        let precipitationIntensity = Math.trunc((Number.isFinite(rawIntensity) ? rawIntensity : 0) * 1000000) / 1000000;
         const weatherCodeField = Weather.ConvertWeatherCodeField(rt.skycon);
         // 雷达距离保守假雨退回：仅轻度降水、本地雨强近零、雷达覆盖有效且最近降雨带
         // 距离足够远时按云量退回干态。距离阈值 10/20 km 与雨强阈值 0.03 为工程设计值。
         const nearestPrecip = rt.precipitation?.nearest;
         const nearestStatusOk = !nearestPrecip?.status || nearestPrecip.status === "ok";
-        const nearestDistance = Number(nearestPrecip?.distance);
+        const nearestDistance = toFiniteNum(nearestPrecip?.distance);
         const hasValidNearest = Boolean(nearestPrecip && typeof nearestPrecip === "object" && nearestStatusOk && Number.isFinite(nearestDistance));
         const isLightPrecipSkycon = rt.skycon === "LIGHT_RAIN" || rt.skycon === "LIGHT_SNOW";
-        const dryGateMinDist = rt.skycon === "LIGHT_SNOW" && Number.isFinite(Number(rt.temperature)) && Number(rt.temperature) <= 0.5 ? 20 : 10;
+        const dryGateMinDist = rt.skycon === "LIGHT_SNOW" && toFiniteNum(rt.temperature) <= 0.5 ? 20 : 10;
         let dryGateDowngraded = false;
         if (isLightPrecipSkycon && precipitationIntensity < 0.03 && hasValidNearest && nearestDistance >= dryGateMinDist) {
-            const rawCloud = Number(rt.cloudrate);
+            const rawCloud = toFiniteNum(rt.cloudrate);
             const fallbackCondition = !Number.isFinite(rawCloud) || rawCloud > 0.8 ? "CLOUDY" : rawCloud > 0.2 ? "PARTLY_CLOUDY" : "CLEAR";
             weatherCodeField.conditionCode = fallbackCondition;
             precipitationIntensity = 0;
@@ -1491,7 +1565,7 @@ export default class ColorfulClouds {
         if (weatherCodeField.conditionCode && !NO_RAIN_REALTIME.has(weatherCodeField.conditionCode)) {
             precipitationPhase = ForecastNextHour.NormalizePrecipitationType(weatherCodeField.conditionCode);
         } else {
-            const phaseTemp = Number(rt.temperature);
+            const phaseTemp = toFiniteNum(rt.temperature);
             precipitationPhase = Number.isFinite(phaseTemp) && phaseTemp <= 0.5 ? "SNOW" : Number.isFinite(phaseTemp) && phaseTemp <= 2.5 ? "SLEET" : "RAIN";
         }
         const perceivedIntensity = ForecastNextHour.ConvertPrecipitationIntensity(precipitationIntensity, "caiyun_mmph", precipitationPhase);
@@ -1499,7 +1573,7 @@ export default class ColorfulClouds {
         // 按干球温度补 conditionCode，避免带雨量却显示多云（单独刷新 currentWeather 无 sync 兜底）。
         // NO_RAIN_REALTIME 集合仅含 ConvertWeatherCode 实际产出的无雨枚举（MOSTLY_CLOUDY/BREEZY 非产出值，不列）。
         if ((!weatherCodeField.conditionCode || NO_RAIN_REALTIME.has(weatherCodeField.conditionCode)) && perceivedIntensity >= 0.1) {
-            const temp = Number(rt.temperature);
+            const temp = toFiniteNum(rt.temperature);
             if (Number.isFinite(temp) && temp <= 0.5) {
                 weatherCodeField.conditionCode = perceivedIntensity > 2 ? "HEAVY_SNOW" : perceivedIntensity > 1 ? "SNOW" : "FLURRIES";
             } else if (Number.isFinite(temp) && temp <= 2.5) {
@@ -1531,7 +1605,7 @@ export default class ColorfulClouds {
         return {
             // 降水期收紧实况有效期至 120 秒（工程设计值），缓解客户端实况滞后；无降水维持 300 秒。
             metadata: this.#Metadata(realtime.server_time ?? realtime.result.server_time, realtime.location, false, precipitationIntensity >= 0.08 || perceivedIntensity >= 0.1 ? 2 * 60 : 5 * 60),
-            cloudCover: scaleFinite(rt.cloudrate, 100, true),
+            cloudCover: scaleFinite(toFiniteNum(rt.cloudrate), 100, true),
             ...weatherCodeField,
             humidity: scaleFinite(rt.humidity, 100, true),
             // uvIndex: Weather.ConvertDSWRF(body?.result?.realtime?.dswrf), // ConvertDSWRF 转换不准确

@@ -44,7 +44,22 @@
  * Hono Worker 运行时适配器。
  * Hono worker runtime adapter.
  */
-const REQUEST_HEADER_BLACKLIST = new Set(["connection", "content-length", "host", "x-forwarded-proto", "x-real-ip", "x-proxy-auth"]);
+const REQUEST_HEADER_BLACKLIST = new Set(["connection", "content-length", "host", "keep-alive", "proxy-connection", "te", "trailer", "via", "forwarded", "cdn-loop", "x-forwarded-for", "x-forwarded-proto", "x-real-ip", "x-proxy-auth"]);
+const ALLOWED_UPSTREAM_HOSTS = new Set(["weatherkit.apple.com"]);
+// Accept-Encoding 中显式 gzip;q=0 表示拒绝 gzip，不得仅凭子串匹配启用压缩。
+const acceptsGzip = header => {
+    let wildcard;
+    for (const part of String(header ?? "").split(",")) {
+        const [token, ...params] = part.trim().toLowerCase().split(";").map(value => value.trim());
+        if (!token) continue;
+        const qParam = params.find(param => param.startsWith("q="));
+        const q = qParam ? Number(qParam.slice(2)) : 1;
+        const accepted = Number.isFinite(q) && q > 0;
+        if (token === "gzip") return accepted;
+        if (token === "*") wildcard = accepted;
+    }
+    return wildcard === true;
+};
 const RESPONSE_HEADER_SKIP = new Set(["content-encoding", "content-length", "transfer-encoding"]);
 const TEXT_ENCODER = new TextEncoder();
 
@@ -73,8 +88,16 @@ export default class HonoWorkerAdapter {
             default:
             case url.hostname.endsWith(".pages.dev"):
             case url.hostname.endsWith(".workers.dev"): {
+                // 自定义域名 / Pages / Workers 入口直接访问 /api/* 时回源苹果，
+                // 不得把首段 "api" 当主机名；回退路径仅允许白名单上游，防开放代理。
+                if (url.pathname.startsWith("/api/")) {
+                    url.protocol = "https:";
+                    url.hostname = "weatherkit.apple.com";
+                    url.port = "";
+                    break;
+                }
                 const [host, ...path] = `${restPath}`.split("/");
-                if (!host) break;
+                if (!ALLOWED_UPSTREAM_HOSTS.has(host)) break;
                 url.protocol = "https:";
                 url.hostname = host;
                 url.port = "";
@@ -93,7 +116,7 @@ export default class HonoWorkerAdapter {
      */
     static normalizeRequestHeaders(headers = {}) {
         return Object.entries(headers).reduce((normalizedHeaders, [key, value]) => {
-            if (value === undefined) return normalizedHeaders;
+            if (value == null) return normalizedHeaders;
             const normalizedKey = key.toLowerCase();
             if (normalizedKey.startsWith("cf-") || REQUEST_HEADER_BLACKLIST.has(normalizedKey)) return normalizedHeaders;
             normalizedHeaders[key] = value;
@@ -156,9 +179,10 @@ export default class HonoWorkerAdapter {
         // 101/204/205/304 为 null-body 状态，HEAD 亦不得带 body：传非 null body（含空 Uint8Array/空字符串）
         // 会触发 Workers 规范 TypeError 并返回 500，统一置 null 且跳过 gzip。
         const isNullBodyStatus = status === 101 || status === 204 || status === 205 || status === 304;
-        const body = isNullBodyStatus || c.req?.method === "HEAD" ? null : ($response.body ?? $response.bodyBytes ?? null);
+        const validBodyBytes = ($response.bodyBytes instanceof ArrayBuffer || ArrayBuffer.isView($response.bodyBytes)) && $response.bodyBytes.byteLength > 0 ? $response.bodyBytes : undefined;
+        const body = isNullBodyStatus || c.req?.method === "HEAD" ? null : (validBodyBytes ?? $response.body ?? $response.bodyBytes ?? null);
         const acceptEncoding = c.req?.header?.("accept-encoding") || "";
-        if (body && typeof CompressionStream === "function" && /\bgzip\b/i.test(acceptEncoding)) {
+        if (body && typeof CompressionStream === "function" && acceptsGzip(acceptEncoding)) {
             const rawBytes =
                 body instanceof Uint8Array
                     ? body
@@ -171,8 +195,8 @@ export default class HonoWorkerAdapter {
                 const respHeaders = new Headers();
                 for (const [key, value] of Object.entries(headers)) {
                     if (Array.isArray(value)) {
-                        for (const entry of value) respHeaders.append(key, entry.toString());
-                    } else if (value !== undefined) {
+                        for (const entry of value) if (entry != null) respHeaders.append(key, entry.toString());
+                    } else if (value != null) {
                         respHeaders.set(key, value.toString());
                     }
                 }
@@ -192,10 +216,10 @@ export default class HonoWorkerAdapter {
         }
         for (const [key, value] of Object.entries(headers)) {
             if (Array.isArray(value)) {
-                for (const entry of value) c.header(key, entry.toString(), { append: true });
+                for (const entry of value) if (entry != null) c.header(key, entry.toString(), { append: true });
                 continue;
             }
-            if (value !== undefined) c.header(key, value.toString());
+            if (value != null) c.header(key, value.toString());
         }
         c.status(status);
         return c.body(body);

@@ -155,7 +155,7 @@ test("EAQI's unsupported CO sub-index does not roll back the whole AQ product", 
     assert.match(body.airQuality.scale, /^EU\.EAQI/);
     const co = body.airQuality.pollutants.find(pollutant => pollutant.pollutantType === "CO");
     assert.equal(co.amount, 600, "existing provider-unit correction still applies");
-    assert.equal(co.index, -1, "internal sub-index sentinel passes through without special handling");
+    assert.equal(co.index, undefined, "unsupported CO carries no internal sub-index on the output pollutant");
 });
 
 test("unserializable provider graphs preserve the original product", async t => {

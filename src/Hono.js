@@ -18,7 +18,7 @@ export default new Hono()
         let waitUntil;
         try {
             const ctx = c.executionCtx;
-            if (typeof ctx?.waitUntil === "function") waitUntil = p => ctx.waitUntil(p);
+            if (typeof ctx?.waitUntil === "function") waitUntil = p => ctx.waitUntil(Promise.resolve(p).catch(error => console.warn("waitUntil error:", error)));
         } catch {}
         if (waitUntil) $request._waitUntil = waitUntil;
         let $response;
@@ -58,8 +58,15 @@ export default new Hono()
                             const needWeather = weatherColorfulClouds && (ds.has("forecastHourly") || ds.has("forecastDaily"));
                             const needRealtime = (weatherColorfulClouds && ds.has("currentWeather")) || (airQualityColorfulClouds && ds.has("airQuality"));
                             const needMinutely = nextHourColorfulClouds && ds.has("forecastNextHour");
-                            if (needWeather || needRealtime || needMinutely) {
+                            const comparisonProvider = Settings?.AirQuality?.Comparison?.Yesterday?.IndexProvider;
+                            const usesColorfulCloudsComparison =
+                                !comparisonProvider ||
+                                comparisonProvider === "ColorfulCloudsCN" ||
+                                comparisonProvider === "ColorfulCloudsUS";
+                            const needYesterdayAQ = ds.has("airQuality") && usesColorfulCloudsComparison;
+                            if (needWeather || needRealtime || needMinutely || needYesterdayAQ) {
                                 const cc = new ColorfulClouds(params, token, waitUntil);
+                                const prefetchPromises = [];
                                 if (needWeather) {
                                     let begin;
                                     const rawDailyStart = reqUrl.searchParams.get("dailyStart");
@@ -74,30 +81,29 @@ export default new Hono()
                                             begin = (Math.floor((Date.now() + 8 * 3600 * 1000) / 86400000) + dayOffset) * 86400 - 8 * 3600;
                                         }
                                     }
-                                    cc.prefetchWeather({
+                                    prefetchPromises.push(cc.prefetchWeather({
                                         begin,
                                         needRealtime,
                                         needMinutely,
                                         needHourly: ds.has("forecastHourly"),
                                         needDaily: ds.has("forecastDaily"),
-                                    });
+                                    }));
                                 } else {
-                                    if (needRealtime) cc.prefetchRealTime();
-                                    if (needMinutely) cc.prefetchMinutely();
+                                    if (needRealtime) prefetchPromises.push(cc.prefetchRealTime());
+                                    if (needMinutely) prefetchPromises.push(cc.prefetchMinutely());
                                 }
-                                const comparisonProvider = Settings?.AirQuality?.Comparison?.Yesterday?.IndexProvider;
-                                const usesColorfulCloudsComparison =
-                                    !comparisonProvider ||
-                                    comparisonProvider === "ColorfulCloudsCN" ||
-                                    comparisonProvider === "ColorfulCloudsUS";
-                                if (ds.has("airQuality") && usesColorfulCloudsComparison) {
-                                    cc.prefetchYesterdayAirQuality();
+                                if (needYesterdayAQ) {
+                                    prefetchPromises.push(cc.prefetchYesterdayAirQuality());
                                 }
+                                // 预取 Promise 注册 waitUntil，避免提前退出时被取消而影响并发复用。
+                                if (waitUntil) for (const promise of prefetchPromises) waitUntil(promise);
                                 $request._prefetchedColorfulClouds = cc;
                             }
                         }
                     }
-                } catch {}
+                } catch (error) {
+                    console.warn("prefetch setup error:", error);
+                }
                 if (passthrough) return passthrough;
                 $response = await fetch($request);
                 $response = await Response($request, $response);

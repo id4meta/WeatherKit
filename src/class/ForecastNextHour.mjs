@@ -203,17 +203,19 @@ export default class ForecastNextHour {
         // 描述未指明降水类型（如仅含“降水”、或无描述）时，若分钟数组里存在
         // 有效非零降水，不得回退为 CLEAR，否则 summary 会写 CLEAR、卡片被隐藏；
         // 相态同样依次继承实况 skycon、按气温兜底，最后回退 RAIN。
-        if (precipitationType === "CLEAR" && minutes.some(minute => minute.precipitationIntensity > 0)) {
+        if (precipitationType === "CLEAR" && minutes.some(minute => Number.isFinite(minute?.precipitationIntensity) && minute.precipitationIntensity > 0)) {
             precipitationType =
                 ForecastNextHour.#SkyconPrecipitationType(context?.skycon) ?? ForecastNextHour.#TemperaturePrecipitationType(context?.temperature) ?? "RAIN";
         }
         // refer: https://docs.caiyunapp.com/weather-api/v2/v2.6/tables/precip.html
 
-        minutes = minutes.map((minute, i) => {
+        minutes = minutes.map((rawMinute, i) => {
+            const minute = rawMinute ?? {};
             // 单分钟相态（和风 minutely.type）优先于整段判定；无则用三级判定结果。
             const minutePhase = minute.precipitationType ? ForecastNextHour.NormalizePrecipitationType(minute.precipitationType) : precipitationType;
             // 根据precipitationIntensity与相态来猜测生成perceivedPrecipitationIntensity
-            minute.precipitationIntensity = Math.trunc(minute.precipitationIntensity * 1000000) / 1000000;
+            minute.precipitationIntensity = Number.isFinite(minute.precipitationIntensity) ? Math.trunc(minute.precipitationIntensity * 1000000) / 1000000 : 0;
+            if (!Number.isFinite(minute.precipitationChance)) minute.precipitationChance = 0;
             minute.perceivedPrecipitationIntensity = ForecastNextHour.ConvertPrecipitationIntensity(minute.precipitationIntensity, units, minutePhase);
             // 然后根据perceivedPrecipitationIntensity和precipitationChance来猜测生成condition和summaryCondition
             if (minute.perceivedPrecipitationIntensity > 2) {
@@ -303,6 +305,7 @@ export default class ForecastNextHour {
 
         // 连续降水段内部 3 点轻度加权平滑（[0.25, 0.5, 0.25]，不改变起止边界）；
         // 平滑结果跨越 condition 分档（>2 / >1 / >=0.1）时保留原值，不削平中大雨峰值。
+        for (const minute of minutes) if (!Number.isFinite(minute?.perceivedPrecipitationIntensity)) minute.perceivedPrecipitationIntensity = 0;
         const band = value => (value > 2 ? 3 : value > 1 ? 2 : value >= 0.1 ? 1 : 0);
         const smoothed = minutes.map(m => m.perceivedPrecipitationIntensity);
         for (let i = 1; i < minutes.length - 1; i++) {
@@ -335,11 +338,12 @@ export default class ForecastNextHour {
         }
         const isDebug = Console.logLevel === "DEBUG" || Console.logLevel === "ALL";
         const formatCondition = cond => (version === "v3" ? [cond] : cond);
+        const finiteOrZero = value => (Number.isFinite(value) ? value : 0);
         let Summary = {
             condition: formatCondition(minutes[0].summaryCondition),
             startTime: minutes[0].startTime,
-            precipitationChance: minutes[0].precipitationChance,
-            precipitationIntensity: minutes[0].precipitationIntensity,
+            precipitationChance: finiteOrZero(minutes[0].precipitationChance),
+            precipitationIntensity: finiteOrZero(minutes[0].precipitationIntensity),
             maxCondition: minutes[0].condition,
             clear: minutes[0].clear,
         };
@@ -354,15 +358,15 @@ export default class ForecastNextHour {
                 Summary = {
                     condition: formatCondition(minute.summaryCondition),
                     startTime: minute.startTime,
-                    precipitationChance: minute.precipitationChance,
-                    precipitationIntensity: minute.precipitationIntensity,
+                    precipitationChance: finiteOrZero(minute.precipitationChance),
+                    precipitationIntensity: finiteOrZero(minute.precipitationIntensity),
                     maxCondition: minute.condition,
                     clear: minute.clear,
                 };
             } else {
-                Summary.precipitationChance = Math.max(Summary.precipitationChance, minute.precipitationChance);
-                Summary.precipitationIntensity = Math.max(Summary.precipitationIntensity, minute.precipitationIntensity);
-                if (Summary.precipitationIntensity === minute.precipitationIntensity) Summary.maxCondition = minute.condition;
+                Summary.precipitationChance = Math.max(Summary.precipitationChance, finiteOrZero(minute.precipitationChance));
+                Summary.precipitationIntensity = Math.max(Summary.precipitationIntensity, finiteOrZero(minute.precipitationIntensity));
+                if (Summary.precipitationIntensity === finiteOrZero(minute.precipitationIntensity)) Summary.maxCondition = minute.condition;
             }
         }
         if (version === "v3") {
@@ -386,21 +390,29 @@ export default class ForecastNextHour {
             return Conditions;
         }
 
-        // Summary() emits alternating clear/precipitation runs. Preserve the
-        // previous empty result for unsupported direct callers that violate it.
-        for (let i = 1; i < summaries.length; i++) {
-            if (summaries[i - 1].clear === summaries[i].clear) {
-                Console.warn("Condition", `Adjacent summaries have the same clear state at indexes ${i - 1} and ${i}`);
-                if (Console.logLevel === "DEBUG" || Console.logLevel === "ALL") Console.debug(`Conditions: ${JSON.stringify(Conditions, null, 2)}`);
-                Console.info("✅ Condition");
-                return Conditions;
+        // 相邻同 clear 段（多相态降水 RAIN→SLEET→SNOW）先合并再生成，
+        // 避免整张逐分钟卡片因段序不交替而消失；合并保留首段起点与
+        // 强度最大段的 maxCondition，终点取末段。
+        const mergedSummaries = [];
+        for (const summary of summaries) {
+            const last = mergedSummaries.at(-1);
+            if (!last || last.clear !== summary.clear) {
+                mergedSummaries.push({ ...summary });
+                continue;
             }
+            if (Number.isFinite(summary.precipitationIntensity) && (!Number.isFinite(last.precipitationIntensity) || summary.precipitationIntensity > last.precipitationIntensity)) {
+                last.maxCondition = summary.maxCondition;
+                last.precipitationIntensity = summary.precipitationIntensity;
+            }
+            if (Number.isFinite(summary.precipitationChance)) last.precipitationChance = Math.max(Number.isFinite(last.precipitationChance) ? last.precipitationChance : 0, summary.precipitationChance);
+            if (summary.endTime !== undefined) last.endTime = summary.endTime;
+            else delete last.endTime;
         }
 
-        for (let i = 0; i < summaries.length; i++) {
-            const current = summaries[i];
-            const next = summaries[i + 1];
-            const afterNext = summaries[i + 2];
+        for (let i = 0; i < mergedSummaries.length; i++) {
+            const current = mergedSummaries[i];
+            const next = mergedSummaries[i + 1];
+            const afterNext = mergedSummaries[i + 2];
 
             if (current.clear) {
                 if (!next) {

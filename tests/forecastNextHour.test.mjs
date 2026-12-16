@@ -250,9 +250,11 @@ test("Minute to Summary to Condition retains six intermittent rain segments", ()
     assert.equal(conditions.length, summaries.length);
 });
 
-test("Condition preserves empty output for missing or unsupported non-alternating summaries", () => {
+test("Condition preserves empty output for missing summaries and merges adjacent same-clear segments", () => {
     assert.deepEqual(ForecastNextHour.Condition([]), []);
-    assert.deepEqual(ForecastNextHour.Condition(makeSummaries("RRC")), []);
+    const merged = ForecastNextHour.Condition(makeSummaries("RRC"));
+    assert.equal(merged.length, 2);
+    assert.deepEqual(merged.map(condition => condition.forecastToken), ["STOP", "CLEAR"]);
 });
 
 function makeSummaries(pattern) {
