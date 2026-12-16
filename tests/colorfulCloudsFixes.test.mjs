@@ -241,7 +241,7 @@ test("#DateISOString 兼容毫秒 pubtimestamp（经 v2 WeatherAlert）", async 
 
 // ---------- P0-5(3) 时间戳 |0 改 Math.trunc ----------
 
-test("ForecastHourly 无效 datetime 的 forecastStart 为 NaN 而非 1970 年的 0", async () => {
+test("ForecastHourly 无效 datetime 的小时被过滤且标记不可用", async () => {
     const body = {
         status: "ok",
         server_time: BASE_TIME,
@@ -262,5 +262,6 @@ test("ForecastHourly 无效 datetime 的 forecastStart 为 NaN 而非 1970 年�
         },
     };
     const result = await withFetch(body, () => makeColorfulClouds().ForecastHourly(1));
-    assert.ok(Number.isNaN(result.hours[0].forecastStart));
+    assert.equal(result.hours.length, 0);
+    assert.equal(result.metadata.temporarilyUnavailable, true);
 });

@@ -1,4 +1,3 @@
-import { fetch } from "@nsnanocat/util";
 import { Hono } from "hono/tiny";
 import HonoWorkerAdapter from "./class/HonoWorkerAdapter.mjs";
 import { Request } from "./process/Request.mjs";
@@ -7,18 +6,76 @@ import ColorfulClouds from "./class/ColorfulClouds.mjs";
 import database from "./function/database.mjs";
 import parseWeatherKitURL from "./function/parseWeatherKitURL.mjs";
 import setENV from "./function/setENV.mjs";
+import { resolveCredentials } from "./function/credentials.mjs";
+import { sanitizeErrorMessage } from "./function/sanitizeLog.mjs";
+import { checkAccess } from "./runtime/authMiddleware.mjs";
+
+// Apple 上游原生 fetch + AbortController 超时：CN 分支总超时 4000 ms（工程设计值，
+// 与注入预算 5200 ms 对齐）；二进制 FlatBuffer 只保留 bodyBytes，不做 UTF-8 解码。
+async function fetchUpstreamWithTimeout($request, timeoutMs = 4000) {
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    const timeoutId = controller ? setTimeout(() => { try { controller.abort(); } catch {} }, timeoutMs) : undefined;
+    try {
+        const init = { method: $request.method, headers: $request.headers };
+        if (controller) init.signal = controller.signal;
+        if ($request.body !== undefined && $request.method !== "GET" && $request.method !== "HEAD") init.body = $request.body;
+        const response = await globalThis.fetch($request.url, init);
+        const headers = {};
+        try {
+            for (const [key, value] of response.headers?.entries?.() ?? []) headers[key] = value;
+        } catch {}
+        if (typeof response.headers?.get === "function") {
+            const contentType = response.headers.get("content-type");
+            if (contentType && !headers["content-type"]) headers["Content-Type"] = contentType;
+        }
+        const contentType = String(headers["content-type"] ?? headers["Content-Type"] ?? "").split(";")[0].trim().toLowerCase();
+        const result = { status: response.status, statusCode: response.status, ok: response.ok, headers };
+        if (contentType === "application/json" || contentType === "text/json" || contentType.startsWith("text/")) {
+            result.body = await response.text();
+        } else {
+            result.bodyBytes = await response.arrayBuffer();
+        }
+        return result;
+    } finally {
+        if (timeoutId !== undefined) clearTimeout(timeoutId);
+    }
+}
+
+// 非 CN 透传仅设响应头超时（8000 ms，工程设计值）：拿到响应头即清定时器，
+// 不截断流式响应体，保留零拷贝透传与原生 304。
+function fetchPassthroughWithHeaderTimeout(url, init, timeoutMs = 8000) {
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    if (!controller) return globalThis.fetch(url, init);
+    const timeoutId = setTimeout(() => { try { controller.abort(); } catch {} }, timeoutMs);
+    return globalThis.fetch(url, { ...init, signal: controller.signal }).finally(() => clearTimeout(timeoutId));
+}
 /***************** Processing *****************/
 
 export default new Hono()
+    .use("*", async (c, next) => {
+        // 与 Pages 中间件共用访问控制，Workers/Vercel 形态入口不裸奔；根路径健康检查放行。
+        const url = new URL(c.req.url);
+        if (url.pathname === "/") return next();
+        const blocked = await checkAccess({ url, method: c.req.method, headers: c.req.raw?.headers ?? c.req, env: c.env });
+        if (blocked) return blocked;
+        return next();
+    })
     .get("/", c => c.text("OK"))
     .all("/:rest{.*}", async c => {
-        let $request = await HonoWorkerAdapter.buildRequest(c.req);
+        let $request;
+        try {
+            $request = await HonoWorkerAdapter.buildRequest(c.req);
+        } catch (error) {
+            if (error?.status === 403) return c.text("Forbidden", 403);
+            throw error;
+        }
         $request = HonoWorkerAdapter.buildArgument($request);
+        $request._runtimeEnv = c.env;
         $request._startedAt = Date.now();
         let waitUntil;
         try {
             const ctx = c.executionCtx;
-            if (typeof ctx?.waitUntil === "function") waitUntil = p => ctx.waitUntil(Promise.resolve(p).catch(error => console.warn("waitUntil error:", error)));
+            if (typeof ctx?.waitUntil === "function") waitUntil = p => ctx.waitUntil(Promise.resolve(p).catch(error => console.warn("waitUntil error:", sanitizeErrorMessage(error))));
         } catch {}
         if (waitUntil) $request._waitUntil = waitUntil;
         let $response;
@@ -41,10 +98,10 @@ export default new Hono()
                         if (country !== "CN" && reqUrl.hostname === "weatherkit.apple.com") {
                             const upstreamInit = { method: $request.method, headers: $request.headers };
                             if ($request.body !== undefined && $request.method !== "GET" && $request.method !== "HEAD") upstreamInit.body = $request.body;
-                            passthrough = globalThis.fetch($request.url, upstreamInit);
+                            passthrough = fetchPassthroughWithHeaderTimeout($request.url, upstreamInit);
                         } else if (country === "CN") {
                             const { Settings } = wkContext?.env ?? setENV("iRingo", "WeatherKit", database, $request?._argument);
-                            const token = Settings?.API?.ColorfulClouds?.Token || "Y2FpeXVuX25vdGlmeQ==";
+                            const token = resolveCredentials(Settings, $request?._runtimeEnv).caiyunToken;
                             // 预热前按 Settings.DataSets 过滤请求数据集，并按各产品实际注入条件分流：
                             // 实况/逐日/逐小时需 Weather.Provider 为彩云且 Weather.Replace 含 CN，
                             // 逐分钟需 NextHour.Provider 为彩云，空气质量需污染物或指数供应商为彩云。
@@ -102,10 +159,10 @@ export default new Hono()
                         }
                     }
                 } catch (error) {
-                    console.warn("prefetch setup error:", error);
+                    console.warn("prefetch setup error:", sanitizeErrorMessage(error));
                 }
                 if (passthrough) return passthrough;
-                $response = await fetch($request);
+                $response = await fetchUpstreamWithTimeout($request);
                 $response = await Response($request, $response);
                 break;
             }
@@ -117,6 +174,6 @@ export default new Hono()
         return HonoWorkerAdapter.writeResponse(c, $response);
     })
     .onError((e, c) => {
-        console.error(e);
+        console.error(sanitizeErrorMessage(e));
         return c.text("Internal Server Error", 500);
     });

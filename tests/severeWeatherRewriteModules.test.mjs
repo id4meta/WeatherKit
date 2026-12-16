@@ -83,7 +83,7 @@ test("WeatherAlerts hooks accept QWeather location and API coordinate ids after 
 
 test("Egern keeps the API hook without QWeather page redirects", async () => {
     const content = await readFile(new URL("iRingo.WeatherKit.Rewrite.yaml", modulesDirectory), "utf8");
-    assert.match(content, /match: \^https\?:\\\/\\\/weatherkit\\\.apple\\\.com\\\/api\\\/v1\\\/weatherAlerts\\\?\([\s\S]*?location: https:\/\/\{\{\{endpoint\}\}\}\/api\/v1\/weatherAlerts\?\$1\nmitm:/);
+    assert.match(content, /match: \^https\?:\\\/\\\/weatherkit\\\.apple\\\.com\\\/api\\\/v1\\\/weatherAlerts\\\?\([\s\S]*?location: https:\/\/\{\{\{endpoint\}\}\}\/api\/v1\/weatherAlerts\?\$1\n  status_code: 307\nmitm:/);
 });
 
 test("script module templates hook Apple weatherAlerts without QWeather page redirects", async () => {

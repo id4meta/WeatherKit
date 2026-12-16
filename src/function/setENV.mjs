@@ -73,7 +73,29 @@ const buildMemoizedReturn = cached => {
     return { Settings: cloneFallback(cached.Settings), Caches: {}, Configs: cloneFallback(cached.Configs) };
 };
 
+// 云端入口传入的 $argument 来自不可信客户端查询参数/请求头：拒绝其覆盖 API.*
+// 凭据与 Host（Surge 本地插件形态走 globalThis.$argument，不受此限）。
+const sanitizeCloudArgument = argument => {
+    if (typeof argument === "string") {
+        return argument
+            .split("&")
+            .filter(part => {
+                const key = part.split("=")[0];
+                return key !== "API" && !key.startsWith("API.") && !key.startsWith("API[");
+            })
+            .join("&");
+    }
+    if (argument && typeof argument === "object") {
+        if (!Object.hasOwn(argument, "API")) return argument;
+        const copy = { ...argument };
+        delete copy.API;
+        return copy;
+    }
+    return argument;
+};
+
 export default function setENV(name, platforms, database, argumentOverride = undefined) {
+    if (argumentOverride !== undefined) argumentOverride = sanitizeCloudArgument(argumentOverride);
     Console.info("☑️ Set Environment Variables");
     const platformsKey = Array.isArray(platforms) ? platforms.join(",") : String(platforms);
     const effectiveArgument = argumentOverride !== undefined ? argumentOverride : globalThis.$argument;
@@ -94,7 +116,15 @@ export default function setENV(name, platforms, database, argumentOverride = und
     if (shouldSwapArgument) globalThis.$argument = argumentOverride;
     let env;
     try {
-        env = getStorage(name, platforms, database);
+        // 传入深拷贝，避免 getStorage 合并覆盖时改写模块级共享 database 默认值跨请求污染。
+        // structuredClone 维持既有口径；克隆失败时回退递归深拷贝。
+        let databaseCopy;
+        try {
+            databaseCopy = typeof structuredClone === "function" ? structuredClone(database) : cloneFallback(database);
+        } catch {
+            databaseCopy = cloneFallback(database);
+        }
+        env = getStorage(name, platforms, databaseCopy);
     } finally {
         if (shouldSwapArgument) globalThis.$argument = prevArgument;
     }

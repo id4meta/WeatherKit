@@ -955,7 +955,7 @@ test("Pages returns an empty Apple-compatible array for native WeatherAlert iden
 
     try {
         const response = await onRequest({
-            request: new Request("https://weatherkit.pages.dev/api/v1/weatherAlerts?lang=zh-CN&ids=35889ee6-fa82-5f9f-8e49-fad78c4f383a"),
+            request: new Request("https://weatherkit.pages.dev/api/v1/weatherAlerts?lang=zh-CN&ids=35889ee6-fa82-5f9f-8e49-fad78c4f383a", { headers: { "user-agent": "Weather/1.0 CFNetwork/1568" } }),
             env: {},
         });
         assert.equal(response.status, 200);

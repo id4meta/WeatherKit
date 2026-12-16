@@ -21,7 +21,11 @@ const ALERT_EVENT_CANONICAL_PATTERNS = [
     ["sandstorm", /沙尘暴|扬沙|浮尘|sandstorm|duststorm/],
     ["forest_fire", /森林火险|森林草原火险|火险|forestfire|wildfire|firedanger/],
     ["drought", /干旱|drought/],
-    ["geological", /地质灾害|山洪|泥石流|滑坡|geological|landslide|flashflood/],
+    ["flash_flood", /山洪|flashflood/],
+    ["geological", /地质灾害|泥石流|滑坡|geological|landslide/],
+    ["low_temperature", /低温|lowtemperature/],
+    ["severe_convection", /强对流|severeconvection/],
+    ["dry_hot_wind", /干热风|dryhotwind/],
 ];
 
 /**
@@ -130,17 +134,32 @@ export default class WeatherAlerts {
         // PERF-8：来源侧匹配文本只预规范化一次，Apple 侧每条只规范化一次，
         // 评分语义（字段、权重、eventScore 门槛）与逐对规范化完全一致。
         const normalizedSourceAlerts = from.map(sourceAlert => WeatherAlerts.#NormalizeAlertMatchFields(sourceAlert));
+        const normalizedAppleAlerts = to.map(appleAlert => WeatherAlerts.#NormalizeAlertMatchFields(appleAlert));
+        // 全局最优分配：全对计算分数后按总分降序 1 对 1 指派，避免贪心顺序错配
+        // （同灾种多级预警时先到者抢走更匹配的来源）。
+        const pairs = [];
+        for (let appleAlertIndex = 0; appleAlertIndex < to.length; appleAlertIndex++) {
+            for (let sourceAlertIndex = 0; sourceAlertIndex < from.length; sourceAlertIndex++) {
+                const { eventScore, totalScore } = WeatherAlerts.#ScoreSourceAlertBreakdown(normalizedAppleAlerts[appleAlertIndex], normalizedSourceAlerts[sourceAlertIndex]);
+                if (eventScore >= 30) pairs.push({ appleAlertIndex, sourceAlertIndex, totalScore });
+            }
+        }
+        pairs.sort((a, b) => b.totalScore - a.totalScore || a.appleAlertIndex - b.appleAlertIndex || a.sourceAlertIndex - b.sourceAlertIndex);
+        const assignment = new Map();
         const usedSourceAlertIndexes = new Set();
+        for (const pair of pairs) {
+            if (assignment.has(pair.appleAlertIndex) || usedSourceAlertIndexes.has(pair.sourceAlertIndex)) continue;
+            assignment.set(pair.appleAlertIndex, pair.sourceAlertIndex);
+            usedSourceAlertIndexes.add(pair.sourceAlertIndex);
+        }
         for (let appleAlertIndex = 0; appleAlertIndex < to.length; appleAlertIndex++) {
             const appleAlert = to[appleAlertIndex];
-            const normalizedAppleAlert = WeatherAlerts.#NormalizeAlertMatchFields(appleAlert);
-            const sourceAlertIndex = WeatherAlerts.#FindSourceAlert(normalizedAppleAlert, normalizedSourceAlerts, usedSourceAlertIndexes);
-            WeatherAlerts.#LogMergeAlertMatch(appleAlert, from, normalizedAppleAlert, normalizedSourceAlerts, usedSourceAlertIndexes, appleAlertIndex, sourceAlertIndex);
+            const sourceAlertIndex = assignment.get(appleAlertIndex) ?? -1;
+            WeatherAlerts.#LogMergeAlertMatch(appleAlert, from, normalizedAppleAlerts[appleAlertIndex], normalizedSourceAlerts, new Set([...usedSourceAlertIndexes].filter(index => index !== sourceAlertIndex)), appleAlertIndex, sourceAlertIndex);
             if (!appleAlert || sourceAlertIndex < 0 || !from[sourceAlertIndex]) {
                 WeatherAlerts.#LogMergeAlertSkip(appleAlertIndex);
                 continue;
             }
-            usedSourceAlertIndexes.add(sourceAlertIndex);
             WeatherAlerts.#FillAlert(appleAlert, from[sourceAlertIndex], appleAlertIndex, sourceAlertIndex);
         }
 
@@ -149,7 +168,7 @@ export default class WeatherAlerts {
 
     static #IsPlaceholderExpireTime(value) {
         if (value == null || value === "") return false;
-        if (typeof value === "number") return !Number.isFinite(value) || value >= 253402214400;
+        if (typeof value === "number") return !Number.isFinite(value) || value >= 253370764800;
         const text = String(value).trim();
         if (!text) return false;
         if (text.startsWith("9999-12-31") || text.startsWith("+010000") || text.startsWith("10000-")) return true;
@@ -186,7 +205,7 @@ export default class WeatherAlerts {
 
     static #ToUnixSeconds(value) {
         if (value == null || value === "") return undefined;
-        if (typeof value === "number") return value;
+        if (typeof value === "number") return Number.isFinite(value) ? value : undefined;
         const time = new Date(value).getTime();
         return Number.isNaN(time) ? undefined : Math.trunc(time / 1000);
     }
@@ -240,23 +259,6 @@ export default class WeatherAlerts {
             if (value && !responses.includes(value)) responses.push(value);
         }
         return responses;
-    }
-
-    // 地区分（areaId/areaName）只作同事件消歧，事件分不足 30 时不允许匹配，
-    // 避免同城多预警仅凭同地区交叉错配；无事件证据时宁可不补，也不按同索引强配。
-    static #FindSourceAlert(normalizedAppleAlert, normalizedSourceAlerts, usedSourceAlertIndexes) {
-        let bestIndex = -1;
-        let bestTotalScore = 0;
-        for (let index = 0; index < normalizedSourceAlerts.length; index++) {
-            if (usedSourceAlertIndexes.has(index)) continue;
-            const { eventScore, totalScore } = WeatherAlerts.#ScoreSourceAlertBreakdown(normalizedAppleAlert, normalizedSourceAlerts[index]);
-            if (eventScore < 30) continue;
-            if (totalScore > bestTotalScore) {
-                bestTotalScore = totalScore;
-                bestIndex = index;
-            }
-        }
-        return bestIndex;
     }
 
     static #IsDebug() {
@@ -358,14 +360,25 @@ export default class WeatherAlerts {
     static #ScoreSourceAlertBreakdown(apple, source) {
         let areaScore = 0;
         let eventScore = 0;
+        // 双方规范事件均明确且不同时直接拒绝，避免正文次生灾害词误匹配。
+        if (apple.canonicalEvent && source.canonicalEvent && apple.canonicalEvent !== source.canonicalEvent) {
+            return { areaScore: 0, eventScore: 0, totalScore: 0 };
+        }
+        // 子串匹配最小长度（工程设计值）：中文 >= 2，ASCII >= 4，防短串误命中。
+        const includesWithMinLength = (haystack, needle) => {
+            if (!haystack || !needle) return false;
+            const minLength = /^[\x00-\x7f]+$/.test(needle) ? 4 : 2;
+            return needle.length >= minLength && haystack.includes(needle);
+        };
 
         if (apple.areaId && source.areaId && apple.areaId === source.areaId) areaScore += 60;
         if (apple.areaName && source.areaName && apple.areaName === source.areaName) areaScore += 40;
         if (apple.token && source.token && apple.token === source.token) eventScore += 50;
         if (apple.description && source.eventName && apple.description === source.eventName) eventScore += 50;
         if (apple.description && source.phenomenon && apple.description === source.phenomenon) eventScore += 50;
-        if (apple.description && source.description && (source.description.includes(apple.description) || apple.description.includes(source.description))) eventScore += 40;
-        if (apple.description && source.message && source.message.includes(apple.description)) eventScore += 30;
+        if (includesWithMinLength(source.description, apple.description) || includesWithMinLength(apple.description, source.description)) eventScore += 40;
+        // 正文命中仅作平局决胜（+15，工程设计值），不可单独跨过 30 分事件门槛。
+        if (includesWithMinLength(source.message, apple.description)) eventScore += 15;
         if (
             apple.phenomenon &&
             source.phenomenon &&
@@ -385,7 +398,8 @@ export default class WeatherAlerts {
             .trim()
             .toLowerCase()
             .replace(/\s+/g, "")
-            .replace(/预警信号|预警|警报|报告/g, "");
+            .replace(/预警信号|预警|警报|报告/g, "")
+            .replace(/warning|advisory|watch|alert|signal/g, "");
     }
 
     static #WeatherAlertDebugSnapshot(alert, index) {

@@ -260,7 +260,7 @@ function yesterdayHourlyResponse() {
             location: [114.06, 22.54],
             hourly: {
                 status: "ok",
-                air_quality: { aqi: [{ value: { usa: 60, chn: 50 } }] },
+                air_quality: { aqi: [{ datetime: new Date(Math.floor((Date.now() - 864e5) / 3600000) * 3600000).toISOString(), value: { usa: 60, chn: 50 } }] },
             },
         },
     };

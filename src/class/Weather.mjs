@@ -27,12 +27,12 @@ export default class Weather {
      * @param {{ mutate?: boolean }} [options] - mutate 为 true（默认）时原地合并并返回 to；为 false 时不修改 to 并返回合并后的新数组
      * @returns {array} 合并后的气象数组
      */
-    // 只赋非 undefined 值：彩云缺失字段产出的 { key: undefined } 不得覆盖苹果原版有效值。
+    // 只赋有效值：第三方缺失字段产出的 undefined/null/NaN 不得覆盖苹果原版有效值。
     static #AssignDefined(target, source) {
         if (!source || typeof source !== "object") return target;
         for (const key of Object.keys(source)) {
             const value = source[key];
-            if (value !== undefined) target[key] = value;
+            if (value !== undefined && value !== null && !(typeof value === "number" && !Number.isFinite(value))) target[key] = value;
         }
         return target;
     }

@@ -46,8 +46,13 @@ export default function parseWeatherKitURL(url) {
             if (localeParts.length > 1 && /^[A-Z]{2}$/i.test(localeParts.at(-1))) localeCountry = localeParts.pop().toUpperCase();
             result.version = parameters?.version;
             result.language = localeParts.join("-") || undefined;
-            result.latitude = parameters?.latitude;
-            result.longitude = parameters?.longitude;
+            // 经纬度范围校验：超界/非有限坐标不写入 parameters，避免绕过围栏与撑爆缓存键。
+            const latitude = Number(parameters?.latitude);
+            const longitude = Number(parameters?.longitude);
+            if (parameters?.latitude !== undefined && Number.isFinite(latitude) && latitude >= -90 && latitude <= 90 && Number.isFinite(longitude) && longitude >= -180 && longitude <= 180) {
+                result.latitude = parameters.latitude;
+                result.longitude = parameters.longitude;
+            }
             result.country = url.searchParams.get("country")?.toUpperCase() || localeCountry;
             result.dataSets = url.searchParams.get("dataSets")?.split(",") || [];
             break;

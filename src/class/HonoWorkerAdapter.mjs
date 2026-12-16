@@ -72,6 +72,9 @@ export default class HonoWorkerAdapter {
      * @returns {URL} 重写后的 URL / Routed URL.
      */
     static routeRewrite(url, restPath = "") {
+        // 清除 userinfo，避免凭据随 URL 转发上游或进入日志。
+        url.username = "";
+        url.password = "";
         switch (true) {
             case url.hostname.startsWith("weatherkit."):
             case url.hostname.startsWith("dev.weatherkit."): {
@@ -97,13 +100,23 @@ export default class HonoWorkerAdapter {
                     break;
                 }
                 const [host, ...path] = `${restPath}`.split("/");
-                if (!ALLOWED_UPSTREAM_HOSTS.has(host)) break;
+                if (!ALLOWED_UPSTREAM_HOSTS.has(host)) {
+                    // 非白名单上游显式拒绝，严禁失败放行原 URL 造成自环请求。
+                    const error = new Error("Forbidden upstream host");
+                    error.status = 403;
+                    throw error;
+                }
                 url.protocol = "https:";
                 url.hostname = host;
                 url.port = "";
                 url.pathname = `/${path.join("/")}`;
                 break;
             }
+        }
+        if (!url.pathname.startsWith("/api/")) {
+            const error = new Error("Forbidden upstream path");
+            error.status = 403;
+            throw error;
         }
         return url;
     }

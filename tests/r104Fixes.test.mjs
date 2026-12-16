@@ -47,8 +47,11 @@ test("routeRewrite maps custom-domain /api paths to Apple and rejects non-allowl
     assert.equal(api.pathname, "/api/v3/weather/zh-CN/22.54/114.06");
     const custom = HonoWorkerAdapter.routeRewrite(new URL("https://weather.example.com/api/v2/weather/zh-CN/22.54/114.06"), "api/v2/weather/zh-CN/22.54/114.06");
     assert.equal(custom.hostname, "weatherkit.apple.com");
-    const evil = HonoWorkerAdapter.routeRewrite(new URL("https://my-wk.pages.dev/evil.com/steal"), "evil.com/steal");
-    assert.equal(evil.hostname, "my-wk.pages.dev", "non-allowlisted upstream host must not be forwarded");
+    assert.throws(
+        () => HonoWorkerAdapter.routeRewrite(new URL("https://my-wk.pages.dev/evil.com/steal"), "evil.com/steal"),
+        error => error.status === 403,
+        "non-allowlisted upstream host must be rejected, not self-looped",
+    );
     const prefixed = HonoWorkerAdapter.routeRewrite(new URL("https://my-wk.pages.dev/weatherkit.apple.com/api/v1/weatherAlerts"), "weatherkit.apple.com/api/v1/weatherAlerts");
     assert.equal(prefixed.toString(), "https://weatherkit.apple.com/api/v1/weatherAlerts");
 });

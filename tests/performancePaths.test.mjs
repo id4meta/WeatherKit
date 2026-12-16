@@ -102,7 +102,8 @@ test("CN weather request does not use native passthrough", async () => {
         assert.equal(res.status, 200);
         const appleCalls = calls.filter(c => c.url.includes("weatherkit.apple.com"));
         assert.equal(appleCalls.length, 1);
-        assert.equal(appleCalls[0].init.method, undefined, "CN must go through util fetch + Response, not native passthrough");
+        assert.equal(appleCalls[0].init.method, "GET", "CN must go through bounded native fetch + Response, not passthrough");
+        assert.ok(appleCalls[0].init.signal, "CN upstream fetch carries an abort signal");
     } finally {
         globalThis.fetch = originalFetch;
         globalThis.caches = originalCaches;

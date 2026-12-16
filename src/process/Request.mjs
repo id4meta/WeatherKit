@@ -1,4 +1,4 @@
-import { Lodash as _, Console, Storage } from "@nsnanocat/util";
+import { Console, Storage } from "@nsnanocat/util";
 import AirQualityScale from "../class/AirQualityScale.mjs";
 import ColorfulClouds from "../class/ColorfulClouds.mjs";
 import QWeather from "../class/QWeather.mjs";
@@ -6,6 +6,8 @@ import WeatherAlerts from "../class/WeatherAlerts.mjs";
 import database from "../function/database.mjs";
 import parseWeatherKitURL from "../function/parseWeatherKitURL.mjs";
 import setENV from "../function/setENV.mjs";
+import { resolveCredentials } from "../function/credentials.mjs";
+import { sanitizeErrorMessage } from "../function/sanitizeLog.mjs";
 import { resolveCountryForResponse } from "./Response.mjs";
 
 // /api/v1/airQualityScale/ 静态构建响应缓存：key `${language}:${scaleName}`。
@@ -46,7 +48,7 @@ export async function Request($request) {
         case "POST":
         case "PUT":
         case "PATCH":
-        // biome-ignore lint/suspicious/noFallthroughSwitchClause: <explanation>
+        // biome-ignore lint/suspicious/noFallthroughSwitchClause: 写方法处理完 body 后故意落入 GET 分支继续 URL 改写
         case "DELETE":
             // 格式判断
             switch (FORMAT) {
@@ -114,7 +116,7 @@ export async function Request($request) {
                     switch (url.pathname) {
                         case "/api/v1/weatherAlerts": {
                             stripConditionalHeaders($request?.headers);
-                            $response = await GetWeatherAlerts(url.searchParams.get("ids")?.trim(), parameters, Settings, $request.headers, $request._waitUntil);
+                            $response = await GetWeatherAlerts(url.searchParams.get("ids")?.trim(), parameters, Settings, $request.headers, $request._waitUntil, $request._runtimeEnv);
                             break;
                         }
                         default:
@@ -173,9 +175,10 @@ export async function Request($request) {
                                         case $request.headers?.["user-agent"]?.startsWith("WeatherKit_Weather_macOS_Version"):
                                             if (url.searchParams.has("country") || strippedInvalidCN) {
                                             } else {
-                                                const gcc = Storage.getItem("@iRingo.Location.Caches")?.pep?.gcc;
+                                                const gccRaw = Storage.getItem("@iRingo.Location.Caches")?.pep?.gcc;
+                                                const gcc = typeof gccRaw === "string" ? gccRaw.trim().toUpperCase() : "";
                                                 // 海外/海洋坐标不得用 gcc 把 country=CN 写回。
-                                                if (typeof gcc === "string" && gcc.trim() && !(gcc === "CN" && resolvedCountry !== "CN")) url.searchParams.set("country", gcc);
+                                                if (gcc && !(gcc === "CN" && resolvedCountry !== "CN")) url.searchParams.set("country", gcc);
                                             }
                                             break;
                                     }
@@ -211,11 +214,12 @@ export async function Request($request) {
  * @param {Record<string, string>} headers - 请求头
  * @returns {Promise<object>} 天气预警响应
  */
-async function GetWeatherAlerts(identifier, parameters, Settings, headers, waitUntil) {
+async function GetWeatherAlerts(identifier, parameters, Settings, headers, waitUntil, runtimeEnv) {
+    const credentials = resolveCredentials(Settings, runtimeEnv);
     let body = [];
     try {
         switch (true) {
-            case /^[a-z0-9'-]+-[0-9]{9}$/i.test(identifier): {
+            case /^[a-z0-9'-]{1,64}-[0-9]{9}$/i.test(identifier): {
                 Console.info("☑️ QWeather.FetchWeatherAlertPage", `ids: ${identifier}`);
                 const source = await QWeather.FetchWeatherAlertPage(identifier, parameters.language, headers, waitUntil);
                 body = WeatherAlerts.Build(source, {
@@ -235,7 +239,7 @@ async function GetWeatherAlerts(identifier, parameters, Settings, headers, waitU
                 switch (Settings?.WeatherAlerts?.Provider) {
                     case "ColorfulClouds": {
                         Console.info("☑️ ColorfulClouds.WeatherAlert", `ids: ${identifier}`);
-                        const colorfulClouds = new ColorfulClouds(parameters, Settings?.API?.ColorfulClouds?.Token || "Y2FpeXVuX25vdGlmeQ==", waitUntil);
+                        const colorfulClouds = new ColorfulClouds(parameters, credentials.caiyunToken, waitUntil);
                         const source = await colorfulClouds.WeatherAlert();
                         body = WeatherAlerts.Build(source, {
                             attributionUrl: source?.metadata?.attributionUrl ?? "https://developer.apple.com/weatherkit/data-source-attribution/",
@@ -247,7 +251,7 @@ async function GetWeatherAlerts(identifier, parameters, Settings, headers, waitU
                     }
                     case "QWeatherWeb":
                     case "QWeather": {
-                        const qWeather = new QWeather(parameters, Settings?.API?.QWeather?.Token || "bdd98ec1d87747f3a2e8b1741a5af796", Settings?.API?.QWeather?.Host, waitUntil);
+                        const qWeather = new QWeather(parameters, credentials.qweatherToken, credentials.qweatherHost, waitUntil);
                         body = WeatherAlerts.Build(await qWeather.WeatherAlert(), {
                             attributionUrl: "https://www.12379.cn/",
                             identifier: `${parameters.latitude},${parameters.longitude}`,
@@ -261,7 +265,7 @@ async function GetWeatherAlerts(identifier, parameters, Settings, headers, waitU
             }
         }
     } catch (error) {
-        Console.error("WeatherAlerts", error?.stack ?? error?.message ?? String(error));
+        Console.error("WeatherAlerts", sanitizeErrorMessage(error));
     }
     Console.info("✅ WeatherAlerts", `alerts: ${body.length}`, "status: 200");
     return {

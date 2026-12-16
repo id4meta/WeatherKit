@@ -3,8 +3,28 @@ import AirQuality from "../class/AirQuality.mjs";
 import providerNameToLogo from "../function/providerNameToLogo.mjs";
 import ForecastNextHour from "./ForecastNextHour.mjs";
 import Weather from "./Weather.mjs";
+import { sanitizeQWeatherHost } from "../function/credentials.mjs";
+import { sanitizeErrorMessage } from "../function/sanitizeLog.mjs";
 
 const TEXT_ENCODER = new TextEncoder();
+// 有限数守卫：和风字段缺失/空串/"-" 时 parse 产出 NaN，不得覆盖苹果原厂字段。
+const toFiniteNumber = value => {
+    if (value === null || value === undefined || value === "") return undefined;
+    const number = typeof value === "number" ? value : Number.parseFloat(value);
+    return Number.isFinite(number) ? number : undefined;
+};
+const toFiniteInt = value => {
+    if (value === null || value === undefined || value === "") return undefined;
+    const number = typeof value === "number" ? Math.trunc(value) : Number.parseInt(value, 10);
+    return Number.isFinite(number) ? number : undefined;
+};
+const cloneCacheValue = value => {
+    try {
+        return typeof structuredClone === "function" ? structuredClone(value) : JSON.parse(JSON.stringify(value));
+    } catch {
+        return value;
+    }
+};
 
 // 预警页 L1 热缓存（模块级共享，轻量 LRU）：非空结果 180 秒、空结果 60 秒负缓存，
 // 避免无匹配预警时重复拉取整页 HTML；与 Edge Cache L2 双写。
@@ -21,11 +41,12 @@ const alertPageL1Get = key => {
     }
     alertPageL1.delete(key);
     alertPageL1.set(key, entry);
-    return entry.value;
+    // 返回副本，调用方改写不污染 180 秒缓存。
+    return cloneCacheValue(entry.value);
 };
 const alertPageL1Set = (key, value, ttlMs) => {
     if (alertPageL1.has(key)) alertPageL1.delete(key);
-    alertPageL1.set(key, { value, expiresAt: Date.now() + ttlMs });
+    alertPageL1.set(key, { value: cloneCacheValue(value), expiresAt: Date.now() + ttlMs });
     while (alertPageL1.size > MAX_ALERT_PAGE_L1) {
         alertPageL1.delete(alertPageL1.keys().next().value);
     }
@@ -91,7 +112,7 @@ const writeLocationsGridL2 = (entry, waitUntil) => {
             } catch {}
         })
         .catch(() => {});
-    if (typeof waitUntil === "function") waitUntil(task);
+    if (typeof waitUntil === "function") { try { waitUntil(task); } catch {} }
 };
 
 export default class QWeather {
@@ -115,7 +136,8 @@ export default class QWeather {
         this.Name = "QWeather";
         this.Version = "5.3.1";
         Console.log(`🟧 ${this.Name} v${this.Version}`);
-        this.endpoint = `https://${host}`;
+        // Host 白名单：非法 Host 回退官方域名，防止凭据外泄至第三方域名。
+        this.endpoint = `https://${sanitizeQWeatherHost(host)}`;
         this.headers = { "X-QW-Api-Key": token };
         this.waitUntil = typeof waitUntil === "function" ? waitUntil : undefined;
         this.version = parameters.version;
@@ -517,7 +539,8 @@ export default class QWeather {
             const url = new URL(value);
             if (url.protocol !== "https:" || url.hostname !== "www.qweather.com") return undefined;
             if (url.search !== "?from=AppleWeatherService" || url.hash) return undefined;
-            return decodeURIComponent(url.pathname).match(/^\/{1,2}(?:en\/)?severe-weather\/([^/]+)\.html$/)?.[1];
+            const identifier = decodeURIComponent(url.pathname).match(/^\/{1,2}(?:en\/)?severe-weather\/([^/]+)\.html$/)?.[1];
+            return identifier && identifier.length <= 64 && /^[a-z0-9'-]+$/i.test(identifier) ? identifier : undefined;
         } catch {
             return undefined;
         }
@@ -660,10 +683,12 @@ export default class QWeather {
             });
         }
 
+        // 网页版同样过滤纯解除通报（与 API 版 #IsPureCancellationAlert 同口径）。
+        const activeAlerts = alerts.filter(alert => !QWeather.#IsPureCancellationAlert({ headline: alert.description, description: alert.message }));
         return {
-            alerts,
+            alerts: activeAlerts,
             areaName: city || administration,
-            source: alerts.find(alert => alert?.source)?.source || dataSource || "QWeather",
+            source: activeAlerts.find(alert => alert?.source)?.source || dataSource || "QWeather",
         };
     }
 
@@ -679,7 +704,13 @@ export default class QWeather {
             }, timeoutMs);
         });
         const reqWithSignal = controller && request && typeof request === "object" ? { ...request, signal: controller.signal } : request;
-        const fetchPromise = fetch(reqWithSignal);
+        let fetchPromise;
+        try {
+            fetchPromise = fetch(reqWithSignal);
+        } catch (error) {
+            clearTimeout(timeoutId);
+            throw error;
+        }
         fetchPromise.catch(() => {});
         return Promise.race([fetchPromise, timeoutPromise]).finally(() => clearTimeout(timeoutId));
     }
@@ -807,7 +838,7 @@ export default class QWeather {
                     } catch {}
                 };
                 // 有 waitUntil 时延迟序列化到微任务，移出响应主链路；否则同步等待写完。
-                if (typeof waitUntil === "function") waitUntil(Promise.resolve().then(putTask));
+                if (typeof waitUntil === "function") { try { waitUntil(Promise.resolve().then(putTask)); } catch { await putTask(); } }
                 else await putTask();
             }
         }
@@ -837,7 +868,7 @@ export default class QWeather {
                     throw Error(body?.code);
             }
         } catch (error) {
-            Console.error(`GeoAPI: ${error}`);
+            Console.error(`GeoAPI: ${sanitizeErrorMessage(error)}`);
         } finally {
             if (Console.logLevel === "DEBUG" || Console.logLevel === "ALL") Console.debug(`metadata: ${JSON.stringify(metadata, null, 2)}`);
             Console.info("✅ GeoAPI");
@@ -880,7 +911,7 @@ export default class QWeather {
             if (!body?.metadata || !Array.isArray(body?.alerts)) throw Error(JSON.stringify(body?.error ?? body?.code ?? body));
             weatherAlerts = { ...failedWeatherAlerts, ...this.#CreateWeatherAlerts(body) };
         } catch (error) {
-            Console.error(`WeatherAlert: ${error}`);
+            Console.error(`WeatherAlert: ${sanitizeErrorMessage(error)}`);
         } finally {
             Console.info("✅ WeatherAlert");
         }
@@ -913,7 +944,7 @@ export default class QWeather {
         try {
             weatherAlerts = { ...failedWeatherAlerts, ...(await QWeather.FetchWeatherAlertPage(identifier, this.weatherKitLanguage, {}, this.waitUntil)) };
         } catch (error) {
-            Console.error(`WeatherAlertWeb: ${error}`);
+            Console.error(`WeatherAlertWeb: ${sanitizeErrorMessage(error)}`);
         } finally {
             Console.info("✅ WeatherAlertWeb");
         }
@@ -950,18 +981,18 @@ export default class QWeather {
                             temporarilyUnavailable: false,
                             sourceType: "STATION",
                         },
-                        cloudCover: Number.parseInt(body?.now?.cloud, 10),
+                        cloudCover: toFiniteInt(body?.now?.cloud),
                         ...weatherCodeField,
-                        humidity: Number.parseInt(body?.now?.humidity, 10),
+                        humidity: toFiniteInt(body?.now?.humidity),
                         precipitationIntensity,
                         perceivedPrecipitationIntensity: ForecastNextHour.ConvertPrecipitationIntensity(precipitationIntensity, "mmph", precipitationPhase),
-                        pressure: Number.parseFloat(body?.now?.pressure),
-                        temperature: Number.parseFloat(body?.now?.temp),
-                        temperatureApparent: Number.parseFloat(body?.now?.feelsLike),
-                        temperatureDewPoint: Number.parseFloat(body?.now?.dew),
-                        visibility: Number.parseFloat(body?.now?.vis) * 1000,
-                        windDirection: Number.parseInt(body?.now?.wind360, 10),
-                        windSpeed: Number.parseFloat(body?.now?.windSpeed),
+                        pressure: toFiniteNumber(body?.now?.pressure),
+                        temperature: toFiniteNumber(body?.now?.temp),
+                        temperatureApparent: toFiniteNumber(body?.now?.feelsLike),
+                        temperatureDewPoint: toFiniteNumber(body?.now?.dew),
+                        visibility: toFiniteNumber(body?.now?.vis) === undefined ? undefined : toFiniteNumber(body?.now?.vis) * 1000,
+                        windDirection: toFiniteInt(body?.now?.wind360),
+                        windSpeed: toFiniteNumber(body?.now?.windSpeed),
                     };
                     break;
                 }
@@ -977,7 +1008,7 @@ export default class QWeather {
                     throw Error(body?.code);
             }
         } catch (error) {
-            Console.error(`WeatherNow: ${error}`);
+            Console.error(`WeatherNow: ${sanitizeErrorMessage(error)}`);
         } finally {
             //Console.debug(`currentWeather: ${JSON.stringify(currentWeather, null, 2)}`);
             Console.info("✅ WeatherNow");
@@ -1011,14 +1042,15 @@ export default class QWeather {
                             temporarilyUnavailable: false,
                             sourceType: "STATION",
                         },
-                        categoryIndex: Number.parseInt(body?.now?.level, 10),
-                        index: Number.parseInt(body?.now?.aqi, 10),
+                        categoryIndex: toFiniteInt(body?.now?.level),
+                        index: toFiniteInt(body?.now?.aqi),
                         isSignificant: false,
                         pollutants: this.#CreatePollutantsV7(body?.now),
                         previousDayComparison: AirQuality.Config.CompareCategoryIndexes.UNKNOWN,
                         primaryPollutant: this.#Config.Pollutants[body?.now?.primary] || "NOT_AVAILABLE",
                         scale: "HJ6332012",
                     };
+                    if (!(Number.isFinite(airQuality.index) && airQuality.index >= 0 && Number.isFinite(airQuality.categoryIndex) && airQuality.categoryIndex > 0)) airQuality.metadata.temporarilyUnavailable = true;
                     if (body?.refer?.sources?.[0]) airQuality.metadata.providerName += `\n数据源: ${body?.refer?.sources?.[0]}`;
                     break;
                 }
@@ -1034,7 +1066,7 @@ export default class QWeather {
                     throw Error(body?.code);
             }
         } catch (error) {
-            Console.error(`AirNow: ${error}`);
+            Console.error(`AirNow: ${sanitizeErrorMessage(error)}`);
         } finally {
             //Console.debug(`airQuality: ${JSON.stringify(airQuality, null, 2)}`);
             Console.info("✅ AirNow");
@@ -1077,7 +1109,7 @@ export default class QWeather {
                     throw Error(JSON.stringify(body?.error, null, 2));
             }
         } catch (error) {
-            Console.error(`AirQualityCurrent: ${error}`);
+            Console.error(`AirQualityCurrent: ${sanitizeErrorMessage(error)}`);
         } finally {
             //Console.debug(`airQuality: ${JSON.stringify(airQuality, null, 2)}`);
             Console.info("✅ AirQualityCurrent");
@@ -1104,9 +1136,9 @@ export default class QWeather {
                 case "200": {
                     if (!Array.isArray(body?.minutely)) throw Error("minutely is not an array");
                     const timeStamp = Math.trunc(Date.now() / 1000);
-                    const reportedTime = Math.trunc(new Date(body?.updateTime).getTime() / 1000);
-                    let minuteStemp = new Date(body?.updateTime).setSeconds(0, 0);
-                    minuteStemp = minuteStemp.valueOf() / 1000;
+                    const updateMs = new Date(body?.updateTime).getTime();
+                    const reportedTime = Number.isFinite(updateMs) ? Math.trunc(updateMs / 1000) : timeStamp;
+                    let minuteStemp = Number.isFinite(updateMs) ? Math.floor(updateMs / 60000) * 60 : Math.floor(timeStamp / 60) * 60;
                     forecastNextHour = {
                         metadata: {
                             attributionUrl: body?.fxLink,
@@ -1129,9 +1161,9 @@ export default class QWeather {
                                 const minute = {
                                     perceivedPrecipitationIntensity: 0,
                                     precipitationChance: 0,
-                                    precipitationIntensity: Number.parseFloat(minutely?.precip) * 12,
+                                    precipitationIntensity: (toFiniteNumber(minutely?.precip) ?? 0) * 12,
                                     precipitationType: minutely?.type,
-                                    startTime: Math.trunc(new Date(minutely?.fxTime).getTime() / 1000),
+                                    startTime: Number.isFinite(new Date(minutely?.fxTime).getTime()) ? Math.trunc(new Date(minutely?.fxTime).getTime() / 1000) : minuteStemp + index * 300,
                                 };
                                 let minutes = [{ ...minute }, { ...minute }, { ...minute }, { ...minute }, { ...minute }];
                                 minutes = minutes.map((minute, index) => {
@@ -1144,6 +1176,7 @@ export default class QWeather {
                         summary: [],
                     };
                     forecastNextHour.minutes.length = Math.min(85, forecastNextHour.minutes.length);
+                    if (forecastNextHour.minutes.length === 0) forecastNextHour.metadata.temporarilyUnavailable = true;
                     // 以首个分钟的实际 startTime 锚定起止，避免 updateTime 与 fxTime 不对齐。
                     if (Number.isFinite(forecastNextHour.minutes[0]?.startTime)) forecastNextHour.forecastStart = forecastNextHour.minutes[0].startTime;
                     forecastNextHour.forecastEnd = forecastNextHour.forecastStart + 60 * forecastNextHour.minutes.length;
@@ -1170,7 +1203,7 @@ export default class QWeather {
                     throw Error(body?.code);
             }
         } catch (error) {
-            Console.error(`Minutely: ${error}`);
+            Console.error(`Minutely: ${sanitizeErrorMessage(error)}`);
         } finally {
             //Console.debug(`forecastNextHour: ${JSON.stringify(forecastNextHour, null, 2)}`);
             Console.info("✅ Minutely");
@@ -1201,40 +1234,41 @@ export default class QWeather {
                             providerName: "和风天气",
                             readTime: timeStamp,
                             // WeatherKit metadata 的 uint 时间字段使用 Unix epoch 秒，不能写入 Date 的毫秒值。
-                            reportedTime: Math.trunc(new Date(body?.updateTime).getTime() / 1000),
+                            reportedTime: Number.isFinite(new Date(body?.updateTime).getTime()) ? Math.trunc(new Date(body?.updateTime).getTime() / 1000) : timeStamp,
                             temporarilyUnavailable: false,
                             sourceType: "STATION",
                         },
                         hours: body?.hourly?.map(hourly => {
                             return {
-                                cloudCover: Number.parseInt(hourly?.cloud, 10),
+                                cloudCover: toFiniteInt(hourly?.cloud),
                                 // cloudCoverHighAltPct: 0, // Not given
                                 // cloudCoverLowAltPct: 0, // Not given
                                 // cloudCoverMidAltPct: 0, // Not given
                                 ...Weather.ConvertWeatherCodeField(hourly?.text),
                                 // daylight: false, // Not given
                                 forecastStart: Number.isFinite(new Date(hourly?.fxTime).getTime()) ? Math.trunc(new Date(hourly?.fxTime).getTime() / 1000) : undefined,
-                                humidity: Number.parseInt(hourly?.humidity, 10),
+                                humidity: toFiniteInt(hourly?.humidity),
                                 // perceivedPrecipitationIntensity: "", // Not given
-                                precipitationAmount: Number.parseFloat(hourly?.precip),
-                                precipitationChance: Number.parseInt(hourly?.pop, 10),
-                                precipitationIntensity: Number.parseFloat(hourly?.precip),
+                                precipitationAmount: toFiniteNumber(hourly?.precip),
+                                precipitationChance: toFiniteInt(hourly?.pop),
+                                precipitationIntensity: toFiniteNumber(hourly?.precip),
                                 // precipitationType: "", // Not given
-                                pressure: Number.parseFloat(hourly?.pressure),
+                                pressure: toFiniteNumber(hourly?.pressure),
                                 // pressureTrend: "", // Not given
                                 // snowfallAmount: 0, // Not given
                                 // snowfallIntensity: 0, // Not given
-                                temperature: Number.parseFloat(hourly?.temp),
+                                temperature: toFiniteNumber(hourly?.temp),
                                 // temperatureApparent: 0, // Not given
-                                temperatureDewPoint: Number.parseFloat(hourly?.dew),
+                                temperatureDewPoint: toFiniteNumber(hourly?.dew),
                                 // uvIndex: 0, // Not given
                                 // visibility: 0, // Not given
-                                windDirection: Number.parseInt(hourly?.wind360, 10),
+                                windDirection: toFiniteInt(hourly?.wind360),
                                 // windGust: 0, // Not given
-                                windSpeed: Number.parseFloat(hourly?.windSpeed),
+                                windSpeed: toFiniteNumber(hourly?.windSpeed),
                             };
                         }),
                     };
+                    if (!Array.isArray(forecastHourly.hours) || forecastHourly.hours.length === 0) forecastHourly.metadata.temporarilyUnavailable = true;
                     break;
                 }
                 case "204":
@@ -1249,7 +1283,7 @@ export default class QWeather {
                     throw Error(body?.code);
             }
         } catch (error) {
-            Console.error(`Hourly: ${error}`);
+            Console.error(`Hourly: ${sanitizeErrorMessage(error)}`);
         } finally {
             //Console.debug(`airQuality: ${JSON.stringify(forecastHourly, null, 2)}`);
             Console.info("✅ Hourly");
@@ -1280,7 +1314,7 @@ export default class QWeather {
                         providerName: "和风天气",
                         readTime: timeStamp,
                         // WeatherKit metadata 的 uint 时间字段使用 Unix epoch 秒，不能写入 Date 的毫秒值。
-                        reportedTime: Math.trunc(reportedTime.getTime() / 1000),
+                        reportedTime: Number.isFinite(reportedTime.getTime()) ? Math.trunc(reportedTime.getTime() / 1000) : timeStamp,
                         temporarilyUnavailable: false,
                         sourceType: "STATION",
                     };
@@ -1298,7 +1332,7 @@ export default class QWeather {
                                 // humidity 用一整天的数据代替
                                 // humidityMax: daily?.humidity, // Not Accurate
                                 // humidityMin: daily?.humidity, // Not Accurate
-                                maxUvIndex: Number.parseInt(daily?.uvIndex, 10),
+                                maxUvIndex: toFiniteInt(daily?.uvIndex),
                                 moonPhase: Weather.ConvertMoonPhase(daily?.moonPhase),
                                 moonrise: this.#ConvertTimeStamp(daily?.fxDate, daily?.moonrise, tzOffset),
                                 moonset: this.#ConvertTimeStamp(daily?.fxDate, daily?.moonset, tzOffset),
@@ -1318,14 +1352,14 @@ export default class QWeather {
                                 // sunsetAstronomical: 0, // Not given
                                 // sunsetCivil: 0, // Not given
                                 // sunsetNautical: 0, // Not given
-                                temperatureMax: Number.parseFloat(daily?.tempMax),
+                                temperatureMax: toFiniteNumber(daily?.tempMax),
                                 // temperatureMaxTime: 0, // Not given
-                                temperatureMin: Number.parseFloat(daily?.tempMin),
+                                temperatureMin: toFiniteNumber(daily?.tempMin),
                                 // temperatureMinTime: 0, // Not given
                                 // visibilityMax: 0, // Not given
                                 // visibilityMin: 0, // Not given
                                 // windGustSpeedMax: 0, // Not given
-                                windSpeedAvg: (Number.parseFloat(daily?.windSpeedDay) * 7 + Number.parseFloat(daily?.windSpeedNight) * 17) / 24, // 加权平均：白天7小时，晚上17小时
+                                windSpeedAvg: toFiniteNumber(daily?.windSpeedDay) === undefined || toFiniteNumber(daily?.windSpeedNight) === undefined ? undefined : (toFiniteNumber(daily?.windSpeedDay) * 7 + toFiniteNumber(daily?.windSpeedNight) * 17) / 24, // 加权平均：白天7小时，晚上17小时
                                 // windSpeedMax: 0, // Not given
                                 daytimeForecast: {
                                     forecastStart: timeStamp === undefined ? undefined : timeStamp + 7 * 3600, // 7 hours
@@ -1348,9 +1382,9 @@ export default class QWeather {
                                     // visibility 用一整天的数据代替
                                     // visibilityMax: 0, // Not given
                                     // visibilityMin: 0, // Not given
-                                    windDirection: Number.parseInt(daily?.wind360Day, 10),
+                                    windDirection: toFiniteInt(daily?.wind360Day),
                                     // windGustSpeedMax: 0, // Not given
-                                    windSpeed: Number.parseFloat(daily?.windSpeedDay),
+                                    windSpeed: toFiniteNumber(daily?.windSpeedDay),
                                     // windSpeedMax: 0, // Not given
                                 },
                                 overnightForecast: {
@@ -1374,14 +1408,15 @@ export default class QWeather {
                                     // visibility 用一整天的数据代替
                                     // visibilityMax: 0, // Not given
                                     // visibilityMin: 0, // Not given
-                                    windDirection: Number.parseInt(daily?.wind360Night, 10),
+                                    windDirection: toFiniteInt(daily?.wind360Night),
                                     // windGustSpeedMax: 0, // Not given
-                                    windSpeed: Number.parseFloat(daily?.windSpeedNight),
+                                    windSpeed: toFiniteNumber(daily?.windSpeedNight),
                                     // windSpeedMax: 0, // Not given
                                 },
                             };
                         }),
                     };
+                    if (!Array.isArray(forecastDaily.days) || forecastDaily.days.length === 0) forecastDaily.metadata.temporarilyUnavailable = true;
                     break;
                 }
                 case "204":
@@ -1396,7 +1431,7 @@ export default class QWeather {
                     throw Error(body?.code);
             }
         } catch (error) {
-            Console.error(`Daily: ${error}`);
+            Console.error(`Daily: ${sanitizeErrorMessage(error)}`);
         } finally {
             //Console.debug(`airQuality: ${JSON.stringify(forecastDaily, null, 2)}`);
             Console.info("✅ Daily");
@@ -1495,7 +1530,7 @@ export default class QWeather {
                     throw Error(body?.code);
             }
         } catch (error) {
-            Console.error(`HistoricalAir: ${error}`);
+            Console.error(`HistoricalAir: ${sanitizeErrorMessage(error)}`);
         } finally {
             Console.info("✅ HistoricalAir");
         }
@@ -1520,22 +1555,23 @@ export default class QWeather {
      * QWeather alerts[] item; senderName is the issuer, areaName is the affected area, onsetTime is the event onset, eventType.name is the localized event name, and eventType.code supplies the category and token.
      * @returns {object | undefined} 标准化后的预警记录 / Normalized alert record.
      */
-    #IsPureCancellationAlert(alert) {
+    static #IsPureCancellationAlert(alert) {
         const status = String(alert?.status ?? "").trim().toLowerCase();
         const headline = String(alert?.headline ?? "").trim();
         const description = String(alert?.description ?? "").trim();
-        const keepActivePattern = /部分解除|继续发布|仍维持|继续生效|变更为|升级为|降级为/;
-        if (status === "cancel" || status === "cancelled" || status === "canceled") {
-            return !keepActivePattern.test(headline) && !keepActivePattern.test(description);
-        }
-        if (/解除.{0,24}(?:预警|警报|預警|警報)/.test(headline) && !keepActivePattern.test(headline)) return true;
+        const text = `${headline} ${description}`;
+        const keepActivePattern = /部分解除|解除部分|继续发布|繼續發布|仍维持|仍維持|继续生效|繼續生效|变更为|變更為|升级为|升級為|降级为|降級為|partially\s+(?:cancelled|canceled)|remains?\s+in\s+effect|continues?\s+in\s+effect/i;
+        if (keepActivePattern.test(text)) return false;
+        if (status === "cancel" || status === "cancelled" || status === "canceled") return true;
+        if (/解除.{0,24}(?:预警|警报|預警|警報)/.test(headline)) return true;
+        if (/\b(?:cancelled|canceled|cancellation)\b/i.test(headline)) return true;
         return false;
     }
 
     #CreateWeatherAlert(alert) {
         const issuedTime = this.#DateISOString(alert?.issuedTime || alert?.effectiveTime);
         if (!issuedTime) return undefined;
-        if (this.#IsPureCancellationAlert(alert)) return undefined;
+        if (QWeather.#IsPureCancellationAlert(alert)) return undefined;
         const effectiveTime = this.#DateISOString(alert?.effectiveTime) || issuedTime;
         const expireTime = this.#DateISOString(alert?.expiresTime || alert?.expireTime);
         const eventOnsetTime = this.#DateISOString(alert?.eventOnsetTime || alert?.onsetTime || alert?.effectiveTime) || effectiveTime;
@@ -1759,6 +1795,7 @@ export default class QWeather {
             Console.error("AirQuality", "No supported index found", `airQualityCurrent.indexes[].code = ${JSON.stringify(Array.isArray(airQualityCurrent.indexes) ? airQualityCurrent.indexes.map(index => index?.code) : [])}`);
             return {
                 ...particularAirQuality,
+                metadata: { ...particularAirQuality.metadata, temporarilyUnavailable: true },
                 index: -1,
                 isSignificant: false,
                 categoryIndex: -1,
@@ -1800,6 +1837,9 @@ export default class QWeather {
             if (!isNotAvailable) airQuality.primaryPollutant = calculatedPrimaryPollutant.pollutantType;
         }
 
+        if (!(Number.isFinite(airQuality.index) && airQuality.index >= 0 && Number.isFinite(airQuality.categoryIndex) && airQuality.categoryIndex > 0)) {
+            airQuality.metadata = { ...airQuality.metadata, temporarilyUnavailable: true };
+        }
         Console.info("✅ CurrentAirQuality");
         return airQuality;
     }
@@ -1824,13 +1864,14 @@ export default class QWeather {
             return failedAirQuality;
         }
 
-        const historicalAir = await this.#HistoricalAir(locationInfo.id);
+        const nowMs = Date.now();
+        const historicalAir = await this.#HistoricalAir(locationInfo.id, formatCstYesterdayYmd(nowMs));
         if (!historicalAir.airHourly) {
             Console.error("YesterdayAirQuality", `Failed to get HistoricalAir(${locationInfo.id})`);
             return failedAirQuality;
         }
 
-        const cnHour = new Date(Date.now() + 8 * 3600 * 1000).getUTCHours();
+        const cnHour = new Date(nowMs + 8 * 3600 * 1000).getUTCHours();
         const airHourly = Array.isArray(historicalAir.airHourly) ? historicalAir.airHourly : [];
         let hourlyEntry = airHourly.find(item => {
             if (!item?.pubTime) return false;
@@ -1845,8 +1886,9 @@ export default class QWeather {
             Console.warn("YesterdayAirQuality", `No matching hourly record for CN hour ${cnHour}`);
             return failedAirQuality;
         }
-        const categoryIndex = Number.parseInt(hourlyEntry.level, 10);
-        const index = Number.parseInt(hourlyEntry.aqi, 10);
+        const categoryIndex = toFiniteInt(hourlyEntry.level);
+        const index = toFiniteInt(hourlyEntry.aqi);
+        if (!(Number.isFinite(index) && index >= 0 && Number.isFinite(categoryIndex) && categoryIndex > 0)) return failedAirQuality;
         const pollutants = this.#CreatePollutantsV7(hourlyEntry);
         Console.debug(`hour: ${cnHour}`, `index: ${index}`);
 
@@ -1893,14 +1935,17 @@ export default class QWeather {
     }
 
     static #DecodeWeatherAlertPageHTML(value) {
-        const normalized = String(value ?? "")
+        const namedEntities = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " ", deg: "°", mdash: "—", ndash: "–", ldquo: "“", rdquo: "”", hellip: "…", middot: "·" };
+        // 单次扫描解码：数值实体与命名实体一并处理，&#38;lt; 不会被二次解码为 <。
+        const decoded = String(value ?? "")
             .replace(/<br\s*\/?\s*>/gi, "\n")
             .replace(/<[^>]*>/g, "")
-            .replace(/&nbsp;|&#160;/gi, " ")
-            .replace(/&apos;/gi, "&#39;")
-            .replace(/&#(\d+);/g, (entity, number) => QWeather.#DecodeCodePoint(entity, Number(number)))
-            .replace(/&#x([0-9a-f]+);/gi, (entity, number) => QWeather.#DecodeCodePoint(entity, Number.parseInt(number, 16)));
-        return _.unescape(normalized)
+            .replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (entity, body) => {
+                if (body.startsWith("#x") || body.startsWith("#X")) return QWeather.#DecodeCodePoint(entity, Number.parseInt(body.slice(2), 16));
+                if (body.startsWith("#")) return QWeather.#DecodeCodePoint(entity, Number(body.slice(1)));
+                return namedEntities[body.toLowerCase()] ?? entity;
+            });
+        return decoded
             .replace(/\r/g, "")
             .replace(/[ \t]+\n/g, "\n")
             .replace(/\n[ \t]+/g, "\n")

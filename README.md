@@ -10,7 +10,7 @@
 
 1. `functions/_middleware.js` 访问控制：仅放行 API 前缀与 Apple 客户端 UA，其余 403。
 2. `src/Hono.js` 入口：解析请求、判定国家、按需预热彩云数据；港澳台与国外走原生流式透传；大陆请求转发 Apple 上游取基础响应后注入彩云与和风数据。
-3. `src/process/Request.mjs` 请求改写：港澳台 country 改写、缓存验证头剥离、availability 改写、预警详情页组装。
+3. `src/process/Request.mjs` 请求改写：港澳台 country 改写、缓存验证头剥离（availability 含在内）、airQualityScale 本地量表、预警详情页组装；availability 合并在 `Response.mjs`。
 4. `src/process/Response.mjs` 响应处理：WK2/WK3 解码、数据集注入、实况同步、形态适配、重编码；失败数据集保留 Apple 原厂数据（fail-closed）。`Response.dev.mjs` 与 `Response.mjs` 字节一致。
 5. `src/class/HonoWorkerAdapter.mjs` 响应写回：流式 Gzip、null-body 处理、缓存头收紧。
 
@@ -18,10 +18,11 @@
 
 ### 访问控制（`functions/_middleware.js`）
 
-- 仅放行 `/api/v1`、`/api/v2`、`/api/v3` 与 `/weatherkit.apple.com/api/` 前缀，且 User-Agent 须匹配 Apple 天气客户端特征；其余返回 403。
+- 仅放行 `/api/v1/availability/`、`/api/v1/airQualityScale/`、`/api/v1/weatherAlerts`（精确路径）、`/api/v2/weather/`、`/api/v3/weather/` 及其 `/weatherkit.apple.com` 对应前缀，且 User-Agent 须匹配 Apple 天气客户端特征；编码斜杠/反斜杠与点段穿越拒绝，其余返回 403。Pages 中间件与 Hono 入口共用同一访问控制（`src/runtime/authMiddleware.mjs`），Workers 形态不裸奔。
 - `/api/v1/weatherAlerts` 详情页另行放行：AppleWebKit UA，且 Origin 或 Referer 以 `https://weatherkit.apple.com` 开头。
 - 中间件仅校验 User-Agent，可伪造；端点地址不公开是最重要的防线。
-- 可选私有鉴权：设置环境变量 `PROXY_AUTH_SECRET` 后启用 `X-Proxy-Auth` 常量时间比对，缺头或错头 403；未设置时零影响、完全向后兼容。密钥只存环境变量，不进仓库。启用时预警详情页 WebView 无法带自定义头，需在客户端全路径注入该头。
+- 可选私有鉴权：设置环境变量 `PROXY_AUTH_SECRET` 后启用 `X-Proxy-Auth` 常量时间比对，缺头或错头 403；未设置时零影响、完全向后兼容。密钥只存环境变量，不进仓库。启用时预警详情页 WebView 无法带自定义头，详情链接自动携带短时效 HMAC 签名（`exp`/`sig`，1 小时）供中间件校验；客户端全路径注入该头亦可。
+- 供应商凭据解析单点（`src/function/credentials.mjs`）：运行时环境变量 `CAIYUN_TOKEN`/`QWEATHER_TOKEN`/`QWEATHER_HOST`/`WAQI_TOKEN` 优先，其次 Settings，最后 database 默认值；和风 Host 强制官方域名白名单。
 
 ### 地区分流与地理围栏
 
@@ -90,7 +91,7 @@
 - 四合一预取：大陆完整请求在请求阶段先发一次彩云 `/weather`，回填实况、逐分钟、逐小时、逐日四路；预热前按数据集与供应商配置过滤，半热命中仅刷新未命中的路；港澳台与国外零预热。昨日 AQI 对比并行预取；逐分钟轻量拉取失败单次重试。
 - Singleflight：彩云与和风预警页的并发回源在模块级去重，共享在途请求，不复用共享实例。
 - 分层缓存：L1 进程内（上限 192 条）→ L2 `caches.default` → 上游。realtime 软 30/硬 60 秒，minutely 软 60/硬 120 秒，hourly 软 600/硬 1800 秒，daily 软 1200/硬 3600 秒；软过期返回旧值并后台刷新；步数归一化（hourly 273、daily 11）；坐标精度 2 位；缓存写异步非阻塞。
-- 上游分层超时：彩云轻量 3000 ms、聚合 4500 ms，和风 3500 ms、预警页 4500 ms，AbortController 中止，超时走 fail-closed 降级。
+- 上游分层超时：彩云轻量 3000 ms、聚合 4500 ms，和风 3500 ms、预警页 4500 ms，Apple 大陆回源 4000 ms、非大陆透传响应头 8000 ms，AbortController 中止，超时走 fail-closed 降级。大陆回源二进制响应只保留字节体，不做 UTF-8 解码。
 - 请求参数按请求隔离，不写全局变量；静态配置记忆化与单请求上下文复用；流式 Gzip（≥2048 字节，204/304/HEAD 不压缩，Vary 追加不覆盖）；500 响应脱敏为 `Internal Server Error`。
 - `If-None-Match` 与 `If-Modified-Since` 仅在大陆与本地生成分支剥离，非大陆保留以恢复上游 304。
 

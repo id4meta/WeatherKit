@@ -1,15 +1,17 @@
 import { Console } from "@nsnanocat/util";
-import { WK2 } from "@nsringo/weatherkit";
 import Weather from "./Weather.mjs";
 
 // 真实 WK2 schema（生产 @nsringo/weatherkit，第 15 轮记录）不含
 // FLURRIES / POSSIBLE_FLURRIES / HAIL / POSSIBLE_HAIL；Minute() 在
 // 轻雪/冰雹时仍会产出这些值。Condition() 末尾的 safeConditions 过滤
-// 按 WK2.ConditionType 校验，末段 maxCondition 落在其中时，引用它的
+// 按本地 VALID_WK2_CONDITIONS 校验，末段 maxCondition 落在其中时，引用它的
 // 全部 Condition 会被滤空（Summary 不受影响，造成 Summary 3 段、
 // Condition vec(0)）。本地桩的 WK2 表比真实包丰富（含上述 4 项），
-// 故此处按固定映射降级，不依赖导入的 WK2 表：
+// 故此处按固定映射降级，不依赖协议包的 WK2 表：
 // FLURRIES / POSSIBLE_FLURRIES → SNOW；HAIL → SLEET；POSSIBLE_HAIL → POSSIBLE_SLEET。
+// 真实 WK2 ConditionType 表（第 15 轮记录）本地静态集合：Condition 输出只产出
+// 经下方固定映射降级后的值，本地校验即可，不再静态依赖协议包。
+const VALID_WK2_CONDITIONS = new Set(["CLEAR", "SLEET", "POSSIBLE_SLEET", "HEAVY_RAIN", "RAIN", "DRIZZLE", "POSSIBLE_DRIZZLE", "HEAVY_SNOW", "SNOW"]);
 const WK2_CONDITION_FALLBACK = {
     FLURRIES: "SNOW",
     POSSIBLE_FLURRIES: "SNOW",
@@ -509,7 +511,7 @@ export default class ForecastNextHour {
             };
         });
         const safeConditions = normalizedConditions.filter(condition => {
-            const supported = [condition.beginCondition, condition.endCondition].every(value => typeof WK2.ConditionType[value] === "number");
+            const supported = [condition.beginCondition, condition.endCondition].every(value => VALID_WK2_CONDITIONS.has(value));
             if (!supported) Console.warn("Condition", `Unsupported ConditionType: ${condition.beginCondition}/${condition.endCondition}`);
             return supported;
         });

@@ -1,4 +1,4 @@
-import { Lodash as _, $app, Console, done } from "@nsnanocat/util";
+import { $app, Console, done } from "@nsnanocat/util";
 import { Request } from "./process/Request.mjs";
 
 /***************** Processing *****************/

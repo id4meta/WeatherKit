@@ -612,7 +612,7 @@ test("syncCurrentConditionWithNextHour upgrades DRIZZLE/FLURRIES tiers and prese
     assert.deepEqual(appleNative.conditionCode, ["DRIZZLE"]);
 });
 
-test("adaptWK3PrecipitationAmount leaves non-finite and non-number amounts untouched", () => {
+test("adaptWK3PrecipitationAmount deletes non-finite and non-number amounts", () => {
     const patch = {
         forecastHourly: {
             hours: [
@@ -626,12 +626,7 @@ test("adaptWK3PrecipitationAmount leaves non-finite and non-number amounts untou
         },
     };
     adaptWK3PrecipitationAmount(patch);
-    assert.ok(Number.isNaN(patch.forecastHourly.hours[0].precipitationAmount));
-    assert.equal(patch.forecastHourly.hours[1].precipitationAmount, Number.POSITIVE_INFINITY);
-    assert.equal(patch.forecastHourly.hours[2].precipitationAmount, Number.NEGATIVE_INFINITY);
-    assert.equal(patch.forecastHourly.hours[3].precipitationAmount, undefined);
-    assert.equal(patch.forecastHourly.hours[4].precipitationAmount, null);
-    assert.equal(patch.forecastHourly.hours[5].precipitationAmount, "1.5");
+    for (const hour of patch.forecastHourly.hours) assert.equal(hour.precipitationAmount, undefined);
 });
 
 test("supplier-shaped patch adapts to WK3 shapes with zero precipitation and decimal wind", () => {

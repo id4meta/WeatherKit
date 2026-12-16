@@ -16,6 +16,9 @@ import mergeWeatherKitAvailability from "../function/mergeWeatherKitAvailability
 import parseWeatherKitURL from "../function/parseWeatherKitURL.mjs";
 import providerNameToLogo from "../function/providerNameToLogo.mjs";
 import setENV from "../function/setENV.mjs";
+import { resolveCredentials } from "../function/credentials.mjs";
+import { formatCoordBucket } from "../function/sanitizeLog.mjs";
+import { appendAlertSignature } from "../runtime/authMiddleware.mjs";
 /***************** Processing *****************/
 // 改写响应体后移除旧正文长度、编码与缓存验证头并禁止缓存：苹果 CN 原始
 // 响应不含逐分钟产品，其 Cache-Control/ETag 若原样透传，可能阻断客户端
@@ -142,20 +145,23 @@ export async function Response($request, $response) {
                                 if (parameters.country === "CN" && dataSets.length > 0) {
                                     // REST JSON 表示沿用标量形状，供应商按标量产出 / REST JSON uses scalar shapes, so providers produce scalars.
                                     const providerParameters = { ...parameters, version: "v2", weatherKitLanguage: body.weatherAlerts?.metadata?.language };
+                                    const credentials = resolveCredentials(Settings, $request?._runtimeEnv);
                                     const enviroments = {
-                                        colorfulClouds: $request?._prefetchedColorfulClouds?.version === "v2" ? $request._prefetchedColorfulClouds : new ColorfulClouds(providerParameters, Settings?.API?.ColorfulClouds?.Token || "Y2FpeXVuX25vdGlmeQ==", $request?._waitUntil),
+                                        colorfulClouds: prefetchedColorfulCloudsView($request, providerParameters, Settings),
                                         get qWeather() {
-                                            return (this._qWeather ??= new QWeather(providerParameters, Settings?.API?.QWeather?.Token || "bdd98ec1d87747f3a2e8b1741a5af796", Settings?.API?.QWeather?.Host, $request?._waitUntil));
+                                            return (this._qWeather ??= new QWeather(providerParameters, credentials.qweatherToken, credentials.qweatherHost, $request?._waitUntil));
                                         },
                                         get waqi() {
-                                            return (this._waqi ??= new WAQI(parameters, Settings?.API?.WAQI?.Token));
+                                            return (this._waqi ??= new WAQI(parameters, credentials.waqiToken));
                                         },
                                         country: parameters.country,
+                                        credentials,
+                                        authSecret: typeof $request?._runtimeEnv?.PROXY_AUTH_SECRET === "string" ? $request._runtimeEnv.PROXY_AUTH_SECRET.trim() : "",
                                     };
                                     const replaceWeather = async (name, inject) => {
                                         const original = body[name];
                                         try {
-                                            const copy = name === "weatherAlerts" && Array.isArray(original?.alerts) && original.alerts.length > 0 ? structuredClone(original) : original;
+                                            const copy = name === "weatherAlerts" && Array.isArray(original?.alerts) && original.alerts.length > 0 ? cloneWeatherAlerts(original) : original;
                                             const result = await inject(copy);
                                             if (!result || result === original || enviroments.__injectBudget?.expired) return;
                                             if (result?.metadata && result.metadata.temporarilyUnavailable !== true) {
@@ -264,7 +270,7 @@ export async function Response($request, $response) {
                                     parameters.country = _wkContext?.country ?? resolveCountryForResponse(url, parameters);
                                     if (parameters.country !== "CN") break;
                                     const dataSets = parameters.dataSets.filter(dataSet => Settings.DataSets.includes(dataSet));
-                                    const rootNames = dataSets.map(dataSet => Configs.DataSets[dataSet] ?? dataSet);
+                                    const rootNames = [...new Set(dataSets.map(dataSet => Configs.DataSets[dataSet] ?? dataSet))];
                                     body = WeatherKit2.decode(ByteBuffer, rootNames);
                                     const providerParameters = { ...parameters, weatherKitLanguage: body.weatherAlerts?.metadata?.language };
                                     let matchEnum;
@@ -272,15 +278,18 @@ export async function Response($request, $response) {
                                         matchEnum = new MatchEnum(body, parameters.version, $request);
                                         await matchEnum.init();
                                     }
+                                    const credentials = resolveCredentials(Settings, $request?._runtimeEnv);
                                     const enviroments = {
-                                        colorfulClouds: $request?._prefetchedColorfulClouds ?? new ColorfulClouds(providerParameters, Settings?.API?.ColorfulClouds?.Token || "Y2FpeXVuX25vdGlmeQ==", $request?._waitUntil),
+                                        colorfulClouds: prefetchedColorfulCloudsView($request, providerParameters, Settings),
                                         get qWeather() {
-                                            return (this._qWeather ??= new QWeather(providerParameters, Settings?.API?.QWeather?.Token || "bdd98ec1d87747f3a2e8b1741a5af796", Settings?.API?.QWeather?.Host, $request?._waitUntil));
+                                            return (this._qWeather ??= new QWeather(providerParameters, credentials.qweatherToken, credentials.qweatherHost, $request?._waitUntil));
                                         },
                                         get waqi() {
-                                            return (this._waqi ??= new WAQI(parameters, Settings?.API?.WAQI?.Token));
+                                            return (this._waqi ??= new WAQI(parameters, credentials.waqiToken));
                                         },
                                         country: parameters.country,
+                                        credentials,
+                                        authSecret: typeof $request?._runtimeEnv?.PROXY_AUTH_SECRET === "string" ? $request._runtimeEnv.PROXY_AUTH_SECRET.trim() : "",
                                     };
 
                                     await runInjectTasksWithBudget(
@@ -396,10 +405,10 @@ export async function Response($request, $response) {
                                     // URL 参数实际取值为 weatherChange/trendComparison（Configs.DataSets 映射为根名
                                     // weatherChanges/historicalComparisons），与根名一并纳入归属清理，避免逃逸 sanitize。
                                     const sweepDataSets = parameters.dataSets.filter(dataSet =>
-                                        ["dataNotice", "forecastPeriodic", "historicalComparisons", "weatherChanges", "news", "weatherChange", "trendComparison"].includes(dataSet),
+                                        ["dataNotice", "forecastPeriodic", "historicalComparisons", "weatherChanges", "weatherChange", "trendComparison"].includes(dataSet),
                                     );
                                     if (dataSets.length === 0 && sweepDataSets.length === 0) break;
-                                    const rootNames = [...dataSets, ...sweepDataSets].map(dataSet => Configs.DataSets[dataSet] ?? dataSet);
+                                    const rootNames = [...new Set([...dataSets, ...sweepDataSets].map(dataSet => Configs.DataSets[dataSet] ?? dataSet))];
                                     const { json, failures } = WeatherKit3.decodeWithReport(ByteBuffer, rootNames);
                                     body = json;
                                     // 读取或解码失败的产品保留原始 arena，不参与注入与重写。
@@ -411,15 +420,18 @@ export async function Response($request, $response) {
                                         matchEnum = new MatchEnum(body, parameters.version, $request);
                                         await matchEnum.init();
                                     }
+                                    const credentials = resolveCredentials(Settings, $request?._runtimeEnv);
                                     const enviroments = {
-                                        colorfulClouds: $request?._prefetchedColorfulClouds ?? new ColorfulClouds(providerParameters, Settings?.API?.ColorfulClouds?.Token || "Y2FpeXVuX25vdGlmeQ==", $request?._waitUntil),
+                                        colorfulClouds: prefetchedColorfulCloudsView($request, providerParameters, Settings),
                                         get qWeather() {
-                                            return (this._qWeather ??= new QWeather(providerParameters, Settings?.API?.QWeather?.Token || "bdd98ec1d87747f3a2e8b1741a5af796", Settings?.API?.QWeather?.Host, $request?._waitUntil));
+                                            return (this._qWeather ??= new QWeather(providerParameters, credentials.qweatherToken, credentials.qweatherHost, $request?._waitUntil));
                                         },
                                         get waqi() {
-                                            return (this._waqi ??= new WAQI(parameters, Settings?.API?.WAQI?.Token));
+                                            return (this._waqi ??= new WAQI(parameters, credentials.waqiToken));
                                         },
                                         country: parameters.country,
+                                        credentials,
+                                        authSecret: typeof $request?._runtimeEnv?.PROXY_AUTH_SECRET === "string" ? $request._runtimeEnv.PROXY_AUTH_SECRET.trim() : "",
                                     };
                                     const patch = {};
                                     const replaceWeather = async (name, inject) => {
@@ -429,7 +441,7 @@ export async function Response($request, $response) {
                                             // 凭引用判异即可确认注入，不依赖 metadata 字段比对；
                                             // weatherAlerts 经克隆后引用必异，保留 metadata + 深比较判定。
                                             const isAlerts = name === "weatherAlerts";
-                                            const copy = isAlerts && Array.isArray(original?.alerts) && original.alerts.length > 0 ? structuredClone(original) : original;
+                                            const copy = isAlerts && Array.isArray(original?.alerts) && original.alerts.length > 0 ? cloneWeatherAlerts(original) : original;
                                             const result = await inject(copy, Settings, enviroments);
                                             if (!result || result === original || enviroments.__injectBudget?.expired) return;
                                             if (result?.metadata && result.metadata.temporarilyUnavailable !== true) {
@@ -572,11 +584,35 @@ export async function Response($request, $response) {
  * @param {any} enviroments - 环境变量
  * @returns {Promise<any>} 注入后的当前天气数据
  */
+// 预热实例复用：版本不一致时取共享缓存的输出版本视图，不重复回源；
+// 无预热实例时按凭据解析新建。weatherKitLanguage 与当前分支同步。
+function prefetchedColorfulCloudsView($request, providerParameters, Settings) {
+    const prefetched = $request?._prefetchedColorfulClouds;
+    if (prefetched) {
+        const view = prefetched.version === providerParameters.version ? prefetched : prefetched.withOutputVersion(providerParameters.version);
+        if (providerParameters.weatherKitLanguage) view.weatherKitLanguage = providerParameters.weatherKitLanguage;
+        return view;
+    }
+    const credentials = resolveCredentials(Settings, $request?._runtimeEnv);
+    return new ColorfulClouds(providerParameters, credentials.caiyunToken, $request?._waitUntil);
+}
+
+// weatherAlerts 两层浅拷贝替代 structuredClone：注入只改写顶层字段、
+// metadata 与 alerts[i] 标量字段，嵌套 messages/responses 数组不原地修改。
+function cloneWeatherAlerts(original) {
+    if (!original || typeof original !== "object") return original;
+    return {
+        ...original,
+        metadata: original.metadata && typeof original.metadata === "object" ? { ...original.metadata } : original.metadata,
+        alerts: Array.isArray(original.alerts) ? original.alerts.map(alert => (alert && typeof alert === "object" ? { ...alert } : alert)) : original.alerts,
+    };
+}
+
 function mergeDefinedFields(target, source) {
     const merged = { ...(target ?? {}) };
     if (!source || typeof source !== "object") return merged;
     for (const [key, value] of Object.entries(source)) {
-        if (value !== undefined && value !== null) merged[key] = value;
+        if (value !== undefined && value !== null && !(typeof value === "number" && !Number.isFinite(value))) merged[key] = value;
     }
     return merged;
 }
@@ -707,6 +743,9 @@ export function adaptWK3PrecipitationAmount(patch) {
         const amount = hour.precipitationAmount;
         if (typeof amount === "number" && Number.isFinite(amount)) {
             hour.precipitationAmount = { expected: amount, minimum: amount, maximum: amount };
+        } else if (amount !== undefined && !(amount && typeof amount === "object")) {
+            // 非有限/非数字标量删除，避免 NaN 写入 FlatBuffer 或击穿编码。
+            delete hour.precipitationAmount;
         }
     }
 }
@@ -735,21 +774,32 @@ export function syncCurrentConditionWithNextHour(currentWeather, forecastNextHou
     const minutes = Array.isArray(forecastNextHour.minutes) ? forecastNextHour.minutes : [];
     const summaries = Array.isArray(forecastNextHour.summary) ? forecastNextHour.summary : [];
 
-    // 短临含有效降水时收紧实况有效期至 readTime+120（工程设计值），缓解客户端实况滞后；
-    // 原厂实况已由上方护栏排除，无降水维持原 expireTime。
+    const rawReadTime = Number(currentWeather?.metadata?.readTime ?? forecastNextHour?.metadata?.readTime);
+    const readTime = Number.isFinite(rawReadTime) && rawReadTime > 0 ? rawReadTime : Math.floor(Date.now() / 1000);
+    // 逐分钟预报已整体过期时不钳位末段翻雨，也不收紧有效期。
+    const forecastEnd = Number(forecastNextHour?.forecastEnd);
+    if (Number.isFinite(forecastEnd) && forecastEnd > 0 && readTime >= forecastEnd) return false;
+
+    // 短临含未过期有效降水段时收紧实况有效期至 readTime+120（工程设计值），
+    // 缓解客户端实况滞后；原厂实况已由上方护栏排除，无降水维持原 expireTime。
     let expireChanged = false;
     const cwReadTime = Number(currentWeather?.metadata?.readTime);
-    if (summaries.some(item => item?.clear === false) && Number.isFinite(cwReadTime) && cwReadTime > 0 && currentWeather.metadata) {
-        const tightened = cwReadTime + 120;
-        if (!Number.isFinite(Number(currentWeather.metadata.expireTime)) || Number(currentWeather.metadata.expireTime) > tightened) {
+    const expireBase = Number.isFinite(cwReadTime) && cwReadTime > 0 ? cwReadTime : readTime;
+    const hasUnexpiredRain = summaries.some(item => {
+        if (item?.clear !== false) return false;
+        const end = Number(item?.endTime);
+        return !(Number.isFinite(end) && end > 0 && end <= readTime);
+    });
+    if (hasUnexpiredRain && currentWeather.metadata) {
+        const tightened = expireBase + 120;
+        const curExpire = Number(currentWeather.metadata.expireTime);
+        if (!(Number.isFinite(curExpire) && curExpire > 0) || curExpire > tightened) {
             currentWeather.metadata.expireTime = tightened;
             expireChanged = true;
         }
     }
 
     // 按当前 readTime 定位客户端正在展示的「现在」分钟与摘要段，而非死板读可能已过期 1–2 分钟的 minutes[0]
-    const rawReadTime = Number(currentWeather?.metadata?.readTime ?? forecastNextHour?.metadata?.readTime);
-    const readTime = Number.isFinite(rawReadTime) && rawReadTime > 0 ? rawReadTime : Math.floor(Date.now() / 1000);
     const forecastStart = Number(forecastNextHour?.forecastStart ?? minutes[0]?.startTime);
     let activeIndex = 0;
     if (minutes.length > 0 && Number.isFinite(readTime) && Number.isFinite(forecastStart) && readTime > forecastStart) {
@@ -764,10 +814,16 @@ export function syncCurrentConditionWithNextHour(currentWeather, forecastNextHou
               return readTime >= start && (!(Number.isFinite(end) && end > 0) || readTime < end);
           })
         : undefined;
+    // readTime 早于首段时不回退首段提前翻雨（未来起雨不预同步）。
+    const firstSummaryStart = Number(summaries[0]?.startTime);
+    if (!locatedSummary && summaries.length > 0 && Number.isFinite(firstSummaryStart) && readTime < firstSummaryStart) {
+        return expireChanged;
+    }
     const activeSummary = locatedSummary ?? summaries[0];
 
     // 过期首段防御守卫：若命中的摘要段本身已结束，不污染实况
-    if (Number.isFinite(activeSummary?.endTime) && activeSummary.endTime > 0 && Number.isFinite(readTime) && activeSummary.endTime <= readTime) {
+    const activeSummaryEnd = Number(activeSummary?.endTime);
+    if (Number.isFinite(activeSummaryEnd) && activeSummaryEnd > 0 && Number.isFinite(readTime) && activeSummaryEnd <= readTime) {
         return expireChanged;
     }
     // readTime 命中的当前段为无雨段（如历史降水尾段之后已停雨）：当前未降水，
@@ -824,7 +880,7 @@ export function syncCurrentConditionWithNextHour(currentWeather, forecastNextHou
 
     const isNoRain = NO_RAIN_CONDITIONS.has(currentCondition);
     const isProtectedSevere = PROTECTED_SEVERE_CONDITIONS.has(currentCondition);
-    const isKnownPrecip = Object.prototype.hasOwnProperty.call(PRECIP_PHASE_GROUP, currentCondition);
+    const isKnownPrecip = Object.hasOwn(PRECIP_PHASE_GROUP, currentCondition);
 
     // 无雨 -> 有雨，或降水态内部双向对齐档位与相态（保护强对流/暴雪不降级，绝不降回无雨）
     if (isNoRain || (isKnownPrecip && !isProtectedSevere && hasPerceived && activePerceived >= 0.1)) {
@@ -899,7 +955,7 @@ function logCurrentSyncDiag({ dataSets, country, parameters, enviroments, cwBefo
     const finalCwCond = Array.isArray(effectiveCurrentWeather?.conditionCode)
         ? effectiveCurrentWeather.conditionCode[0]
         : (effectiveCurrentWeather?.conditionCode ?? "NONE");
-    const cwIsPrecip = Object.prototype.hasOwnProperty.call(PRECIP_PHASE_GROUP, finalCwCond) || PROTECTED_SEVERE_CONDITIONS.has(finalCwCond);
+    const cwIsPrecip = Object.hasOwn(PRECIP_PHASE_GROUP, finalCwCond) || PROTECTED_SEVERE_CONDITIONS.has(finalCwCond);
 
     const dsTag = hasCw && hasNh ? "cw+nh" : hasNh ? "nh_only" : "cw_only";
     const isSingleSidePrecip = (dsTag === "nh_only" && nhHasRainOrStart) || (dsTag === "cw_only" && cwIsPrecip);
@@ -936,11 +992,14 @@ function logCurrentSyncDiag({ dataSets, country, parameters, enviroments, cwBefo
  * @returns {string | undefined}
  */
 export function resolveCountryForResponse(url, parameters) {
-    const explicitCountry = url?.searchParams?.get("country")?.toUpperCase();
+    const explicitCountry = url?.searchParams?.get("country")?.trim().toUpperCase();
     if (explicitCountry && explicitCountry !== "CN") return explicitCountry;
-    const lat = Number(parameters?.latitude);
-    const lon = Number(parameters?.longitude);
-    if (Number.isFinite(lat) && Number.isFinite(lon)) {
+    const hasLatitude = parameters?.latitude !== undefined && parameters?.latitude !== null && parameters?.latitude !== "";
+    const hasLongitude = parameters?.longitude !== undefined && parameters?.longitude !== null && parameters?.longitude !== "";
+    const lat = hasLatitude ? Number(parameters.latitude) : NaN;
+    const lon = hasLongitude ? Number(parameters.longitude) : NaN;
+    const coordsValid = Number.isFinite(lat) && lat >= -90 && lat <= 90 && Number.isFinite(lon) && lon >= -180 && lon <= 180;
+    if (coordsValid) {
         // 香港扣除西北角（深圳蛇口/深圳湾口岸）；澳门拆半岛与氹仔/路环双子矩形（释放横琴/湾仔）。
         if (lat >= 22.15 && lat <= 22.50 && lon >= 113.83 && lon <= 114.44 && !(lat >= 22.47 && lon <= 113.96)) return "HK";
         if ((lat >= 22.18 && lat <= 22.216 && lon >= 113.53 && lon <= 113.575) || (lat >= 22.105 && lat < 22.18 && lon >= 113.548 && lon <= 113.60)) return "MO";
@@ -949,8 +1008,10 @@ export function resolveCountryForResponse(url, parameters) {
             (lat >= 23.15 && lat <= 23.85 && lon >= 119.25 && lon <= 119.75)
         ) return "TW";
         if (isInMainlandChina(lat, lon)) return "CN";
-        if (parameters?.country === "CN") return undefined;
+        if (parameters?.country === "CN" || explicitCountry === "CN") return undefined;
     }
+    // 坐标非法且显式 country=CN 时 fail-closed，不按 CN 注入。
+    if (explicitCountry === "CN") return undefined;
     return parameters?.country;
 }
 
@@ -1005,7 +1066,7 @@ const PROTECTED_SEVERE_CONDITIONS = new Set([
     "TROPICAL_STORM",
     "HURRICANE",
 ]);
-const SANITIZE_SKIP_KEYS = new Set(["hours", "minutes", "summary", "condition", "pollutants", "parameters"]);
+const SANITIZE_SKIP_KEYS = new Set(["hours", "minutes", "summary", "condition", "pollutants", "parameters", "comparisons", "changes", "periods", "articles"]);
 
 /**
  * 递归清理对象内所有归属/图标字段：删除 providerLogo，把命中的第三方归属链接统一为苹果官方地址。
@@ -1183,7 +1244,7 @@ async function InjectForecastNextHour(forecastNextHour, Settings, enviroments) {
         // 打一行 WARN 留痕（不含 Token），区分苹果原版保留与彩云快照振荡。
         Console.warn(
             "InjectForecastNextHour",
-            `upstream present, skipped provider: coord=${forecastNextHour?.metadata?.latitude ?? ""},${forecastNextHour?.metadata?.longitude ?? ""} provider=${forecastNextHour?.metadata?.providerName ?? ""} clear=${forecastNextHour?.summary?.[0]?.clear} cond=${JSON.stringify(forecastNextHour?.summary?.[0]?.condition ?? null)}`,
+            `upstream present, skipped provider: coord=${formatCoordBucket(forecastNextHour?.metadata?.latitude, forecastNextHour?.metadata?.longitude)} provider=${forecastNextHour?.metadata?.providerName ?? ""} clear=${forecastNextHour?.summary?.[0]?.clear} cond=${JSON.stringify(forecastNextHour?.summary?.[0]?.condition ?? null)}`,
         );
         markWkSource(enviroments, "nh", false);
         Console.info("✅ InjectForecastNextHour");
@@ -1227,6 +1288,11 @@ async function InjectWeatherAlerts(weatherAlerts, Settings, enviroments) {
     // 仅在已有非空预警集合上合并；无集合或无活跃预警时不拉取外部预警页，直接返回
     // Merge only onto a non-empty collection; skip external alert fetches when alerts is empty.
     if (!weatherAlerts || !Array.isArray(weatherAlerts.alerts) || weatherAlerts.alerts.length === 0) return weatherAlerts;
+    const signDetailsUrl = async () => {
+        if (enviroments?.authSecret && weatherAlerts.detailsUrl) {
+            weatherAlerts.detailsUrl = await appendAlertSignature(weatherAlerts.detailsUrl, enviroments.authSecret);
+        }
+    };
     const isNationalWarningCenter = ["国家预警信息发布中心", "國家預警信息發布中心", "National Early Warning Center"].includes(weatherAlerts?.metadata?.providerName);
     let newWeatherAlerts;
     switch (Settings?.WeatherAlerts?.Provider) {
@@ -1259,6 +1325,7 @@ async function InjectWeatherAlerts(weatherAlerts, Settings, enviroments) {
         weatherAlerts.alerts = WeatherAlerts.mergeAlerts(weatherAlerts?.alerts, newWeatherAlerts?.alerts);
         weatherAlerts.metadata.providerLogo ||= providerNameToLogo(weatherAlerts.metadata.providerName);
     }
+    await signDetailsUrl();
     Console.info("✅ InjectWeatherAlerts");
     return weatherAlerts;
 }
@@ -1326,9 +1393,21 @@ async function InjectAirQuality(airQuality, Settings, Caches, enviroments) {
     const providerName = sourceProviderName ?? "";
 
     // Step7. 合并输出：优先使用可用注入结果，并统一 metadata / pollutants / previousDayComparison
+    const injectedIndexFieldsValid =
+        injectedIndex?.index === undefined ||
+        (Number.isFinite(injectedIndex.index) && injectedIndex.index >= 0 && Number.isFinite(injectedIndex.categoryIndex) && injectedIndex.categoryIndex >= 0);
+    const injectedIndexSpread = injectedIndex?.metadata && !injectedIndex.metadata.temporarilyUnavailable ? { ...injectedIndex } : {};
+    if (!injectedIndexFieldsValid) {
+        // 无效指数（-1/NaN）不覆盖苹果原厂 index/categoryIndex/scale，污染物仍可注入。
+        delete injectedIndexSpread.index;
+        delete injectedIndexSpread.categoryIndex;
+        delete injectedIndexSpread.scale;
+        delete injectedIndexSpread.primaryPollutant;
+        delete injectedIndexSpread.isSignificant;
+    }
     airQuality = {
         ...airQuality,
-        ...(injectedIndex?.metadata && !injectedIndex.metadata.temporarilyUnavailable ? injectedIndex : {}),
+        ...injectedIndexSpread,
         metadata: {
             ...(airQuality?.metadata ? airQuality.metadata : injectedPollutants?.metadata),
             providerName,
@@ -1343,7 +1422,7 @@ async function InjectAirQuality(airQuality, Settings, Caches, enviroments) {
     // 苹果无 airQuality、污染物注入成功但指数注入失败时，输出缺 scale/index/categoryIndex，
     // 不得标记可用；苹果原版指数仍可用时（指数注入失败但原版保留）不强制不可用。
     const indexUnavailable = !injectedIndex?.metadata || injectedIndex.metadata.temporarilyUnavailable === true;
-    const hasUsableIndex = Number.isFinite(airQuality.index) && typeof airQuality.scale === "string" && airQuality.scale !== "" && Number.isFinite(airQuality.categoryIndex);
+    const hasUsableIndex = Number.isFinite(airQuality.index) && airQuality.index >= 0 && typeof airQuality.scale === "string" && airQuality.scale !== "" && Number.isFinite(airQuality.categoryIndex) && airQuality.categoryIndex > 0;
     if (indexUnavailable && !hasUsableIndex) airQuality.metadata.temporarilyUnavailable = true;
     if (Console.logLevel === "DEBUG" || Console.logLevel === "ALL") Console.debug(`airQuality: ${JSON.stringify(airQuality, null, 2)}`);
     return airQuality;
@@ -1397,7 +1476,7 @@ async function InjectIndex(airQuality, Settings, enviroments) {
         }
         // TODO
         case "WAQI": {
-            if (Settings?.API?.WAQI?.Token) {
+            if (enviroments?.credentials?.waqiToken ?? Settings?.API?.WAQI?.Token) {
                 return await enviroments.waqi.AQI2();
             } else {
                 const Nearest = await enviroments.waqi.Nearest();

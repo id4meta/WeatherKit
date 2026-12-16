@@ -2,13 +2,13 @@ import assert from "node:assert/strict";
 import test, { beforeEach } from "node:test";
 
 globalThis.$environment = { "surge-version": "test" };
-globalThis.$persistentStore = undefined;
+globalThis.$persistentStore = { read: () => null, write: () => true };
 
 const [{ default: setENV }, { default: database }] = await Promise.all([import("../src/function/setENV.mjs"), import("../src/function/database.mjs")]);
 
 beforeEach(() => {
-    globalThis.$argument = undefined;
-    globalThis.$persistentStore = undefined;
+    globalThis.$argument = {};
+    globalThis.$persistentStore = { read: () => null, write: () => true };
 });
 
 test("setENV memoizes the default environment and returns independent copies", () => {
@@ -28,7 +28,7 @@ test("setENV honors $argument overrides instead of memoizing", () => {
     globalThis.$argument = { LogLevel: "DEBUG" };
     const overridden = setENV("iRingo", "WeatherKit", database);
     assert.equal(overridden.Settings.LogLevel, "DEBUG");
-    globalThis.$argument = undefined;
+    globalThis.$argument = {};
     const fallback = setENV("iRingo", "WeatherKit", database);
     assert.notEqual(fallback.Settings.LogLevel, "DEBUG", "clearing the override must restore the default");
 });
@@ -68,14 +68,14 @@ test("setENV fast path skips getStorage on repeated default calls and bypasses c
     const overridden = setENV("iRingo", "WeatherKit", counted);
     assert.equal(overridden.Settings.LogLevel, "DEBUG");
     assert.ok(reads > beforeArgument, "$argument override must bypass the fast path");
-    globalThis.$argument = undefined;
+    globalThis.$argument = {};
     // Storage 覆盖：绕过缓存，重新解析。
     const beforeStore = reads;
     globalThis.$persistentStore = { read: () => JSON.stringify({ LogLevel: "DEBUG" }), write: () => true };
     const stored = setENV("iRingo", "WeatherKit", counted);
     assert.equal(typeof stored.Settings, "object");
     assert.ok(reads > beforeStore, "persistent-store override must bypass the fast path");
-    globalThis.$persistentStore = undefined;
+    globalThis.$persistentStore = { read: () => null, write: () => true };
 });
 
 test("setENV fast path hits on production lowercase query string and bypasses on uppercase override key", () => {
@@ -101,5 +101,5 @@ test("setENV fast path hits on production lowercase query string and bypasses on
     globalThis.$argument = "timezone=Asia/Shanghai&LogLevel=DEBUG";
     setENV("iRingo", "WeatherKit", counted);
     assert.ok(reads > beforeOverride, "uppercase override key must bypass the fast path");
-    globalThis.$argument = undefined;
+    globalThis.$argument = {};
 });
