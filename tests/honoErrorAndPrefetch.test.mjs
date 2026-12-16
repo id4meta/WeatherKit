@@ -139,16 +139,16 @@ function createMockFetch(fetchCalls) {
     };
 }
 
-test("onError returns a generic Internal Server Error without leaking the cause", async () => {
+test("onError returns a generic Bad Gateway for upstream failures without leaking the cause", async () => {
     const originalFetch = globalThis.fetch;
     globalThis.fetch = async () => {
         throw new Error("upstream exploded with secret detail");
     };
     try {
         const res = await app.request("https://weatherkit.test/api/v3/weather/zh-Hans/22.54/114.06?country=CN&dataSets=currentWeather", { headers: { "User-Agent": "Weather/1.0" } });
-        assert.equal(res.status, 500);
+        assert.equal(res.status, 502);
         const text = await res.text();
-        assert.equal(text, "Internal Server Error");
+        assert.equal(text, "Bad Gateway");
         assert.equal(text.includes("secret detail"), false);
     } finally {
         globalThis.fetch = originalFetch;

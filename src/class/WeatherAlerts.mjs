@@ -168,7 +168,12 @@ export default class WeatherAlerts {
 
     static #IsPlaceholderExpireTime(value) {
         if (value == null || value === "") return false;
-        if (typeof value === "number") return !Number.isFinite(value) || value >= 253370764800;
+        // 毫秒时间戳（>=1e12）与秒时间戳分别比对 9999 占位阈值，合法毫秒值不误杀。
+        const numeric = typeof value === "number" ? value : /^\d+(\.\d+)?$/.test(String(value).trim()) ? Number(value) : NaN;
+        if (typeof value === "number" || Number.isFinite(numeric)) {
+            if (!Number.isFinite(numeric)) return true;
+            return Math.abs(numeric) >= 1e12 ? numeric >= 253370764800000 : numeric >= 253370764800;
+        }
         const text = String(value).trim();
         if (!text) return false;
         if (text.startsWith("9999-12-31") || text.startsWith("+010000") || text.startsWith("10000-")) return true;
@@ -205,7 +210,9 @@ export default class WeatherAlerts {
 
     static #ToUnixSeconds(value) {
         if (value == null || value === "") return undefined;
-        if (typeof value === "number") return Number.isFinite(value) ? value : undefined;
+        const numeric = typeof value === "number" ? value : /^\d+(\.\d+)?$/.test(String(value).trim()) ? Number(value) : NaN;
+        if (Number.isFinite(numeric)) return Math.abs(numeric) >= 1e12 ? Math.trunc(numeric / 1000) : numeric;
+        if (typeof value === "number") return undefined;
         const time = new Date(value).getTime();
         return Number.isNaN(time) ? undefined : Math.trunc(time / 1000);
     }

@@ -145,7 +145,7 @@ export default class ForecastNextHour {
     static WeatherCondition(sentence) {
         Console.info("☑️ WeatherCondition", `sentence: ${sentence}`);
         // 完整短语排在通用词前，首次命中即可，避免“雨夹雪”又被“雪”覆盖。
-        const weatherCondition = ForecastNextHour.#WeatherConditionEntries.find(([key]) => sentence.includes(key))?.[1] ?? "CLEAR";
+        const weatherCondition = ForecastNextHour.#WeatherConditionEntries.find(([key]) => String(sentence ?? "").includes(key))?.[1] ?? "CLEAR";
         Console.info(`✅ WeatherCondition: ${weatherCondition}`);
         return weatherCondition;
     }
@@ -322,18 +322,18 @@ export default class ForecastNextHour {
 
         // 连续降水段内部 3 点轻度加权平滑（[0.25, 0.5, 0.25]，不改变起止边界）；
         // 平滑结果跨越 condition 分档（>2 / >1 / >=0.1）时保留原值，不削平中大雨峰值。
-        for (const minute of minutes) if (!Number.isFinite(minute?.perceivedPrecipitationIntensity)) minute.perceivedPrecipitationIntensity = 0;
+        for (const minute of minutes) if (minute && typeof minute === "object" && !Number.isFinite(minute.perceivedPrecipitationIntensity)) minute.perceivedPrecipitationIntensity = 0;
         const band = value => (value > 2 ? 3 : value > 1 ? 2 : value >= 0.1 ? 1 : 0);
-        const smoothed = minutes.map(m => m.perceivedPrecipitationIntensity);
+        const smoothed = minutes.map(m => m?.perceivedPrecipitationIntensity);
         for (let i = 1; i < minutes.length - 1; i++) {
-            if (!minutes[i - 1].clear && !minutes[i].clear && !minutes[i + 1].clear) {
+            if (minutes[i - 1] && minutes[i] && minutes[i + 1] && !minutes[i - 1].clear && !minutes[i].clear && !minutes[i + 1].clear) {
                 const val = 0.25 * minutes[i - 1].perceivedPrecipitationIntensity + 0.5 * minutes[i].perceivedPrecipitationIntensity + 0.25 * minutes[i + 1].perceivedPrecipitationIntensity;
                 const candidate = Math.trunc(Math.min(3, Math.max(0.1, val)) * 1000) / 1000;
                 if (band(candidate) === band(minutes[i].perceivedPrecipitationIntensity)) smoothed[i] = candidate;
             }
         }
         for (let i = 1; i < minutes.length - 1; i++) {
-            minutes[i].perceivedPrecipitationIntensity = smoothed[i];
+            if (minutes[i] && typeof minutes[i] === "object") minutes[i].perceivedPrecipitationIntensity = smoothed[i];
         }
         return minutes;
     }

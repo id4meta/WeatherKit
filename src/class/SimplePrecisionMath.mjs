@@ -21,7 +21,7 @@ export default class SimplePrecisionMath {
      */
     static multiply(a, b, decimals = 12) {
         const result = Number(a) * Number(b);
-        return Number.isFinite(result) ? Number(result.toFixed(decimals)) : result;
+        return Number.isFinite(result) ? Number(result.toFixed(Math.min(100, Math.max(0, decimals)))) : result;
     }
 
     /**
@@ -32,19 +32,20 @@ export default class SimplePrecisionMath {
             throw new Error("除数不能为0");
         }
         const result = Number(a) / Number(b);
-        return Number.isFinite(result) ? Number(result.toFixed(decimals)) : result;
+        return Number.isFinite(result) ? Number(result.toFixed(Math.min(100, Math.max(0, decimals)))) : result;
     }
 
     /**
      * 加法
      */
     static add(a, b, decimals = 15) {
+        if (!Number.isFinite(a) || !Number.isFinite(b)) return Number(a) + Number(b);
         const numA = Number(a.toFixed(decimals));
         const numB = Number(b.toFixed(decimals));
 
         const lenA = SimplePrecisionMath.getDecimalLength(numA);
         const lenB = SimplePrecisionMath.getDecimalLength(numB);
-        const maxLen = Math.max(lenA, lenB);
+        const maxLen = Math.min(12, Math.max(lenA, lenB));
         const factor = 10 ** maxLen;
 
         const intA = Math.round(numA * factor);
@@ -57,12 +58,13 @@ export default class SimplePrecisionMath {
      * 减法
      */
     static subtract(a, b, decimals = 15) {
+        if (!Number.isFinite(a) || !Number.isFinite(b)) return Number(a) - Number(b);
         const numA = Number(a.toFixed(decimals));
         const numB = Number(b.toFixed(decimals));
 
         const lenA = SimplePrecisionMath.getDecimalLength(numA);
         const lenB = SimplePrecisionMath.getDecimalLength(numB);
-        const maxLen = Math.max(lenA, lenB);
+        const maxLen = Math.min(12, Math.max(lenA, lenB));
         const factor = 10 ** maxLen;
 
         const intA = Math.round(numA * factor);

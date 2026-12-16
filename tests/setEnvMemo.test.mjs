@@ -34,7 +34,7 @@ test("setENV honors $argument overrides instead of memoizing", () => {
 });
 
 test("setENV skips memoization when a persistent-store override exists", () => {
-    globalThis.$persistentStore = { read: () => JSON.stringify({ LogLevel: "DEBUG" }), write: () => true };
+    globalThis.$persistentStore = { read: () => JSON.stringify({ WeatherKit: { Settings: { LogLevel: "DEBUG" } } }), write: () => true };
     const first = setENV("iRingo", "WeatherKit", database);
     const second = setENV("iRingo", "WeatherKit", database);
     assert.notEqual(first.Settings, second.Settings, "each call must re-parse when a persistent override may exist");
@@ -71,7 +71,7 @@ test("setENV fast path skips getStorage on repeated default calls and bypasses c
     globalThis.$argument = {};
     // Storage 覆盖：绕过缓存，重新解析。
     const beforeStore = reads;
-    globalThis.$persistentStore = { read: () => JSON.stringify({ LogLevel: "DEBUG" }), write: () => true };
+    globalThis.$persistentStore = { read: () => JSON.stringify({ WeatherKit: { Settings: { LogLevel: "DEBUG" } } }), write: () => true };
     const stored = setENV("iRingo", "WeatherKit", counted);
     assert.equal(typeof stored.Settings, "object");
     assert.ok(reads > beforeStore, "persistent-store override must bypass the fast path");

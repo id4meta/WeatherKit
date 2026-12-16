@@ -136,10 +136,12 @@ test("availability JSON tolerates invalid bodies and rewrites bodyBytes with cle
 function historicalBody() {
     const cnHour = new Date(Date.now() + 8 * 3600 * 1000).getUTCHours();
     const pad = n => String(n).padStart(2, "0");
+    const yesterday = new Date(Date.now() + 8 * 3600 * 1000 - 24 * 3600 * 1000);
+    const ymd = `${yesterday.getUTCFullYear()}-${pad(yesterday.getUTCMonth() + 1)}-${pad(yesterday.getUTCDate())}`;
     return {
         code: "200",
         fxLink: "https://www.qweather.com/",
-        airHourly: [{ pubTime: `2026-12-14T${pad(cnHour)}:00+08:00`, aqi: "42", level: "2", primary: "pm25", pm25: "30" }],
+        airHourly: [{ pubTime: `${ymd}T${pad(cnHour)}:00+08:00`, aqi: "42", level: "2", primary: "pm25", pm25: "30" }],
     };
 }
 

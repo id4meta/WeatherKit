@@ -1,14 +1,10 @@
 import { Console, Storage } from "@nsnanocat/util";
-import AirQualityScale from "../class/AirQualityScale.mjs";
-import ColorfulClouds from "../class/ColorfulClouds.mjs";
-import QWeather from "../class/QWeather.mjs";
-import WeatherAlerts from "../class/WeatherAlerts.mjs";
 import database from "../function/database.mjs";
 import parseWeatherKitURL from "../function/parseWeatherKitURL.mjs";
 import setENV from "../function/setENV.mjs";
 import { resolveCredentials } from "../function/credentials.mjs";
 import { sanitizeErrorMessage } from "../function/sanitizeLog.mjs";
-import { resolveCountryForResponse } from "./Response.mjs";
+import { resolveCountryForResponse } from "../function/resolveCountry.mjs";
 
 // /api/v1/airQualityScale/ 静态构建响应缓存：key `${language}:${scaleName}`。
 const airQualityScaleCache = new Map();
@@ -43,6 +39,7 @@ export async function Request($request) {
      * @type {{Settings: import('./types').Settings}}
      */
     const { Settings, Caches, Configs } = setENV("iRingo", "WeatherKit", database, $request?._argument);
+    let resolvedCountrySnapshot;
     // 方法判断
     switch ($request.method) {
         case "POST":
@@ -133,7 +130,7 @@ export async function Request($request) {
                                     if (version === "v1" && language && (scaleName === "HK.AQHI" || scaleName === "CN.AQHI")) {
                                         const scaleCacheKey = `${language.toLowerCase()}:${scaleName}`;
                                         const cachedScale = airQualityScaleCache.get(scaleCacheKey);
-                                        const builtScale = cachedScale ?? new AirQualityScale().Build(language, scaleName);
+                                        const builtScale = cachedScale ?? new (await import("../class/AirQualityScale.mjs")).default().Build(language, scaleName);
                                         if (builtScale) {
                                             stripConditionalHeaders($request?.headers);
                                             url.pathname = `/api/v1/airQualityScale/${language}/${scaleName}`;
@@ -156,6 +153,7 @@ export async function Request($request) {
                                     // 国行设备发出的港澳台请求带 country=CN：发往苹果上游前改写为 HK/MO/TW，
                                     // 由上游直接返回港澳台原厂 AQI（第 40 轮）。
                                     const resolvedCountry = resolveCountryForResponse(url, parameters);
+                                    resolvedCountrySnapshot = { value: resolvedCountry, countryParam: url.searchParams.get("country") };
                                     if (resolvedCountry === "CN") {
                                         stripConditionalHeaders($request?.headers);
                                     }
@@ -201,7 +199,8 @@ export async function Request($request) {
     $request._wkContext = {
         env: { Settings, Caches, Configs },
         parameters,
-        country: resolveCountryForResponse(url, parameters),
+        // country 参数未被后续改写时复用已判定结果；改写过（港澳台/gcc）则按最终 URL 重判。
+        country: resolvedCountrySnapshot && resolvedCountrySnapshot.countryParam === url.searchParams.get("country") ? resolvedCountrySnapshot.value : resolveCountryForResponse(url, parameters),
     };
     return { $request, $response };
 }
@@ -221,6 +220,7 @@ async function GetWeatherAlerts(identifier, parameters, Settings, headers, waitU
         switch (true) {
             case /^[a-z0-9'-]{1,64}-[0-9]{9}$/i.test(identifier): {
                 Console.info("☑️ QWeather.FetchWeatherAlertPage", `ids: ${identifier}`);
+                const [{ default: QWeather }, { default: WeatherAlerts }] = await Promise.all([import("../class/QWeather.mjs"), import("../class/WeatherAlerts.mjs")]);
                 const source = await QWeather.FetchWeatherAlertPage(identifier, parameters.language, headers, waitUntil);
                 body = WeatherAlerts.Build(source, {
                     attributionUrl: QWeather.BuildWeatherAlertPageURL(identifier, parameters.language, false),
@@ -239,6 +239,7 @@ async function GetWeatherAlerts(identifier, parameters, Settings, headers, waitU
                 switch (Settings?.WeatherAlerts?.Provider) {
                     case "ColorfulClouds": {
                         Console.info("☑️ ColorfulClouds.WeatherAlert", `ids: ${identifier}`);
+                        const [{ default: ColorfulClouds }, { default: WeatherAlerts }] = await Promise.all([import("../class/ColorfulClouds.mjs"), import("../class/WeatherAlerts.mjs")]);
                         const colorfulClouds = new ColorfulClouds(parameters, credentials.caiyunToken, waitUntil);
                         const source = await colorfulClouds.WeatherAlert();
                         body = WeatherAlerts.Build(source, {
@@ -251,6 +252,7 @@ async function GetWeatherAlerts(identifier, parameters, Settings, headers, waitU
                     }
                     case "QWeatherWeb":
                     case "QWeather": {
+                        const [{ default: QWeather }, { default: WeatherAlerts }] = await Promise.all([import("../class/QWeather.mjs"), import("../class/WeatherAlerts.mjs")]);
                         const qWeather = new QWeather(parameters, credentials.qweatherToken, credentials.qweatherHost, waitUntil);
                         body = WeatherAlerts.Build(await qWeather.WeatherAlert(), {
                             attributionUrl: "https://www.12379.cn/",

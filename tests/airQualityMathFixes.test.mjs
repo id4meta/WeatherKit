@@ -47,10 +47,13 @@ test("P0-4 amount 非有限不崩溃，index 返回 -1", () => {
     }
 });
 
-test("P0-4 amount 低于最小值返回 min index", () => {
-    const result = waqiCN(-5);
-    assert.equal(result.pollutants[0].index, 0);
-    assert.equal(result.index, 0);
+test("P0-4 amount 负数（含缺失哨兵）不评分为 0，标记不可用", () => {
+    for (const amount of [-5, -1]) {
+        const result = waqiCN(amount);
+        assert.equal(result.pollutants[0].index, -1);
+        assert.equal(result.index, -1);
+        assert.equal(result.metadata.temporarilyUnavailable, true);
+    }
 });
 
 test("P0-4 SimplePrecisionMath 科学计数法乘除不归零/不无穷", () => {

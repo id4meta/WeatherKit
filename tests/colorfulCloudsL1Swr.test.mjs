@@ -452,7 +452,11 @@ test("upstream timeout aborts the in-flight request via AbortController", async 
     globalThis.AbortController = SpyAbortController;
     globalThis.fetch = () => new Promise(() => {});
     globalThis.caches = undefined;
-    t.mock.timers.enable({ apis: ["setTimeout"] });
+    try {
+        t.mock.timers.enable({ apis: ["setTimeout"] });
+    } catch {
+        t.mock.timers.enable(["setTimeout"]);
+    }
     try {
         const pending = newInstance().CurrentWeather();
         t.mock.timers.tick(3000);

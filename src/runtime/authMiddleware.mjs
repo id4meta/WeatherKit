@@ -82,6 +82,16 @@ export async function appendAlertSignature(detailsUrl, secret) {
     }
 }
 
+// Pages 中间件与 Hono 入口同 isolate 同请求对象时，标记已通过校验避免重复解析与签名校验；
+// 对象身份不可由外部伪造，未命中标记时 Hono 仍完整校验（Workers 等入口不受影响）。
+const accessCheckedRequests = new WeakSet();
+export function markAccessChecked(request) {
+    if (request && (typeof request === "object" || typeof request === "function")) accessCheckedRequests.add(request);
+}
+export function isAccessChecked(request) {
+    return Boolean(request && (typeof request === "object" || typeof request === "function") && accessCheckedRequests.has(request));
+}
+
 const headerValue = (headers, name) => {
     if (!headers) return "";
     if (typeof headers.get === "function") return headers.get(name) || "";

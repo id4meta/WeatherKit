@@ -159,7 +159,7 @@ test("response WeatherAlert injection only selects and merges provider slot obje
         const source = await readFile(new URL(path, import.meta.url), "utf8");
         const injectWeatherAlerts = source.match(/async function InjectWeatherAlerts\([\s\S]*?(?=\n\/\*\*)/)?.[0] ?? "";
 
-        assert.match(source, /case "weatherAlerts": \{[\s\S]*const weatherAlertsResult = await InjectWeatherAlerts\(body\.weatherAlerts, Settings, enviroments\);[\s\S]*if \(!enviroments\.__injectBudget\?\.expired\) body\.weatherAlerts = weatherAlertsResult;/);
+        assert.match(source, /case "weatherAlerts": \{[\s\S]*const weatherAlertsResult = await InjectWeatherAlerts\(alertsCopy, Settings, enviroments\);[\s\S]*if \(!enviroments\.__injectBudget\?\.expired\) body\.weatherAlerts = weatherAlertsResult;/);
         assert.match(injectWeatherAlerts, /newWeatherAlerts = await enviroments\.colorfulClouds\.WeatherAlert\(\)/);
         assert.match(injectWeatherAlerts, /newWeatherAlerts = await enviroments\.qWeather\.WeatherAlert\(\)/);
         assert.match(injectWeatherAlerts, /newWeatherAlerts = await enviroments\.qWeather\.WeatherAlertWeb\(weatherAlerts\?\.detailsUrl\)/);
@@ -694,7 +694,7 @@ test("only ColorfulClouds realtime requests and caches v2.6 alerts", async () =>
 
     assert.match(source, /\/realtime\?[^\n]*alert=true/);
     for (const endpoint of ["minutely", "hourly", "daily"]) assert.doesNotMatch(source, new RegExp(`/${endpoint}\\?[^\\n]*alert=true`), endpoint);
-    assert.match(source, /switch \(body\?\.result\?\.realtime\?\.status\)[\s\S]*switch \(body\?\.result\?\.alert\?\.status\) \{\s*case "ok":\s*this\.#cache\.alert = body\.result\.alert;/);
+    assert.match(source, /switch \(body\?\.result\?\.realtime\?\.status\)[\s\S]*switch \(body\?\.result\?\.alert\?\.status\) \{\s*case "ok":\s*this\.#state\.cache\.alert = body\.result\.alert;/);
     assert.match(source, /l1Realtime\.body\?\.result\?\.alert\?\.status === "ok"/, "L1 quick path also restores cached alerts");
 });
 

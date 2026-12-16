@@ -437,8 +437,9 @@ export default class AirQuality {
             return -1;
         }
 
-        if (!Number.isFinite(pollutant?.amount)) {
-            Console.error("PollutantsToIndexes", `${pollutantType}的含量无效（非有限数值）：${pollutant?.amount}`);
+        if (!Number.isFinite(pollutant?.amount) || pollutant.amount < 0) {
+            // 负数（含缺失哨兵 -1）不是有效浓度，不得评分为指数 0。
+            Console.error("PollutantsToIndexes", `${pollutantType}的含量无效（非有限数值或负数）：${pollutant?.amount}`);
             return -1;
         }
 
@@ -507,7 +508,7 @@ export default class AirQuality {
      * - 若标准所需污染物缺失，返回该污染物 index=-1。
      */
     static #PollutantsToIndexes(pollutants = [], pollutantScales) {
-        return pollutants.map(pollutant => {
+        return pollutants.filter(pollutant => pollutant && typeof pollutant === "object").map(pollutant => {
             const index = AirQuality.#ComputePollutantIndex(pollutant, pollutant.pollutantType, pollutantScales?.[pollutant.pollutantType], AirQuality.Config.Units.Friendly);
             pollutant.index = index;
             return pollutant;
@@ -617,7 +618,7 @@ export default class AirQuality {
             isSignificant: primaryPollutant.categoryIndex >= scale.categories.significantIndex,
             categoryIndex: primaryPollutant.categoryIndex,
             pollutants: newPollutants,
-            metadata: { providerName: "iRingo", temporarilyUnavailable: false },
+            metadata: { providerName: "iRingo", temporarilyUnavailable: !(primaryPollutant.index >= 0 && primaryPollutant.categoryIndex > 0) },
             primaryPollutant: primaryPollutant.pollutantType,
             scale: AirQuality.ToWeatherKitScale(scale.weatherKitScale),
         };
@@ -652,7 +653,7 @@ export default class AirQuality {
         const { ugm3 } = AirQuality.Config.Units.WeatherKit;
 
         // 先做单位转换（目标单位均为 µg/m³）
-        const convertedPollutants = stpConversionFactors ? AirQuality.ConvertUnits(pollutants, stpConversionFactors, scale.pollutants) : pollutants;
+        const convertedPollutants = (stpConversionFactors ? AirQuality.ConvertUnits(pollutants, stpConversionFactors, scale.pollutants) : pollutants.map(pollutant => (pollutant && typeof pollutant === "object" ? { ...pollutant } : pollutant))).filter(pollutant => pollutant && typeof pollutant === "object");
 
         // 按 pollutantType 索引浓度
         const getAmount = type => {
@@ -734,7 +735,7 @@ export default class AirQuality {
 
         const stpConversionFactors = options?.stpConversionFactors;
         const { ugm3 } = AirQuality.Config.Units.WeatherKit;
-        const convertedPollutants = stpConversionFactors ? AirQuality.ConvertUnits(pollutants, stpConversionFactors, scale.pollutants) : pollutants;
+        const convertedPollutants = (stpConversionFactors ? AirQuality.ConvertUnits(pollutants, stpConversionFactors, scale.pollutants) : pollutants.map(pollutant => (pollutant && typeof pollutant === "object" ? { ...pollutant } : pollutant))).filter(pollutant => pollutant && typeof pollutant === "object");
 
         const getAmount = type => {
             const p = convertedPollutants.find(({ pollutantType }) => pollutantType === type);
@@ -1023,7 +1024,7 @@ export default class AirQuality {
                         { categoryIndex: 3, indexes: [101, 150] }, // 轻度污染
                         { categoryIndex: 4, indexes: [151, 200] }, // 中度污染
                         { categoryIndex: 5, indexes: [201, 300] }, // 重度污染
-                        { categoryIndex: 6, indexes: [301, 500] }, // 严重污染
+                        { categoryIndex: 6, indexes: [301, Number.POSITIVE_INFINITY] }, // 严重污染
                     ],
                 },
                 pollutants: {
@@ -1212,7 +1213,7 @@ export default class AirQuality {
                         { categoryIndex: 3, indexes: [101, 150] }, // 轻度污染
                         { categoryIndex: 4, indexes: [151, 200] }, // 中度污染
                         { categoryIndex: 5, indexes: [201, 300] }, // 重度污染
-                        { categoryIndex: 6, indexes: [301, 500] }, // 严重污染
+                        { categoryIndex: 6, indexes: [301, Number.POSITIVE_INFINITY] }, // 严重污染
                     ],
                 },
                 pollutants: {

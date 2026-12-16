@@ -161,11 +161,13 @@ test("QWeather YesterdayAirQuality matches the CN hour by pubTime, not array ind
     const cnHour = new Date(Date.now() + 8 * 3600 * 1000).getUTCHours();
     const otherHour = (cnHour + 5) % 24;
     const pad = n => String(n).padStart(2, "0");
+    const yesterday = new Date(Date.now() + 8 * 3600 * 1000 - 24 * 3600 * 1000);
+    const ymd = `${yesterday.getUTCFullYear()}-${pad(yesterday.getUTCMonth() + 1)}-${pad(yesterday.getUTCDate())}`;
     // 故意把匹配小时放在下标 0（与 cnHour 不一致时下标法会取错），
     // 另一条放后面；按 pubTime 东八区小时精确匹配应取 aqi 88。
     const airHourly = [
-        { pubTime: `2026-12-14T${pad(cnHour)}:00+08:00`, aqi: "88", level: "2", primary: "pm25", pm25: "60" },
-        { pubTime: `2026-12-14T${pad(otherHour)}:00+08:00`, aqi: "30", level: "1", primary: "pm10", pm10: "20" },
+        { pubTime: `${ymd}T${pad(cnHour)}:00+08:00`, aqi: "88", level: "2", primary: "pm25", pm25: "60" },
+        { pubTime: `${ymd}T${pad(otherHour)}:00+08:00`, aqi: "30", level: "1", primary: "pm10", pm10: "20" },
     ];
     globalThis.$httpClient = {
         get(request, callback) {

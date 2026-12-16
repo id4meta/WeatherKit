@@ -114,6 +114,7 @@
 | `src/class/HonoWorkerAdapter.mjs` | 响应写回、Gzip、头处理 |
 | `src/function/database.mjs` | 生效配置（供应商、量表、日志级别） |
 | `src/function/mainlandChinaFence.mjs` | 大陆及管辖海域地理围栏 |
+| `src/function/resolveCountry.mjs` | 国家判定（轻量模块，冷启动不加载响应改写） |
 | `src/function/setENV.mjs` | 环境与参数解析、记忆化 |
 | `modules/` / `template/` | Surge 等客户端 Rewrite 模块与模板（QUIC 排除 mask-api.icloud.com，含 v3 与 airQualityScale 规则） |
 | `tests/` | 单元测试（`node --test`） |
@@ -121,7 +122,7 @@
 ## 测试
 
 - 运行：`node --test`
-- 现状：413 项，367 通过、46 失败、0 跳过。46 项失败全部为本地缺真实协议编解码包（`@nsringo/weatherkit` 不在公开 npm registry），与业务代码无关，失败名录无新增。
+- 现状：436 项，390 通过、46 失败、0 跳过。46 项失败全部为本地缺真实协议编解码包（`@nsringo/weatherkit` 不在公开 npm registry），与业务代码无关，失败名录无新增。
 - 覆盖重点：逐分钟曲线与相态、实况同步、地理围栏边界、缓存与 SWR、Singleflight、预警组装、WK3 形态适配、请求路由与头处理。
 
 ## 已知限制

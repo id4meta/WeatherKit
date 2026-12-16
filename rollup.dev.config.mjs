@@ -9,6 +9,7 @@ export default [
         output: {
             file: "./dist/request.dev.bundle.js",
             format: "es",
+            inlineDynamicImports: true,
             banner: chunk => `console.log('Date: ${new Date().toLocaleString("zh-CN", { timeZone: "PRC" })}');\nconsole.log('Version: ${pkg.version ?? "dev"}');\nconsole.log('${chunk.fileName}');\nconsole.log('${pkg.displayName} β');\n/* ${pkg.homepage} */`,
         },
         plugins: [
@@ -28,6 +29,7 @@ export default [
         output: {
             file: "./dist/response.dev.bundle.js",
             format: "es",
+            inlineDynamicImports: true,
             banner: chunk => `console.log('Date: ${new Date().toLocaleString("zh-CN", { timeZone: "PRC" })}');\nconsole.log('Version: ${pkg.version ?? "dev"}');\nconsole.log('${chunk.fileName}');\nconsole.log('${pkg.displayName} β');\n/* ${pkg.homepage} */`,
         },
         plugins: [

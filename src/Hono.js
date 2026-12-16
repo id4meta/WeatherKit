@@ -1,14 +1,13 @@
 import { Hono } from "hono/tiny";
 import HonoWorkerAdapter from "./class/HonoWorkerAdapter.mjs";
 import { Request } from "./process/Request.mjs";
-import { Response, resolveCountryForResponse } from "./process/Response.mjs";
-import ColorfulClouds from "./class/ColorfulClouds.mjs";
+import { resolveCountryForResponse } from "./function/resolveCountry.mjs";
 import database from "./function/database.mjs";
 import parseWeatherKitURL from "./function/parseWeatherKitURL.mjs";
 import setENV from "./function/setENV.mjs";
 import { resolveCredentials } from "./function/credentials.mjs";
 import { sanitizeErrorMessage } from "./function/sanitizeLog.mjs";
-import { checkAccess } from "./runtime/authMiddleware.mjs";
+import { checkAccess, isAccessChecked } from "./runtime/authMiddleware.mjs";
 
 // Apple 上游原生 fetch + AbortController 超时：CN 分支总超时 4000 ms（工程设计值，
 // 与注入预算 5200 ms 对齐）；二进制 FlatBuffer 只保留 bodyBytes，不做 UTF-8 解码。
@@ -21,9 +20,18 @@ async function fetchUpstreamWithTimeout($request, timeoutMs = 4000) {
         if ($request.body !== undefined && $request.method !== "GET" && $request.method !== "HEAD") init.body = $request.body;
         const response = await globalThis.fetch($request.url, init);
         const headers = {};
-        try {
-            for (const [key, value] of response.headers?.entries?.() ?? []) headers[key] = value;
-        } catch {}
+        if (typeof response.headers?.entries === "function") {
+            try {
+                for (const [key, value] of response.headers.entries()) headers[key] = value;
+            } catch {}
+            // set-cookie 不得被 entries 合并为单值，保留数组形态供写回逐条 append。
+            try {
+                const setCookies = response.headers.getSetCookie?.();
+                if (Array.isArray(setCookies) && setCookies.length > 0) headers["set-cookie"] = setCookies;
+            } catch {}
+        } else if (response.headers && typeof response.headers === "object") {
+            for (const [key, value] of Object.entries(response.headers)) if (value != null) headers[key] = value;
+        }
         if (typeof response.headers?.get === "function") {
             const contentType = response.headers.get("content-type");
             if (contentType && !headers["content-type"]) headers["Content-Type"] = contentType;
@@ -36,6 +44,9 @@ async function fetchUpstreamWithTimeout($request, timeoutMs = 4000) {
             result.bodyBytes = await response.arrayBuffer();
         }
         return result;
+    } catch (error) {
+        if (error && typeof error === "object") error.__upstream = true;
+        throw error;
     } finally {
         if (timeoutId !== undefined) clearTimeout(timeoutId);
     }
@@ -47,7 +58,20 @@ function fetchPassthroughWithHeaderTimeout(url, init, timeoutMs = 8000) {
     const controller = typeof AbortController === "function" ? new AbortController() : null;
     if (!controller) return globalThis.fetch(url, init);
     const timeoutId = setTimeout(() => { try { controller.abort(); } catch {} }, timeoutMs);
-    return globalThis.fetch(url, { ...init, signal: controller.signal }).finally(() => clearTimeout(timeoutId));
+    let pending;
+    try {
+        pending = globalThis.fetch(url, { ...init, signal: controller.signal });
+    } catch (error) {
+        clearTimeout(timeoutId);
+        if (error && typeof error === "object") error.__upstream = true;
+        throw error;
+    }
+    return Promise.resolve(pending)
+        .catch(error => {
+            if (error && typeof error === "object") error.__upstream = true;
+            throw error;
+        })
+        .finally(() => clearTimeout(timeoutId));
 }
 /***************** Processing *****************/
 
@@ -55,7 +79,7 @@ export default new Hono()
     .use("*", async (c, next) => {
         // 与 Pages 中间件共用访问控制，Workers/Vercel 形态入口不裸奔；根路径健康检查放行。
         const url = new URL(c.req.url);
-        if (url.pathname === "/") return next();
+        if (url.pathname === "/" || isAccessChecked(c.req.raw)) return next();
         const blocked = await checkAccess({ url, method: c.req.method, headers: c.req.raw?.headers ?? c.req, env: c.env });
         if (blocked) return blocked;
         return next();
@@ -121,7 +145,19 @@ export default new Hono()
                                 comparisonProvider === "ColorfulCloudsCN" ||
                                 comparisonProvider === "ColorfulCloudsUS";
                             const needYesterdayAQ = ds.has("airQuality") && usesColorfulCloudsComparison;
+                            // 网格表仅昨日对比走和风时需要，提前并发预热消除冷态串行等待；
+                            // 不阻塞响应，失败静默（正式路径仍会按需加载并降级）。
+                            const comparisonProviderName = Settings?.AirQuality?.Comparison?.Yesterday?.IndexProvider;
+                            const pollutantsProviderName = Settings?.AirQuality?.Comparison?.Yesterday?.PollutantsProvider;
+                            const needLocationsGrid = ds.has("airQuality") && (comparisonProviderName === "QWeather" || (comparisonProviderName === "Calculate" && (!pollutantsProviderName || pollutantsProviderName === "QWeather")));
+                            if (needLocationsGrid) {
+                                const gridWarm = import("./class/QWeather.mjs")
+                                    .then(({ default: QWeather }) => QWeather.GetLocationsGrid(undefined, () => {}, waitUntil))
+                                    .catch(() => {});
+                                if (waitUntil) waitUntil(gridWarm);
+                            }
                             if (needWeather || needRealtime || needMinutely || needYesterdayAQ) {
+                                const { default: ColorfulClouds } = await import("./class/ColorfulClouds.mjs");
                                 const cc = new ColorfulClouds(params, token, waitUntil);
                                 const prefetchPromises = [];
                                 if (needWeather) {
@@ -163,6 +199,7 @@ export default new Hono()
                 }
                 if (passthrough) return passthrough;
                 $response = await fetchUpstreamWithTimeout($request);
+                const { Response } = await import("./process/Response.mjs");
                 $response = await Response($request, $response);
                 break;
             }
@@ -175,5 +212,8 @@ export default new Hono()
     })
     .onError((e, c) => {
         console.error(sanitizeErrorMessage(e));
+        // 上游超时/网络错误与内部错误区分：超时 504、网络 502，文案保持脱敏。
+        if (e?.name === "AbortError" || e?.name === "TimeoutError") return c.text("Gateway Timeout", 504);
+        if (e?.__upstream === true) return c.text("Bad Gateway", 502);
         return c.text("Internal Server Error", 500);
     });

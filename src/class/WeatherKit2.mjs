@@ -7,7 +7,8 @@ import { createUuidOffset, decodeUuid } from "../function/uuid.mjs";
  * 使用 Weather 根模型和产品 codec 配置通用根表处理器。
  * Configure the generic root-table processor with the Weather model and product codecs.
  */
-const WeatherKit2 = new FlatBufferRootProcessor({
+let processor;
+const getProcessor = () => (processor ??= new FlatBufferRootProcessor({
     codecs: {
         airQuality: { decode: decodeAirQuality, encode: encodeAirQuality, tableClass: WK2.AirQuality },
         currentWeather: { decode: decodeCurrentWeather, encode: encodeCurrentWeather, tableClass: WK2.CurrentWeatherData },
@@ -23,8 +24,14 @@ const WeatherKit2 = new FlatBufferRootProcessor({
     configurableRootNames: database.WeatherKit.Settings.DataSets,
     name: "WeatherKit2",
     rootClass: WK2.Weather,
-});
+}));
 
+// 懒初始化门面：首次编解码才注册 codec，默认导出身份稳定。
+const WeatherKit2 = {
+    decode: (...args) => getProcessor().decode(...args),
+    encode: (...args) => getProcessor().encode(...args),
+    decodeWithReport: (...args) => getProcessor().decodeWithReport(...args),
+};
 export default WeatherKit2;
 
 /**

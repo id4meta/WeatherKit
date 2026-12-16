@@ -90,8 +90,12 @@ test("P0-5(4) FetchWeatherAlertPage tolerates missing ok and mixed-case Content-
     const fakeResponse = ({ status, ok, contentType = "text/html; charset=utf-8", body = pageHtml("某台发布暴雨橙色预警") }) => ({
         status,
         ok,
-        headers: { entries: () => [["CoNtEnT-TyPe", contentType]] },
+        headers: {
+            entries: () => [["CoNtEnT-TyPe", contentType]],
+            get: name => (String(name).toLowerCase() === "content-type" ? contentType : null),
+        },
         text: async () => body,
+        arrayBuffer: async () => new TextEncoder().encode(body).buffer,
     });
     try {
         globalThis.fetch = async () => fakeResponse({ status: 200, ok: undefined });

@@ -18,6 +18,10 @@ const toFiniteInt = value => {
     const number = typeof value === "number" ? Math.trunc(value) : Number.parseInt(value, 10);
     return Number.isFinite(number) ? number : undefined;
 };
+const clampFiniteInt = (value, min, max) => {
+    const number = toFiniteInt(value);
+    return number === undefined ? undefined : Math.min(max, Math.max(min, number));
+};
 const cloneCacheValue = value => {
     try {
         return typeof structuredClone === "function" ? structuredClone(value) : JSON.parse(JSON.stringify(value));
@@ -88,10 +92,11 @@ let locationsGridInflight = null;
 const isValidLocationsGridData = data => Boolean(data && typeof data.grid === "object" && data.grid !== null && Number.isFinite(Number(data.gridSize)) && Number(data.gridSize) > 0);
 const isFreshLocationsGrid = entry => Boolean(isValidLocationsGridData(entry?.data) && entry.lastUpdated && entry.lastUpdated + LOCATIONS_GRID_TTL_MS > Date.now());
 // 北京时间昨日日期（UTC+8），避免 UTC 运行时在北京时间凌晨错拉前天。
-const formatCstYesterdayYmd = (nowMs = Date.now()) => {
-    const d = new Date(nowMs + 8 * 3600 * 1000 - 24 * 3600 * 1000);
+const formatCstYmd = ms => {
+    const d = new Date(ms + 8 * 3600 * 1000);
     return `${d.getUTCFullYear()}${String(d.getUTCMonth() + 1).padStart(2, "0")}${String(d.getUTCDate()).padStart(2, "0")}`;
 };
+const formatCstYesterdayYmd = (nowMs = Date.now()) => formatCstYmd(nowMs - 24 * 3600 * 1000);
 const NEARBY_WARNING_PATTERN = /<div\b[^>]*\bclass=["'][^"']*\bc-city-warning-around\b/i;
 const writeLocationsGridL2 = (entry, waitUntil) => {
     const cache = globalThis.caches?.default;
@@ -747,7 +752,7 @@ export default class QWeather {
         // Singleflight：同键已有在途抓页则加入，不重复查 L2 与回源；
         // L2 命中、负缓存与 waitUntil 写缓存语义保留在 Once 内不变。
         const inflight = alertPageInflight.get(cacheKey);
-        if (inflight) return inflight;
+        if (inflight) return cloneCacheValue(await inflight);
         const task = QWeather.#FetchWeatherAlertPageOnce(cleanId, language, sourceUrl, sourceHeaders, cacheKey, waitUntil);
         alertPageInflight.set(cacheKey, task);
         try {
@@ -797,6 +802,14 @@ export default class QWeather {
         }
         if (!contentType.toLowerCase().includes("text/html")) {
             Console.warn("QWeather.FetchWeatherAlertPage", `unexpectedContentType: ${contentType || "undefined"}`);
+            return { alerts: [], areaName: "", source: "QWeather" };
+        }
+        const contentLength = Number(
+            headerEntries.find(([key]) => key.toLowerCase() === "content-length")?.[1] ??
+                (typeof sourceResponse.headers?.get === "function" ? sourceResponse.headers.get("content-length") : undefined),
+        );
+        if (Number.isFinite(contentLength) && contentLength > QWeather.#MaximumWeatherAlertPageSize) {
+            Console.warn("QWeather.FetchWeatherAlertPage", `contentLength too large: ${contentLength}`);
             return { alerts: [], areaName: "", source: "QWeather" };
         }
         const html = String(sourceResponse.body ?? "");
@@ -1238,19 +1251,19 @@ export default class QWeather {
                             temporarilyUnavailable: false,
                             sourceType: "STATION",
                         },
-                        hours: body?.hourly?.map(hourly => {
+                        hours: (Array.isArray(body?.hourly) ? body.hourly : []).map(hourly => {
                             return {
-                                cloudCover: toFiniteInt(hourly?.cloud),
+                                cloudCover: clampFiniteInt(hourly?.cloud, 0, 100),
                                 // cloudCoverHighAltPct: 0, // Not given
                                 // cloudCoverLowAltPct: 0, // Not given
                                 // cloudCoverMidAltPct: 0, // Not given
                                 ...Weather.ConvertWeatherCodeField(hourly?.text),
                                 // daylight: false, // Not given
                                 forecastStart: Number.isFinite(new Date(hourly?.fxTime).getTime()) ? Math.trunc(new Date(hourly?.fxTime).getTime() / 1000) : undefined,
-                                humidity: toFiniteInt(hourly?.humidity),
+                                humidity: clampFiniteInt(hourly?.humidity, 0, 100),
                                 // perceivedPrecipitationIntensity: "", // Not given
                                 precipitationAmount: toFiniteNumber(hourly?.precip),
-                                precipitationChance: toFiniteInt(hourly?.pop),
+                                precipitationChance: clampFiniteInt(hourly?.pop, 0, 100),
                                 precipitationIntensity: toFiniteNumber(hourly?.precip),
                                 // precipitationType: "", // Not given
                                 pressure: toFiniteNumber(hourly?.pressure),
@@ -1262,11 +1275,11 @@ export default class QWeather {
                                 temperatureDewPoint: toFiniteNumber(hourly?.dew),
                                 // uvIndex: 0, // Not given
                                 // visibility: 0, // Not given
-                                windDirection: toFiniteInt(hourly?.wind360),
+                                windDirection: clampFiniteInt(hourly?.wind360, 0, 360),
                                 // windGust: 0, // Not given
                                 windSpeed: toFiniteNumber(hourly?.windSpeed),
                             };
-                        }),
+                        }).filter(hour => Number.isFinite(hour.forecastStart)),
                     };
                     if (!Array.isArray(forecastHourly.hours) || forecastHourly.hours.length === 0) forecastHourly.metadata.temporarilyUnavailable = true;
                     break;
@@ -1322,7 +1335,7 @@ export default class QWeather {
                     const tzOffset = offsetMatch ? offsetMatch[1] : "+08:00";
                     forecastDaily = {
                         metadata: metadata,
-                        days: body?.daily?.map(daily => {
+                        days: (Array.isArray(body?.daily) ? body.daily : []).map(daily => {
                             const parsedMs = Date.parse(`${daily?.fxDate}T00:00:00${tzOffset}`);
                             const timeStamp = Number.isFinite(parsedMs) ? Math.trunc(parsedMs / 1000) : undefined;
                             return {
@@ -1332,7 +1345,7 @@ export default class QWeather {
                                 // humidity 用一整天的数据代替
                                 // humidityMax: daily?.humidity, // Not Accurate
                                 // humidityMin: daily?.humidity, // Not Accurate
-                                maxUvIndex: toFiniteInt(daily?.uvIndex),
+                                maxUvIndex: clampFiniteInt(daily?.uvIndex, 0, Number.MAX_SAFE_INTEGER),
                                 moonPhase: Weather.ConvertMoonPhase(daily?.moonPhase),
                                 moonrise: this.#ConvertTimeStamp(daily?.fxDate, daily?.moonrise, tzOffset),
                                 moonset: this.#ConvertTimeStamp(daily?.fxDate, daily?.moonset, tzOffset),
@@ -1382,7 +1395,7 @@ export default class QWeather {
                                     // visibility 用一整天的数据代替
                                     // visibilityMax: 0, // Not given
                                     // visibilityMin: 0, // Not given
-                                    windDirection: toFiniteInt(daily?.wind360Day),
+                                    windDirection: clampFiniteInt(daily?.wind360Day, 0, 360),
                                     // windGustSpeedMax: 0, // Not given
                                     windSpeed: toFiniteNumber(daily?.windSpeedDay),
                                     // windSpeedMax: 0, // Not given
@@ -1408,13 +1421,13 @@ export default class QWeather {
                                     // visibility 用一整天的数据代替
                                     // visibilityMax: 0, // Not given
                                     // visibilityMin: 0, // Not given
-                                    windDirection: toFiniteInt(daily?.wind360Night),
+                                    windDirection: clampFiniteInt(daily?.wind360Night, 0, 360),
                                     // windGustSpeedMax: 0, // Not given
                                     windSpeed: toFiniteNumber(daily?.windSpeedNight),
                                     // windSpeedMax: 0, // Not given
                                 },
                             };
-                        }),
+                        }).filter(day => Number.isFinite(day.forecastStart)),
                     };
                     if (!Array.isArray(forecastDaily.days) || forecastDaily.days.length === 0) forecastDaily.metadata.temporarilyUnavailable = true;
                     break;
@@ -1872,12 +1885,13 @@ export default class QWeather {
         }
 
         const cnHour = new Date(nowMs + 8 * 3600 * 1000).getUTCHours();
+        const yesterdayYmd = formatCstYesterdayYmd(nowMs);
         const airHourly = Array.isArray(historicalAir.airHourly) ? historicalAir.airHourly : [];
         let hourlyEntry = airHourly.find(item => {
             if (!item?.pubTime) return false;
             const ms = Date.parse(item.pubTime);
             if (!Number.isFinite(ms)) return false;
-            return new Date(ms + 8 * 3600 * 1000).getUTCHours() === cnHour;
+            return formatCstYmd(ms) === yesterdayYmd && new Date(ms + 8 * 3600 * 1000).getUTCHours() === cnHour;
         });
         if (!hourlyEntry && airHourly.length > cnHour && !airHourly.some(item => item?.pubTime)) {
             hourlyEntry = airHourly[cnHour];
@@ -1930,7 +1944,7 @@ export default class QWeather {
      */
     // HTML 数字实体码点校验：非有限、越界或落在代理区时保留原始实体文本，避免 String.fromCodePoint 抛 RangeError。
     static #DecodeCodePoint(entity, codePoint) {
-        if (!Number.isFinite(codePoint) || codePoint < 0 || codePoint > 0x10ffff || (codePoint >= 0xd800 && codePoint <= 0xdfff)) return entity;
+        if (!Number.isFinite(codePoint) || codePoint <= 0 || codePoint > 0x10ffff || (codePoint >= 0xd800 && codePoint <= 0xdfff)) return entity;
         return String.fromCodePoint(codePoint);
     }
 

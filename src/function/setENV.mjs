@@ -32,46 +32,46 @@ const argumentOverrideKeys = argument => {
 // 持久化覆盖检查（第 83 轮微调）：仅查 Settings 键。记忆化每次返回全新 Caches: {}，
 // 真正影响 Settings/Configs 的只有 BoxJS 的 Settings 键与 $argument；Surge 写过
 // Caches/Configs 不应永久禁用记忆化。Worker 无持久存储时为空，记忆化照常启用。
-const hasPersistentOverride = (name, platforms) => Storage.getItem(`@${name}.${platforms}.Settings`);
+const hasPersistentOverride = (name, platforms) => (Array.isArray(platforms) ? platforms : [platforms]).some(platform => Storage.getItem(`@${name}.${platform}.Settings`));
 
-// 记忆化返回：深拷贝 Settings/Configs（structuredClone 可克隆 Map，含 Locale/i18n），
-// 避免嵌套对象跨请求共享可变引用；全新 Caches: {}。运行环境无 structuredClone
-// 或克隆失败（如含函数值）时回退递归深拷贝（Map/Set/数组/普通对象）。
-const cloneFallback = (value, seen = new WeakMap()) => {
+// 记忆化返回：手写递归深拷贝 Settings/Configs（Map/Set/数组/普通对象/循环引用，
+// 与 structuredClone 对纯数据等价且显著更快），避免嵌套对象跨请求共享可变引用；
+// 全新 Caches: {}。非普通对象（Date 等）原样返回，克隆异常时回退 structuredClone。
+const fastClone = (value, seen = new WeakMap()) => {
     if (!value || typeof value !== "object") return value;
     if (seen.has(value)) return seen.get(value);
     if (value instanceof Map) {
         const copy = new Map();
         seen.set(value, copy);
-        for (const [key, entry] of value) copy.set(cloneFallback(key, seen), cloneFallback(entry, seen));
+        for (const [key, entry] of value) copy.set(fastClone(key, seen), fastClone(entry, seen));
         return copy;
     }
     if (value instanceof Set) {
         const copy = new Set();
         seen.set(value, copy);
-        for (const entry of value) copy.add(cloneFallback(entry, seen));
+        for (const entry of value) copy.add(fastClone(entry, seen));
         return copy;
     }
     if (Array.isArray(value)) {
         const copy = [];
         seen.set(value, copy);
-        for (const entry of value) copy.push(cloneFallback(entry, seen));
+        for (const entry of value) copy.push(fastClone(entry, seen));
         return copy;
     }
     if (Object.getPrototypeOf(value) !== Object.prototype && Object.getPrototypeOf(value) !== null) return value;
     const copy = {};
     seen.set(value, copy);
-    for (const [key, entry] of Object.entries(value)) copy[key] = cloneFallback(entry, seen);
+    for (const [key, entry] of Object.entries(value)) copy[key] = fastClone(entry, seen);
     return copy;
 };
-const buildMemoizedReturn = cached => {
-    if (typeof structuredClone === "function") {
-        try {
-            return { Settings: structuredClone(cached.Settings), Caches: {}, Configs: structuredClone(cached.Configs) };
-        } catch {}
+const cloneEnvPart = value => {
+    try {
+        return fastClone(value);
+    } catch {
+        return typeof structuredClone === "function" ? structuredClone(value) : value;
     }
-    return { Settings: cloneFallback(cached.Settings), Caches: {}, Configs: cloneFallback(cached.Configs) };
 };
+const buildMemoizedReturn = cached => ({ Settings: cloneEnvPart(cached.Settings), Caches: {}, Configs: cloneEnvPart(cached.Configs) });
 
 // 云端入口传入的 $argument 来自不可信客户端查询参数/请求头：拒绝其覆盖 API.*
 // 凭据与 Host（Surge 本地插件形态走 globalThis.$argument，不受此限）。
@@ -106,7 +106,7 @@ export default function setENV(name, platforms, database, argumentOverride = und
         cachedDefaultEnv.platforms === platformsKey &&
         cachedDefaultEnv.database === database &&
         !hasOverride &&
-        !hasPersistentOverride(name, platformsKey)
+        !hasPersistentOverride(name, platforms)
     ) {
         Console.info("✅ Set Environment Variables");
         return buildMemoizedReturn(cachedDefaultEnv);
@@ -117,13 +117,7 @@ export default function setENV(name, platforms, database, argumentOverride = und
     let env;
     try {
         // 传入深拷贝，避免 getStorage 合并覆盖时改写模块级共享 database 默认值跨请求污染。
-        // structuredClone 维持既有口径；克隆失败时回退递归深拷贝。
-        let databaseCopy;
-        try {
-            databaseCopy = typeof structuredClone === "function" ? structuredClone(database) : cloneFallback(database);
-        } catch {
-            databaseCopy = cloneFallback(database);
-        }
+        const databaseCopy = cloneEnvPart(database);
         env = getStorage(name, platforms, databaseCopy);
     } finally {
         if (shouldSwapArgument) globalThis.$argument = prevArgument;
@@ -138,7 +132,7 @@ export default function setENV(name, platforms, database, argumentOverride = und
     if (Configs.Locale) Configs.Locale = new Map(Configs.Locale);
     if (Configs.i18n) for (const type in Configs.i18n) Configs.i18n[type] = new Map(Configs.i18n[type]);
     Console.info("✅ Set Environment Variables");
-    if (!hasOverride && !hasPersistentOverride(name, platformsKey)) {
+    if (!hasOverride && !hasPersistentOverride(name, platforms)) {
         cachedDefaultEnv = { name, platforms: platformsKey, database, Settings, Configs };
         return buildMemoizedReturn(cachedDefaultEnv);
     }
