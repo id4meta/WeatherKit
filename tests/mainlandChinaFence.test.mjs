@@ -69,6 +69,36 @@ test("resolveCountryForResponse 深港珠澳边界端到端判定", () => {
     }
 });
 
+test("resolveCountryForResponse 深港沿河口岸深圳河折线判定", () => {
+    const riverCases = [
+        ["深圳蛇口", 22.4888, 113.9146, "CN"],
+        ["深圳湾口岸", 22.5039, 113.9447, "CN"],
+        ["福田保税区", 22.5144, 114.05593, "CN"],
+        ["福田保税区南", 22.5085, 114.053, "CN"],
+        ["福田口岸", 22.51842, 114.06406, "CN"],
+        ["皇岗口岸", 22.52306, 114.06766, "CN"],
+        ["罗湖口岸", 22.53108, 114.11331, "CN"],
+        ["文锦渡口岸", 22.54305, 114.12687, "CN"],
+        ["莲塘口岸", 22.55911, 114.15466, "CN"],
+        ["沙头角口岸", 22.5521, 114.22294, "CN"],
+        ["流浮山", 22.4685, 113.9845, "HK"],
+        ["米埔", 22.495, 114.039, "HK"],
+        ["落马洲站", 22.51459, 114.06618, "HK"],
+        ["落马洲管制站", 22.5094, 114.07405, "HK"],
+        ["落马洲", 22.515, 114.075, "HK"],
+        ["罗湖站", 22.52887, 114.11314, "HK"],
+        ["文锦渡管制站", 22.5374, 114.12875, "HK"],
+        ["香园围口岸", 22.55174, 114.15384, "HK"],
+        ["沙头角管制站", 22.54917, 114.22332, "HK"],
+        ["吉澳", 22.548, 114.294, "HK"],
+        ["东平洲", 22.543, 114.434, "HK"],
+    ];
+    for (const [name, lat, lon, expected] of riverCases) {
+        const url = new URL(`https://weatherkit.apple.com/api/v3/weather/zh-CN/${lat}/${lon}?country=CN`);
+        assert.equal(resolveCountryForResponse(url, { latitude: lat, longitude: lon, country: "CN" }), expected, name);
+    }
+});
+
 test("resolveCountryForResponse 全中国领土（岛屿海域）与邻国排除", () => {
 const territoryCases = [
     // 沿海岛屿 -> CN
