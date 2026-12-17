@@ -191,3 +191,19 @@ test("resolveCountryForResponse country=CN 时 GCJ-02 纠偏后判定", () => {
         assert.strictEqual(resolveCountryForResponse(url, { latitude: lat, longitude: lon, country: "CN" }), expected, name);
     }
 });
+
+test("resolveCountryForResponse 澳门多边形十字门水道边界判定（country=CN，GCJ-02 输入）", () => {
+    const cases = [
+        ["珠海前山河湾仔侧", 22.2050, 113.5380, "CN"],
+        ["横琴", 22.1430, 113.5490, "CN"],
+        ["拱北", 22.2140, 113.5540, "CN"],
+        ["澳门妈阁西湾", 22.1820, 113.5350, "MO"],
+        ["澳门氹仔西缘", 22.1590, 113.5480, "MO"],
+        ["澳门氹仔西缘2", 22.1570, 113.5490, "MO"],
+        ["澳门关闸", 22.2130, 113.5510, "MO"],
+    ];
+    for (const [name, lat, lon, expected] of cases) {
+        const url = new URL(`https://weatherkit.apple.com/api/v3/weather/zh-CN/${lat}/${lon}?country=CN`);
+        assert.strictEqual(resolveCountryForResponse(url, { latitude: lat, longitude: lon, country: "CN" }), expected, name);
+    }
+});
