@@ -147,3 +147,18 @@ for (const { name, lat, lon, expected } of territoryCases) {
     assert.strictEqual(actual, expected, `${name} (${lat}, ${lon}) expected ${expected}, got ${actual}`);
 }
 });
+
+test("resolveCountryForResponse 厦门大嶝岛小嶝岛判 CN、金门判非 CN", () => {
+    const cases = [
+        ["厦门大嶝岛", 24.5390, 118.3710, "CN"],
+        ["大嶝岛阳塘", 24.5370, 118.3450, "CN"],
+        ["厦门翔安国际机场", 24.54557, 118.35807, "CN"],
+        ["厦门小嶝岛", 24.55924, 118.38408, "CN"],
+        ["金门马山观测所", 24.52914, 118.40872, undefined],
+        ["小金门烈屿", 24.4350, 118.2470, undefined],
+    ];
+    for (const [name, lat, lon, expected] of cases) {
+        const url = new URL(`https://weatherkit.apple.com/api/v3/weather/zh-CN/${lat}/${lon}?country=CN`);
+        assert.strictEqual(resolveCountryForResponse(url, { latitude: lat, longitude: lon, country: "CN" }), expected, name);
+    }
+});

@@ -71,6 +71,8 @@ export function resolveCountryForResponse(url, parameters) {
             (lat >= 23.15 && lat <= 23.85 && lon >= 119.25 && lon <= 119.75)
         ) return "TW";
         if (isInMainlandChina(lat, lon)) return "CN";
+        // 厦门翔安大嶝岛/小嶝岛补丁：下界 24.533 位于金门最北端与大嶝岛南缘之间海峡中线，不误伤金门。
+        if (lat >= 24.533 && lat <= 24.58 && lon >= 118.31 && lon <= 118.42) return "CN";
         if (parameters?.country === "CN" || explicitCountry === "CN") return undefined;
     }
     // 坐标非法且显式 country=CN 时 fail-closed，不按 CN 注入。
