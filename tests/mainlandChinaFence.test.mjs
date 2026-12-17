@@ -44,6 +44,7 @@ test("isInMainlandChina excludes HK/MO/TW and neighboring countries", () => {
     }
 });
 
+// 以下既有用例坐标为 WGS-84 口径，故不带 country 参数（带 country=CN 会按 GCJ-02 纠偏）。
 test("resolveCountryForResponse 深港珠澳边界端到端判定", () => {
     const borderCases = [
         ["深圳蛇口", 22.4888, 113.9146, "CN"],
@@ -64,7 +65,7 @@ test("resolveCountryForResponse 深港珠澳边界端到端判定", () => {
         ["澳门国际机场", 22.1496, 113.5915, "MO"],
     ];
     for (const [name, lat, lon, expected] of borderCases) {
-        const url = new URL(`https://weatherkit.apple.com/api/v3/weather/zh-CN/${lat}/${lon}?country=CN`);
+        const url = new URL(`https://weatherkit.apple.com/api/v3/weather/zh-CN/${lat}/${lon}`);
         assert.equal(resolveCountryForResponse(url, { latitude: lat, longitude: lon, country: "CN" }), expected, name);
     }
 });
@@ -94,7 +95,7 @@ test("resolveCountryForResponse 深港沿河口岸深圳河折线判定", () => 
         ["东平洲", 22.543, 114.434, "HK"],
     ];
     for (const [name, lat, lon, expected] of riverCases) {
-        const url = new URL(`https://weatherkit.apple.com/api/v3/weather/zh-CN/${lat}/${lon}?country=CN`);
+        const url = new URL(`https://weatherkit.apple.com/api/v3/weather/zh-CN/${lat}/${lon}`);
         assert.equal(resolveCountryForResponse(url, { latitude: lat, longitude: lon, country: "CN" }), expected, name);
     }
 });
@@ -142,7 +143,7 @@ const territoryCases = [
 ];
 
 for (const { name, lat, lon, expected } of territoryCases) {
-    const url = new URL(`https://weatherkit.apple.com/api/v3/weather/zh-CN/${lat}/${lon}?country=CN`);
+    const url = new URL(`https://weatherkit.apple.com/api/v3/weather/zh-CN/${lat}/${lon}`);
     const actual = resolveCountryForResponse(url, { latitude: lat, longitude: lon, country: "CN" });
     assert.strictEqual(actual, expected, `${name} (${lat}, ${lon}) expected ${expected}, got ${actual}`);
 }
@@ -156,6 +157,34 @@ test("resolveCountryForResponse 厦门大嶝岛小嶝岛判 CN、金门判非 CN
         ["厦门小嶝岛", 24.55924, 118.38408, "CN"],
         ["金门马山观测所", 24.52914, 118.40872, undefined],
         ["小金门烈屿", 24.4350, 118.2470, undefined],
+    ];
+    for (const [name, lat, lon, expected] of cases) {
+        const url = new URL(`https://weatherkit.apple.com/api/v3/weather/zh-CN/${lat}/${lon}`);
+        assert.strictEqual(resolveCountryForResponse(url, { latitude: lat, longitude: lon, country: "CN" }), expected, name);
+    }
+});
+
+test("resolveCountryForResponse country=CN 时 GCJ-02 纠偏后判定", () => {
+    const cases = [
+        ["罗湖边界深圳侧1", 22.5410, 114.1360, "CN"],
+        ["罗湖边界深圳侧2", 22.5410, 114.1400, "CN"],
+        ["罗湖边界深圳侧3", 22.5390, 114.1330, "CN"],
+        ["罗湖边界深圳侧4", 22.5350, 114.1240, "CN"],
+        ["横琴岛1", 22.1370, 113.5500, "CN"],
+        ["横琴岛2", 22.1280, 113.5500, "CN"],
+        ["横琴岛3", 22.1130, 113.5510, "CN"],
+        ["拱北口岸北侧1", 22.2120, 113.5460, "CN"],
+        ["拱北口岸北侧2", 22.2140, 113.5540, "CN"],
+        ["厦门翔安大嶝岛", 24.5390, 118.3710, "CN"],
+        ["大嶝岛阳塘", 24.5370, 118.3450, "CN"],
+        // 以下 HK/MO 点为其 WGS-84 坐标换算的 GCJ-02 输入，纠偏后应回到原判定。
+        ["香港落马洲站", 22.51188, 114.07130, "HK"],
+        ["香港罗湖站", 22.52618, 114.11825, "HK"],
+        ["澳门路环", 22.11506, 113.56705, "MO"],
+        ["澳门氹仔", 22.15365, 113.56386, "MO"],
+        ["澳门关闸", 22.21254, 113.55459, "MO"],
+        ["小金门烈屿", 24.4350, 118.2470, undefined],
+        ["金门马山观测所", 24.52914, 118.40872, undefined],
     ];
     for (const [name, lat, lon, expected] of cases) {
         const url = new URL(`https://weatherkit.apple.com/api/v3/weather/zh-CN/${lat}/${lon}?country=CN`);
