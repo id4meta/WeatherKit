@@ -536,17 +536,21 @@ export default class ForecastNextHour {
             // 轻微降水，可能感知不到
             perceivedPrecipitationIntensity = 0; // 轻微降水通常感知不到
         } else if (effectiveUnits === "mmph") {
-            // 雨强换算曲线：
-            // RAIN 82 点 Weibull a=0.42809063、b=0.51650744，maxerr 0.000487；
-            // SNOW/SLEET/HAIL 以等效乘数 k 放大强度后共用同一核；全相态统一归零下限 0.08 mm/h。
+            // 雨强换算曲线：Weibull a=0.14430079、b=0.83622721，
+            // 按彩云 v2.6 官方分档校准（3.44 mm/h = 1.0、11.33 mm/h = 2.0、
+            // 51.30 mm/h ≈ 2.938），避免国内彩云 mm/h 在苹果美区原厂低阈值
+            // 曲线下柱高虚高。SNOW/SLEET/HAIL 以等效乘数 k 放大强度后共用
+            // 同一核；全相态统一归零下限 0.08 mm/h，严格小于 0.08 返回 0。
+            // 不做 0.1 下限钳制：0.08 mm/h RAIN 原始值 0.052 须原样保留，
+            // 下游按 0 < perceived < 0.1 判 POSSIBLE_DRIZZLE。
             // 不引入 precipitationChance 门控（彩云概率为粗粒度桶，会误杀阵雨）。
             const phaseConfig = ForecastNextHour.#PhaseCurve[ForecastNextHour.NormalizePrecipitationType(precipitationType)];
             const multiplier = isCaiyunMmph ? 1.0 : phaseConfig.multiplier;
             const minThreshold = phaseConfig.minThreshold;
             if (precipitationIntensity >= minThreshold) {
-                const raw = 3 * (1 - Math.exp(-0.42809063 * ((precipitationIntensity * multiplier) ** 0.51650744)));
-                // 原厂量化为三位小数四舍五入。
-                return Math.round(Math.min(3, Math.max(0.1, raw)) * 1000) / 1000;
+                const raw = 3 * (1 - Math.exp(-0.14430079 * ((precipitationIntensity * multiplier) ** 0.83622721)));
+                // 三位小数四舍五入，上限钳制 3。
+                return Math.round(Math.min(3, raw) * 1000) / 1000;
             }
             return 0;
         } else if (precipitationIntensity >= Range.LIGHT[0] && precipitationIntensity <= Range.LIGHT[1]) {

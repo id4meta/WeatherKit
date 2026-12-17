@@ -338,21 +338,21 @@ test("Summary ignores rain beyond the 60-minute window in v3", () => {
     );
 });
 
-test("ConvertPrecipitationIntensity follows the Apple native Weibull curve for heavy rain", () => {
-    assert.equal(ForecastNextHour.ConvertPrecipitationIntensity(6.2356, "mmph"), 2.003);
-    assert.equal(ForecastNextHour.ConvertPrecipitationIntensity(10, "mmph"), 2.265);
-    assert.equal(ForecastNextHour.ConvertPrecipitationIntensity(15.8811, "mmph"), 2.497);
-    assert.equal(ForecastNextHour.ConvertPrecipitationIntensity(50, "mmph"), 2.881);
+test("ConvertPrecipitationIntensity follows the ColorfulClouds v2.6 tier Weibull curve for heavy rain", () => {
+    assert.equal(ForecastNextHour.ConvertPrecipitationIntensity(6.2356, "mmph"), 1.46);
+    assert.equal(ForecastNextHour.ConvertPrecipitationIntensity(10, "mmph"), 1.885);
+    assert.equal(ForecastNextHour.ConvertPrecipitationIntensity(15.8811, "mmph"), 2.301);
+    assert.equal(ForecastNextHour.ConvertPrecipitationIntensity(50, "mmph"), 2.933);
 });
 
-test("ConvertPrecipitationIntensity calibrates mmph to the Apple native RAIN curve", () => {
+test("ConvertPrecipitationIntensity calibrates mmph to ColorfulClouds v2.6 tiers", () => {
     assert.equal(ForecastNextHour.ConvertPrecipitationIntensity(0, "mmph"), 0);
     assert.equal(ForecastNextHour.ConvertPrecipitationIntensity(0.03, "mmph"), 0);
-    assert.equal(ForecastNextHour.ConvertPrecipitationIntensity(0.08, "mmph"), 0.329);
-    assert.equal(ForecastNextHour.ConvertPrecipitationIntensity(0.5533, "mmph"), 0.811);
-    assert.equal(ForecastNextHour.ConvertPrecipitationIntensity(0.9613, "mmph"), 1.028);
-    assert.equal(ForecastNextHour.ConvertPrecipitationIntensity(1.0, "mmph"), 1.045);
-    assert.equal(ForecastNextHour.ConvertPrecipitationIntensity(15.0, "mmph"), 2.47);
+    assert.equal(ForecastNextHour.ConvertPrecipitationIntensity(0.08, "mmph"), 0.052);
+    assert.equal(ForecastNextHour.ConvertPrecipitationIntensity(0.5533, "mmph"), 0.253);
+    assert.equal(ForecastNextHour.ConvertPrecipitationIntensity(0.9613, "mmph"), 0.391);
+    assert.equal(ForecastNextHour.ConvertPrecipitationIntensity(1.0, "mmph"), 0.403);
+    assert.equal(ForecastNextHour.ConvertPrecipitationIntensity(15.0, "mmph"), 2.252);
     const extreme = ForecastNextHour.ConvertPrecipitationIntensity(100, "mmph");
     assert.ok(extreme < 3.0 && extreme > 2.95);
 });

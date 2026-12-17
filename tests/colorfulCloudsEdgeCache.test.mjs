@@ -905,15 +905,15 @@ test("CurrentWeather self-calibrates conditionCode from local intensity when sky
     }
 });
 
-test("CurrentWeather snow perceived uses caiyun scale, LIGHT_SNOW upgrades to SNOW not HEAVY_SNOW", async () => {
+test("CurrentWeather snow perceived uses caiyun scale, LIGHT_SNOW at tier boundary stays FLURRIES", async () => {
     const originalFetch = globalThis.fetch;
     const payload = realtimeResponse(-1, 3.4412);
     payload.result.realtime.skycon = "LIGHT_SNOW";
     globalThis.fetch = async () => new Response(JSON.stringify(payload));
     try {
         const result = await newInstance().CurrentWeather();
-        assert.equal(result.perceivedPrecipitationIntensity, 1.666);
-        assert.equal(result.conditionCode, "SNOW");
+        assert.equal(result.perceivedPrecipitationIntensity, 1);
+        assert.equal(result.conditionCode, "FLURRIES");
     } finally {
         globalThis.fetch = originalFetch;
     }

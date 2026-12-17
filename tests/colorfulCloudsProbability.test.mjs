@@ -184,14 +184,14 @@ function realtimeResponse(intensity) {
     };
 }
 
-test("CurrentWeather converts a 15.0 mm/h local intensity to the Apple native Weibull perceived scale", async () => {
+test("CurrentWeather converts a 15.0 mm/h local intensity to the ColorfulClouds v2.6 tier perceived scale", async () => {
     const originalFetch = globalThis.fetch;
     globalThis.fetch = async () => new Response(JSON.stringify(realtimeResponse(15.0)));
     try {
         const colorfulClouds = new ColorfulClouds({ country: "CN", language: "zh-CN", latitude: "22.54", longitude: "114.06" }, "test-token");
         const result = await colorfulClouds.CurrentWeather();
         assert.equal(result.precipitationIntensity, 15);
-        assert.equal(result.perceivedPrecipitationIntensity, 2.47);
+        assert.equal(result.perceivedPrecipitationIntensity, 2.252);
         assert.notEqual(result.perceivedPrecipitationIntensity, 15);
     } finally {
         globalThis.fetch = originalFetch;
@@ -299,11 +299,11 @@ test("ForecastHourly returns undefined for missing cloudrate/humidity/pressure/v
 test("CurrentWeather upgrades LIGHT_RAIN to RAIN when perceived exceeds 1.0 and keeps STORM_RAIN intact", async () => {
     const originalFetch = globalThis.fetch;
     try {
-        globalThis.fetch = async () => new Response(JSON.stringify(realtimeResponse(1.5)));
+        globalThis.fetch = async () => new Response(JSON.stringify(realtimeResponse(4)));
         const light = new ColorfulClouds({ country: "CN", language: "zh-CN", latitude: "18.80", longitude: "110.39" }, "test-token");
         assert.equal((await light.CurrentWeather()).conditionCode, "RAIN");
 
-        const stormBody = realtimeResponse(1.5);
+        const stormBody = realtimeResponse(4);
         stormBody.result.realtime.skycon = "STORM_RAIN";
         globalThis.fetch = async () => new Response(JSON.stringify(stormBody));
         const storm = new ColorfulClouds({ country: "CN", language: "zh-CN", latitude: "18.81", longitude: "110.39" }, "test-token");
