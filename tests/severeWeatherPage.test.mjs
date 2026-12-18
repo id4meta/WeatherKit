@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import test, { beforeEach } from "node:test";
-import { onRequest } from "../functions/[[route]].js";
+import app from "../src/Hono.js";
 import ColorfulClouds from "../src/class/ColorfulClouds.mjs";
 import QWeather from "../src/class/QWeather.mjs";
 import WeatherAlerts from "../src/class/WeatherAlerts.mjs";
@@ -11,7 +11,6 @@ import { Request as processRequest } from "../src/process/Request.mjs";
 
 globalThis.require = createRequire(import.meta.url);
 
-const pagesDirectory = new URL("../pages/", import.meta.url);
 const sourceHtml = `<!doctype html>
 <html>
     <head><title>建邺天气预警</title></head>
@@ -140,13 +139,11 @@ beforeEach(() => {
     ColorfulClouds.clearL1Cache();
     QWeather.clearAlertPageL1Cache();
 });
-test("Pages Functions only receive WeatherKit API routes", async () => {
-    const routes = JSON.parse(await readFile(new URL("_routes.json", pagesDirectory), "utf8"));
-    assert.deepEqual(routes, {
-        version: 1,
-        include: ["/api/*", "/weatherkit.apple.com/api/*"],
-        exclude: [],
-    });
+test("Workers config points at the Hono entry with smart placement", async () => {
+    const config = JSON.parse(await readFile(new URL("../wrangler.jsonc", import.meta.url), "utf8"));
+    assert.equal(config.main, "src/Hono.js");
+    assert.equal(config.pages_build_output_dir, undefined);
+    assert.deepEqual(config.placement, { mode: "smart" });
 });
 
 test("WeatherAlerts standardization stays provider-agnostic", async () => {
@@ -876,7 +873,7 @@ test("QWeather HTML extraction distinguishes CAP issuers from translated agency 
     assert.equal(WeatherAlerts.Build(translatedIssuedAlert, context)[0].description, "Orange Rainstorm Warning");
 });
 
-test("Pages routes WeatherAlert requests through Hono before fetching QWeather", async () => {
+test("Worker routes WeatherAlert requests through Hono before fetching QWeather", async () => {
     const originalFetch = globalThis.fetch;
     let sourceRequest;
     globalThis.fetch = async (input, init) => {
@@ -886,16 +883,13 @@ test("Pages routes WeatherAlert requests through Hono before fetching QWeather",
 
     try {
         for (const pathname of ["/api/v1/weatherAlerts", "/weatherkit.apple.com/api/v1/weatherAlerts"]) {
-            const response = await onRequest({
-                request: new Request(`https://weatherkit.pages.dev${pathname}?lang=zh-CN&ids=jianye-101190110`, {
+            const response = await app.fetch(new Request(`https://weatherkit.example.com${pathname}?lang=zh-CN&ids=jianye-101190110`, {
                     headers: {
                         "Accept-Language": "zh-CN",
                         Cookie: "geo=CN",
                         "User-Agent": "WeatherKitTest/1.0",
                     },
-                }),
-                env: {},
-            });
+                }), {}, { waitUntil() {}, passThroughOnException() {} });
             const body = await response.json();
 
             assert.equal(response.status, 200, pathname);
@@ -914,7 +908,7 @@ test("Pages routes WeatherAlert requests through Hono before fetching QWeather",
     }
 });
 
-test("Pages routes coordinate WeatherAlert identifiers through QWeather API for the default QWeatherWeb provider", async () => {
+test("Worker routes coordinate WeatherAlert identifiers through QWeather API for the default QWeatherWeb provider", async () => {
     const originalFetch = globalThis.fetch;
     let sourceRequest;
     globalThis.fetch = async (input, init) => {
@@ -924,15 +918,12 @@ test("Pages routes coordinate WeatherAlert identifiers through QWeather API for 
 
     try {
         for (const pathname of ["/api/v1/weatherAlerts", "/weatherkit.apple.com/api/v1/weatherAlerts"]) {
-            const response = await onRequest({
-                request: new Request(`https://weatherkit.pages.dev${pathname}?lang=zh-CN&ids=32.115,118.814`, {
+            const response = await app.fetch(new Request(`https://weatherkit.example.com${pathname}?lang=zh-CN&ids=32.115,118.814`, {
                     headers: {
                         "Accept-Language": "zh-CN",
                         "User-Agent": "WeatherKitTest/1.0",
                     },
-                }),
-                env: {},
-            });
+                }), {}, { waitUntil() {}, passThroughOnException() {} });
             const body = await response.json();
 
             assert.equal(response.status, 200, pathname);
@@ -945,7 +936,7 @@ test("Pages routes coordinate WeatherAlert identifiers through QWeather API for 
     }
 });
 
-test("Pages returns an empty Apple-compatible array for native WeatherAlert identifiers", async () => {
+test("Worker returns an empty Apple-compatible array for native WeatherAlert identifiers", async () => {
     const originalFetch = globalThis.fetch;
     let fetchCount = 0;
     globalThis.fetch = async () => {
@@ -954,10 +945,8 @@ test("Pages returns an empty Apple-compatible array for native WeatherAlert iden
     };
 
     try {
-        const response = await onRequest({
-            request: new Request("https://weatherkit.pages.dev/api/v1/weatherAlerts?lang=zh-CN&ids=35889ee6-fa82-5f9f-8e49-fad78c4f383a", { headers: { "user-agent": "Weather/1.0 CFNetwork/1568" } }),
-            env: {},
-        });
+        const response = await app.fetch(new Request("https://weatherkit.example.com/api/v1/weatherAlerts?lang=zh-CN&ids=35889ee6-fa82-5f9f-8e49-fad78c4f383a", { headers: { "user-agent": "Weather/1.0 CFNetwork/1568" } }),
+            {}, { waitUntil() {}, passThroughOnException() {} });
         assert.equal(response.status, 200);
         assert.deepEqual(await response.json(), []);
         assert.equal(fetchCount, 0);

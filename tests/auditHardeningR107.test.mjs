@@ -5,7 +5,7 @@ globalThis.$environment = { "surge-version": "test" };
 globalThis.$persistentStore = { read: () => null, write: () => true };
 globalThis.$argument = { LogLevel: "OFF" };
 
-const [{ default: ColorfulClouds }, { default: QWeather }, { default: WeatherAlerts }, { default: AirQuality }, { default: ForecastNextHour }, { syncCurrentConditionWithNextHour }, { default: setENV }, { default: database }, { default: app }, { markAccessChecked, isAccessChecked }] =
+const [{ default: ColorfulClouds }, { default: QWeather }, { default: WeatherAlerts }, { default: AirQuality }, { default: ForecastNextHour }, { syncCurrentConditionWithNextHour }, { default: setENV }, { default: database }, { default: app }, { checkAccess }] =
     await Promise.all([
         import("../src/class/ColorfulClouds.mjs"),
         import("../src/class/QWeather.mjs"),
@@ -185,12 +185,10 @@ test("setENV memoized copies are deeply isolated", () => {
     assert.notEqual(second.Configs.DataSets.airQuality, "mutated");
 });
 
-test("access-checked marker is identity based", () => {
-    const request = {};
-    assert.equal(isAccessChecked(request), false);
-    markAccessChecked(request);
-    assert.equal(isAccessChecked(request), true);
-    assert.equal(isAccessChecked({}), false);
+test("checkAccess runs full validation on every request", async () => {
+    const headers = new Headers({ "user-agent": "Weather/1.0" });
+    assert.equal(await checkAccess({ url: new URL("https://example.com/api/v3/weather/zh-CN/22.54/114.06"), method: "GET", headers, env: {} }), null);
+    assert.equal((await checkAccess({ url: new URL("https://example.com/admin"), method: "GET", headers, env: {} })).status, 403);
 });
 
 test("upstream abort maps to 504 without leaking the cause", async () => {

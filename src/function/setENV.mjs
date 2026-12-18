@@ -14,7 +14,7 @@ import getStorage from "@nsnanocat/util/getStorage.mjs";
 // 每次返回深拷贝与全新的 Caches: {}，避免跨请求共享可变状态。
 let cachedDefaultEnv = null;
 
-// 对象形式 $argument（单测/Surge）取全部键；字符串形式（Cloudflare Pages 路由传入 url.search.slice(1)）
+// 对象形式 $argument（单测/Surge）取全部键；字符串形式（路由传入 url.search.slice(1)）
 // 与 HonoWorkerAdapter.buildArgument 同口径，仅将大写字母开头的键视为插件 Settings 覆盖（如 LogLevel、DataSets），
 // 忽略苹果 WeatherKit 原生小写查询参数（timezone、dataSets、country 等），确保生产快速路径命中。
 const argumentOverrideKeys = argument => {

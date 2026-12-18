@@ -7,7 +7,7 @@ import parseWeatherKitURL from "./function/parseWeatherKitURL.mjs";
 import setENV from "./function/setENV.mjs";
 import { resolveCredentials } from "./function/credentials.mjs";
 import { sanitizeErrorMessage } from "./function/sanitizeLog.mjs";
-import { checkAccess, isAccessChecked } from "./runtime/authMiddleware.mjs";
+import { checkAccess } from "./runtime/authMiddleware.mjs";
 
 // Apple 上游原生 fetch + AbortController 超时：CN 分支总超时 4000 ms（工程设计值，
 // 与注入预算 5200 ms 对齐）；二进制 FlatBuffer 只保留 bodyBytes，不做 UTF-8 解码。
@@ -77,9 +77,9 @@ function fetchPassthroughWithHeaderTimeout(url, init, timeoutMs = 8000) {
 
 export default new Hono()
     .use("*", async (c, next) => {
-        // 与 Pages 中间件共用访问控制，Workers/Vercel 形态入口不裸奔；根路径健康检查放行。
+        // Workers/Vercel 形态入口统一访问控制；根路径健康检查放行。
         const url = new URL(c.req.url);
-        if (url.pathname === "/" || isAccessChecked(c.req.raw)) return next();
+        if (url.pathname === "/") return next();
         const blocked = await checkAccess({ url, method: c.req.method, headers: c.req.raw?.headers ?? c.req, env: c.env });
         if (blocked) return blocked;
         return next();

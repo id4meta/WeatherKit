@@ -13,7 +13,7 @@ const [
     { default: AirQuality },
     { Response },
     { Request },
-    { onRequest },
+    { checkAccess },
 ] = await Promise.all([
     import("../src/class/HonoWorkerAdapter.mjs"),
     import("../src/class/ColorfulClouds.mjs"),
@@ -22,7 +22,7 @@ const [
     import("../src/class/AirQuality.mjs"),
     import("../src/process/Response.mjs"),
     import("../src/process/Request.mjs"),
-    import("../functions/_middleware.js"),
+    import("../src/runtime/authMiddleware.mjs"),
 ]);
 
 const metadata = { providerName: "Apple", latitude: 22.54, longitude: 114.06, readTime: 1800000000, temporarilyUnavailable: false };
@@ -263,12 +263,14 @@ test("Request leaves non-local scale conditional headers and version suffix unto
     assert.equal(new URL($request.url).pathname, "/api/v1/airQualityScale/zh-Hans-CN/CA.AQHI.2414");
 });
 
-test("_middleware accepts both alerts-page prefixes and hashed secret comparison", async () => {
+test("checkAccess accepts both alerts-page prefixes and hashed secret comparison", async () => {
     const makeContext = (path, headers = {}) => ({
-        request: new globalThis.Request(`https://example.pages.dev${path}`, { headers }),
+        url: new URL(`https://example.com${path}`),
+        method: "GET",
+        headers: new Headers(headers),
         env: { PROXY_AUTH_SECRET: "secret-value" },
-        next: async () => new globalThis.Response("ok"),
     });
+    const onRequest = async ctx => (await checkAccess(ctx)) ?? new globalThis.Response("ok");
     const webviewHeaders = { "user-agent": "Mozilla/5.0 AppleWebKit/605", origin: "https://weatherkit.apple.com", "x-proxy-auth": "secret-value" };
     assert.equal((await onRequest(makeContext("/weatherkit.apple.com/api/v1/weatherAlerts", webviewHeaders))).status, 200);
     assert.equal((await onRequest(makeContext("/api/v1/weatherAlerts", { ...webviewHeaders, "x-proxy-auth": "wrong" }))).status, 403);

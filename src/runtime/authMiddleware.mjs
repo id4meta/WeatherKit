@@ -1,5 +1,4 @@
-// 共享访问控制：Pages 中间件与 Hono 入口（Workers/Vercel 形态）共用同一判定，
-// 避免鉴权只存在于 Pages 专属中间件时其他入口裸奔。
+// 访问控制：Hono 入口（Workers/Vercel 形态）统一执行完整判定。
 const ALLOWED_PATHS = [
     "/api/v1/availability/",
     "/api/v1/airQualityScale/",
@@ -80,16 +79,6 @@ export async function appendAlertSignature(detailsUrl, secret) {
     } catch {
         return detailsUrl;
     }
-}
-
-// Pages 中间件与 Hono 入口同 isolate 同请求对象时，标记已通过校验避免重复解析与签名校验；
-// 对象身份不可由外部伪造，未命中标记时 Hono 仍完整校验（Workers 等入口不受影响）。
-const accessCheckedRequests = new WeakSet();
-export function markAccessChecked(request) {
-    if (request && (typeof request === "object" || typeof request === "function")) accessCheckedRequests.add(request);
-}
-export function isAccessChecked(request) {
-    return Boolean(request && (typeof request === "object" || typeof request === "function") && accessCheckedRequests.has(request));
 }
 
 const headerValue = (headers, name) => {

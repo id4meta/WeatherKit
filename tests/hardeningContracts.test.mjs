@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import AirQuality from "../src/class/AirQuality.mjs";
 import HonoWorkerAdapter from "../src/class/HonoWorkerAdapter.mjs";
 import WeatherAlerts from "../src/class/WeatherAlerts.mjs";
-import { onRequest } from "../functions/_middleware.js";
+import { checkAccess } from "../src/runtime/authMiddleware.mjs";
 
 test("WAQI_InstantCast_CN_25_DRAFT maps AQI 0 to categoryIndex 1", () => {
     const scale = AirQuality.Config.Scales.WAQI_InstantCast_CN_25_DRAFT;
@@ -38,14 +38,14 @@ test("WeatherAlerts ignores placeholder expireTime and does not invent eventEndT
     assert.equal(merged[0].severity, "MODERATE");
 });
 
-test("_middleware enforces X-Proxy-Auth only when PROXY_AUTH_SECRET is configured", async () => {
+test("checkAccess enforces X-Proxy-Auth only when PROXY_AUTH_SECRET is configured", async () => {
     const makeCtx = (headers = {}, env = {}) => ({
-        request: new Request("https://weatherkit.pages.dev/api/v3/weather/zh-CN/31/121", {
-            headers: { "user-agent": "Weather/1.0 CFNetwork/1568", ...headers },
-        }),
+        url: new URL("https://weatherkit.example.com/api/v3/weather/zh-CN/31/121"),
+        method: "GET",
+        headers: new Headers({ "user-agent": "Weather/1.0 CFNetwork/1568", ...headers }),
         env,
-        next: async () => new Response("OK", { status: 200 }),
     });
+    const onRequest = async ctx => (await checkAccess(ctx)) ?? new Response("OK", { status: 200 });
     assert.equal((await onRequest(makeCtx({}, {}))).status, 200);
     assert.equal((await onRequest(makeCtx({}, { PROXY_AUTH_SECRET: "my-secret-123" }))).status, 403);
     assert.equal((await onRequest(makeCtx({ "x-proxy-auth": "wrong" }, { PROXY_AUTH_SECRET: "my-secret-123" }))).status, 403);

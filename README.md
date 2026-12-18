@@ -1,24 +1,23 @@
 # iRingo WeatherKit
 
-[NSRingo/WeatherKit](https://github.com/NSRingo/WeatherKit) 的 Fork，部署于 Cloudflare Pages，作为 Apple 天气 App 的私有 WeatherKit 端点。基于上游 v4.0.0-beta4，协议包 `@nsringo/weatherkit` 2.1.1，支持 WK2 `/api/v2` 与 WK3 `/api/v3`。
+[NSRingo/WeatherKit](https://github.com/NSRingo/WeatherKit) 的 Fork，部署于 Cloudflare Workers（Smart Placement），作为 Apple 天气 App 的私有 WeatherKit 端点。基于上游 v4.0.0-beta4，协议包 `@nsringo/weatherkit` 2.1.1，支持 WK2 `/api/v2` 与 WK3 `/api/v3`。
 
 数据来源：中国大陆及管辖海域的实况、逐分钟、逐小时、逐日与空气质量数据来自彩云天气 v2.6 接口，预警来自和风天气；港澳台与国外全量保留 Apple 上游原始数据。
 
-部署：GitHub Actions（`.github/workflows/deploy-pages.yml`，手动触发）经 Wrangler 直推 Cloudflare Pages。端点地址不公开。
+部署：GitHub Actions（`.github/workflows/deploy-pages.yml`，手动触发）经 Wrangler 直推 Cloudflare Workers（`wrangler deploy --minify`，入口 `src/Hono.js`）。端点地址不公开。
 
 ## 请求链路
 
-1. `functions/_middleware.js` 访问控制：仅放行 API 前缀与 Apple 客户端 UA，其余 403。
-2. `src/Hono.js` 入口：解析请求、判定国家、按需预热彩云数据；港澳台与国外走原生流式透传；大陆请求转发 Apple 上游取基础响应后注入彩云与和风数据。
-3. `src/process/Request.mjs` 请求改写：港澳台 country 改写、缓存验证头剥离（availability 含在内）、airQualityScale 本地量表、预警详情页组装；availability 合并在 `Response.mjs`。
-4. `src/process/Response.mjs` 响应处理：WK2/WK3 解码、数据集注入、实况同步、形态适配、重编码；失败数据集保留 Apple 原厂数据（fail-closed）。`Response.dev.mjs` 与 `Response.mjs` 字节一致。
-5. `src/class/HonoWorkerAdapter.mjs` 响应写回：流式 Gzip、null-body 处理、缓存头收紧。
+1. `src/Hono.js` 入口：先经 `src/runtime/authMiddleware.mjs` 访问控制（仅放行 API 前缀与 Apple 客户端 UA，其余 403，根路径 `/` 健康检查放行），再解析请求、判定国家、按需预热彩云数据；港澳台与国外走原生流式透传；大陆请求转发 Apple 上游取基础响应后注入彩云与和风数据。
+2. `src/process/Request.mjs` 请求改写：港澳台 country 改写、缓存验证头剥离（availability 含在内）、airQualityScale 本地量表、预警详情页组装；availability 合并在 `Response.mjs`。
+3. `src/process/Response.mjs` 响应处理：WK2/WK3 解码、数据集注入、实况同步、形态适配、重编码；失败数据集保留 Apple 原厂数据（fail-closed）。`Response.dev.mjs` 与 `Response.mjs` 字节一致。
+4. `src/class/HonoWorkerAdapter.mjs` 响应写回：流式 Gzip、null-body 处理、缓存头收紧。
 
 ## 本 Fork 的改动
 
-### 访问控制（`functions/_middleware.js`）
+### 访问控制（`src/runtime/authMiddleware.mjs`）
 
-- 仅放行 `/api/v1/availability/`、`/api/v1/airQualityScale/`、`/api/v1/weatherAlerts`（精确路径）、`/api/v2/weather/`、`/api/v3/weather/` 及其 `/weatherkit.apple.com` 对应前缀，且 User-Agent 须匹配 Apple 天气客户端特征；编码斜杠/反斜杠与点段穿越拒绝，其余返回 403。Pages 中间件与 Hono 入口共用同一访问控制（`src/runtime/authMiddleware.mjs`），Workers 形态不裸奔。
+- 仅放行 `/api/v1/availability/`、`/api/v1/airQualityScale/`、`/api/v1/weatherAlerts`（精确路径）、`/api/v2/weather/`、`/api/v3/weather/` 及其 `/weatherkit.apple.com` 对应前缀，且 User-Agent 须匹配 Apple 天气客户端特征；编码斜杠/反斜杠与点段穿越拒绝，其余返回 403。Hono 入口统一执行完整访问控制，Workers/Vercel 形态不裸奔。
 - `/api/v1/weatherAlerts` 详情页另行放行：AppleWebKit UA，且 Origin 或 Referer 以 `https://weatherkit.apple.com` 开头。
 - 中间件仅校验 User-Agent，可伪造；端点地址不公开是最重要的防线。
 - 可选私有鉴权：设置环境变量 `PROXY_AUTH_SECRET` 后启用 `X-Proxy-Auth` 常量时间比对，缺头或错头 403；未设置时零影响、完全向后兼容。密钥只存环境变量，不进仓库。启用时预警详情页 WebView 无法带自定义头，详情链接自动携带短时效 HMAC 签名（`exp`/`sig`，1 小时）供中间件校验；客户端全路径注入该头亦可。
@@ -93,7 +92,7 @@
 - 上游分层超时：彩云轻量 3000 ms、聚合 4500 ms，和风 3500 ms、预警页 4500 ms，Apple 大陆回源 4000 ms、非大陆透传响应头 8000 ms，AbortController 中止，超时走 fail-closed 降级。大陆回源二进制响应只保留字节体，不做 UTF-8 解码。
 - 请求参数按请求隔离，不写全局变量；静态配置记忆化与单请求上下文复用；流式 Gzip（≥2048 字节，204/304/HEAD 不压缩，Vary 追加不覆盖）；500 响应脱敏为 `Internal Server Error`。
 - `If-None-Match` 与 `If-Modified-Since` 仅在大陆与本地生成分支剥离，非大陆保留以恢复上游 304。
-- 冷启动：国家判定抽离为轻量模块，响应改写、WK2/WK3 编解码与供应商大模块按路径动态加载，非大陆透传不加载注入链路；访问控制校验结果按请求对象标记，中间件与入口不重复校验。
+- 冷启动：国家判定抽离为轻量模块，响应改写、WK2/WK3 编解码与供应商大模块按路径动态加载，非大陆透传不加载注入链路。
 - 注入阶段端到端预算 5200 ms（保底窗口 1500 ms）：超预算保留 Apple 原厂数据并打 WARN，不阻塞整城响应；聚合预取失败熔断，逐小时/逐日不二次回源，逐分钟仅快失败单次重试。
 - 和风历史空气与区划网格表走 L1 + 边缘缓存与 Singleflight，默认路径零额外请求；L1 按条目权重清扫，大条目优先淘汰。
 - 日志脱敏：坐标分桶、错误信息清洗后输出，不记录凭据与完整请求头。
@@ -102,9 +101,7 @@
 
 | 路径 | 职责 |
 | :--- | :--- |
-| `functions/_middleware.js` | 访问控制中间件 |
-| `functions/[[route]].js` | Pages Functions 路由入口 |
-| `pages/_routes.json` | Pages 路由范围（仅 API 前缀） |
+| `wrangler.jsonc` | Workers 配置（入口 `src/Hono.js`、Smart Placement、observability） |
 | `src/Hono.js` | 应用入口：国家判定、预热、透传与注入分流 |
 | `src/process/Request.mjs` | 请求改写与预警详情页组装 |
 | `src/process/Response.mjs` | 响应解码、注入、同步、重编码 |
@@ -121,7 +118,7 @@
 | `src/function/setENV.mjs` | 环境与参数解析、记忆化 |
 | `src/function/credentials.mjs` | 供应商凭据解析（环境变量优先）与 Host 白名单 |
 | `src/function/sanitizeLog.mjs` | 日志脱敏 |
-| `src/runtime/authMiddleware.mjs` | Pages 与 Hono 共用访问控制 |
+| `src/runtime/authMiddleware.mjs` | Hono 入口访问控制 |
 | `modules/` / `template/` | Surge 等客户端 Rewrite 模块与模板（QUIC 排除 mask-api.icloud.com，含 v3 与 airQualityScale 规则） |
 | `scripts/bench.mjs` | 热路径微基准 |
 | `tests/` | 单元测试（`node --test`） |
@@ -137,5 +134,5 @@
 - 中间件仅校验 User-Agent，可伪造；端点地址不公开是最重要的防线，请勿转发。
 - `attributionURL` 不可删除，否则预警详情页黑屏；隐藏链接用空字符串。
 - 远海判 CN 后数据质量受彩云雷达覆盖限制。
-- Cloudflare 免费档 CPU 与请求额度有限，偶发超限表现为 503；Workers / Pages Functions 每天 10 万次请求为全账号共享，UTC 午夜重置。
+- Cloudflare 免费档 CPU 与请求额度有限，偶发超限表现为 503；Workers 每天 10 万次请求为全账号共享，UTC 午夜重置。
 - 本 Fork 为私人维护版，不向上游提 PR。
