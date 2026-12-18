@@ -109,7 +109,7 @@ export default new Hono()
             case "undefined": {
                 // availability 能力列表走 L1+L2 缓存（软 3600s/硬 21600s SWR）：
                 // 访问控制中间件已先行执行，命中不回源 Apple；键含语言、国家、
-                // 0.5 度粗网格与其余查询参数。坐标/语言异常时键为 null 走原路径。
+                // 0.5 度粗网格与其余查询参数。坐标异常时键为 null 走原路径（真机两段式无 locale 亦可缓存）。
                 const availabilityUrl = new URL($request.url);
                 if ($request.method === "GET" && availabilityUrl.hostname === "weatherkit.apple.com" && availabilityUrl.pathname.startsWith("/api/v1/availability/")) {
                     const availabilityParams = $request._wkContext?.parameters ?? parseWeatherKitURL(availabilityUrl);

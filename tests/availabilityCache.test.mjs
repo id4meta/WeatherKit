@@ -226,3 +226,81 @@ test("Hono availability route caches merged response and skips second upstream f
         globalThis.caches = originalCaches;
     }
 });
+
+test("real iOS two-segment availability path parses and keys without locale", () => {
+    const withCountry = new URL("https://weatherkit.apple.com/api/v1/availability/27.259/111.729?country=CN");
+    const parsed = parseWeatherKitURL(withCountry);
+    assert.equal(parsed.version, "v1");
+    assert.equal(parsed.language, undefined);
+    assert.equal(parsed.latitude, 27.259);
+    assert.equal(parsed.longitude, 111.729);
+    assert.equal(parsed.country, "CN");
+    assert.ok(availabilityCacheKey(withCountry, parsed), "two-segment path must produce a cache key");
+
+    // 无 country 参数：靠 resolvedCountry（地理围栏推导）入键，且与显式 country 同键。
+    const noCountry = new URL("https://weatherkit.apple.com/api/v1/availability/23.130/113.264?");
+    const parsedNoCountry = parseWeatherKitURL(noCountry);
+    assert.equal(parsedNoCountry.version, "v1");
+    assert.equal(parsedNoCountry.language, undefined);
+    assert.equal(parsedNoCountry.latitude, 23.13);
+    assert.equal(parsedNoCountry.longitude, 113.264);
+    assert.equal(parsedNoCountry.country, undefined);
+    const keyNoCountry = availabilityCacheKey(noCountry, parsedNoCountry, "CN");
+    assert.ok(keyNoCountry, "missing country must fall back to resolvedCountry");
+    const explicit = new URL("https://weatherkit.apple.com/api/v1/availability/23.130/113.264?country=CN");
+    assert.equal(availabilityCacheKey(explicit, parseWeatherKitURL(explicit)), keyNoCountry);
+    // 不同 resolvedCountry 不串键。
+    assert.notEqual(availabilityCacheKey(noCountry, parsedNoCountry, "HK"), keyNoCountry);
+
+    // 三段式旧格式仍工作，且与两段式语言段不同不串键。
+    const legacy = new URL("https://weatherkit.apple.com/api/v1/availability/zh-Hans-CN/27.259/111.729?country=CN");
+    assert.ok(availabilityCacheKey(legacy, parseWeatherKitURL(legacy)));
+    assert.notEqual(availabilityCacheKey(legacy, parseWeatherKitURL(legacy)), availabilityCacheKey(withCountry, parsed));
+
+    // 非法坐标仍不写入参数、键为 null；weather 两段式不误匹配。
+    const invalid = new URL("https://weatherkit.apple.com/api/v1/availability/999/111.729?country=CN");
+    assert.equal(parseWeatherKitURL(invalid).latitude, undefined);
+    assert.equal(availabilityCacheKey(invalid, parseWeatherKitURL(invalid), "CN"), null);
+    assert.equal(parseWeatherKitURL(new URL("https://weatherkit.apple.com/api/v1/weather/27.259/111.729")).version, undefined);
+});
+
+test("Hono two-segment availability route hits L1 then L2 without refetching", async () => {
+    const originalFetch = globalThis.fetch;
+    const originalCaches = globalThis.caches;
+    let fetchCalls = 0;
+    globalThis.fetch = async () => {
+        fetchCalls++;
+        return new globalThis.Response(JSON.stringify(["currentWeather"]), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+        });
+    };
+    globalThis.caches = { default: createMockCache() };
+    try {
+        const init = { headers: { "User-Agent": "Weather/1.0", Authorization: "Bearer test" } };
+        for (const url of [
+            "https://weatherkit.test/api/v1/availability/27.259/111.729?country=CN",
+            "https://weatherkit.test/api/v1/availability/23.130/113.264?",
+        ]) {
+            const before = fetchCalls;
+            const first = await app.request(url, init);
+            assert.equal(first.status, 200);
+            assert.equal(first.headers.get("cache-control"), "private, max-age=3600");
+            const firstBody = await first.json();
+            assert.ok(firstBody.includes("forecastNextHour"));
+            assert.equal(fetchCalls, before + 1, "first request fetches upstream once");
+            const second = await app.request(url, init);
+            assert.equal(second.status, 200);
+            assert.deepEqual(await second.json(), firstBody);
+            assert.equal(fetchCalls, before + 1, "second request must hit L1, not Apple");
+            clearAvailabilityL1Cache();
+            const third = await app.request(url, init);
+            assert.equal(third.status, 200);
+            assert.deepEqual(await third.json(), firstBody);
+            assert.equal(fetchCalls, before + 1, "after L1 clear must hit L2, not Apple");
+        }
+    } finally {
+        globalThis.fetch = originalFetch;
+        globalThis.caches = originalCaches;
+    }
+});

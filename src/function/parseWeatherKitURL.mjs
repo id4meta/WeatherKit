@@ -38,7 +38,11 @@ export default function parseWeatherKitURL(url) {
                 result.scale = scaleParameters.scale;
                 break;
             }
-            const parameters = url.pathname.match(/^\/api\/(?<version>v1|v2|v3)\/(availability|weather)\/(?<locale>[A-Z0-9]+(?:-[A-Z0-9]+)*)\/(?<latitude>-?\d+\.?\d*)\/(?<longitude>-?\d+\.?\d*)$/i)?.groups;
+            // availability 真机请求无 locale 段（/api/v1/availability/{lat}/{lon}），
+            // 与带 locale 的三段式并存兼容；weather 不接受两段式，避免误匹配。
+            const parameters =
+                url.pathname.match(/^\/api\/(?<version>v1|v2|v3)\/(availability|weather)\/(?<locale>[A-Z0-9]+(?:-[A-Z0-9]+)*)\/(?<latitude>-?\d+\.?\d*)\/(?<longitude>-?\d+\.?\d*)$/i)?.groups ||
+                url.pathname.match(/^\/api\/(?<version>v1)\/availability\/(?<latitude>-?\d+\.?\d*)\/(?<longitude>-?\d+\.?\d*)$/i)?.groups;
             const localeParts = parameters?.locale?.split("-") || [];
             let localeCountry;
             // BCP 47 locale 的末段只有两位字母时才视作地区，保留 zh-Hans 这类 script。
