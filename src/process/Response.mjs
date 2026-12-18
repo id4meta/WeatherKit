@@ -82,16 +82,35 @@ export function truncateAppleFallbackExpireTimes(container, dataSetNames, nowSec
 // 不延长；currentWeather/metadata 缺失时静默跳过。返回是否实际截断。
 export function truncateCurrentWeatherForMissingNextHourFallback(body, fallbackDataSets, patch = null, nowSec = Math.floor(Date.now() / 1000)) {
     if (!body || typeof body !== "object" || !Array.isArray(fallbackDataSets)) return false;
-    if (!fallbackDataSets.includes("forecastNextHour") || body.forecastNextHour || patch?.forecastNextHour) return false;
-    const target = patch?.currentWeather ?? body.currentWeather;
-    const metadata = target?.metadata;
-    if (!metadata || typeof metadata !== "object") return false;
-    const cap = nowSec + 90;
-    const current = Number(metadata.expireTime);
-    if (!Number.isFinite(current) || current <= cap) return false;
-    metadata.expireTime = cap;
-    if (patch && target === body.currentWeather) patch.currentWeather = target;
-    return true;
+    if (!fallbackDataSets.includes("forecastNextHour")) return false;
+    // 空壳 forecastNextHour（缺有限 expireTime）视为缺失：无有效期可截断，
+    // iOS 同样会长时间不重拉逐分钟，须联动截断同包数据集。
+    const hasFiniteExpire = dataSet => {
+        const expire = dataSet?.metadata?.expireTime;
+        return expire !== null && expire !== undefined && expire !== "" && Number.isFinite(Number(expire));
+    };
+    if (hasFiniteExpire(body.forecastNextHour) || hasFiniteExpire(patch?.forecastNextHour)) return false;
+    // 优先实况（90s 档）；请求未含 currentWeather 时退到同包最短周期数据集
+    // forecastHourly（90s），再退 forecastDaily/airQuality（180s 档）。
+    const candidates = [
+        ["currentWeather", 90],
+        ["forecastHourly", 90],
+        ["forecastDaily", 180],
+        ["airQuality", 180],
+    ];
+    for (const [name, capSeconds] of candidates) {
+        const target = patch?.[name] ?? body[name];
+        const metadata = target?.metadata;
+        if (!metadata || typeof metadata !== "object") continue;
+        const cap = nowSec + capSeconds;
+        const current = Number(metadata.expireTime);
+        if (!Number.isFinite(current)) continue;
+        if (current <= cap) return false;
+        metadata.expireTime = cap;
+        if (patch && target === body[name]) patch[name] = target;
+        return true;
+    }
+    return false;
 }
 
 // 回落判定：可注入数据集未被供应商结果替换即回落（超时/报错/暂时不可用/
@@ -125,7 +144,7 @@ export async function Response($request, $response) {
     const PATHs = url.pathname.split("/").filter(Boolean);
     Console.info(`PATHs: ${PATHs}`);
     // 解析格式
-    const FORMAT = ($response.headers?.["Content-Type"] ?? $response.headers?.["content-type"])?.split(";")?.[0];
+    const FORMAT = ($response.headers?.["Content-Type"] ?? $response.headers?.["content-type"])?.split(";")?.[0]?.trim().toLowerCase();
     Console.info(`FORMAT: ${FORMAT}`);
     /**
      * 设置
@@ -318,6 +337,11 @@ export async function Response($request, $response) {
                             } else if (url.pathname.startsWith("/api/v1/availability/")) {
                                 if (Console.logLevel === "DEBUG" || Console.logLevel === "ALL") Console.debug(`body: ${JSON.stringify(body)}`);
                                 body = mergeWeatherKitAvailability(body, Configs?.Availability?.v2);
+                                // 合并实际执行后打标（不可枚举，不进 JSON 序列化）：availabilityCache
+                                // 仅缓存带标响应，防未合并 forecastNextHour 的大陆数组入缓存。
+                                try {
+                                    Object.defineProperty($response, "_availabilityMerged", { value: true, enumerable: false, configurable: true });
+                                } catch {}
                                 // 先序列化成功再清理旧长度/缓存头并回写，失败保留原包。
                                 let availabilityText;
                                 try {
@@ -601,7 +625,7 @@ export async function Response($request, $response) {
                                                     try {
                                                         const airQualityResult = await InjectAirQuality(body.airQuality, Settings, Caches, enviroments);
                                                         if (!enviroments.__injectBudget?.expired) {
-                                                            if (airQualityResult !== undefined) patch.airQuality = airQualityResult;
+                                                            if (airQualityResult !== undefined && airQualityResult !== body.airQuality && airQualityResult?.metadata?.temporarilyUnavailable !== true) patch.airQuality = airQualityResult;
                                                             else delete patch.airQuality;
                                                         }
                                                     } catch (error) {
@@ -924,7 +948,7 @@ export function syncCurrentConditionWithNextHour(currentWeather, forecastNextHou
     // 原厂护栏：currentWeather 非第三方注入（providerName 非彩云/和风）时
     // 不改写原厂天况与雨强，避免误伤原厂混合相态特例。
     const providerName = String(currentWeather?.metadata?.providerName ?? "").trim();
-    if (providerName && !/彩云|和风|ColorfulClouds|QWeather/i.test(providerName)) return false;
+    if (!providerName || !/彩云|和风|ColorfulClouds|QWeather/i.test(providerName)) return false;
     const isConditionArray = Array.isArray(currentWeather.conditionCode);
     const currentCondition = isConditionArray ? currentWeather.conditionCode[0] : currentWeather.conditionCode;
 
@@ -1472,9 +1496,11 @@ async function InjectWeatherAlerts(weatherAlerts, Settings, enviroments) {
  * @returns {Promise<any>} 合并后的空气质量对象
  */
 async function InjectAirQuality(airQuality, Settings, Caches, enviroments) {
+    const originalAirQuality = airQuality;
     // Step1. 修复污染物单位（Apple 原始产品入口，CO 误标场景按 PR #107 幂等处理）
     // Step 1. Fix pollutant units.
     airQuality = AirQuality.FixPollutantsUnits(airQuality, { appleProduct: true });
+    const unitsFixed = airQuality !== originalAirQuality && JSON.stringify(airQuality?.pollutants ?? null) !== JSON.stringify(originalAirQuality?.pollutants ?? null);
 
     // Step2. 判断原始污染物是否为空，并在需要时注入污染物数据。
     // Index 供应商非 Calculate 时不依赖污染物结果，与 Pollutants 并行发起；
@@ -1514,6 +1540,24 @@ async function InjectAirQuality(airQuality, Settings, Caches, enviroments) {
     const needInjectComparison = previousDayComparison === AirQuality.Config.CompareCategoryIndexes.UNKNOWN;
     const currentIndexProvider = needInjectIndex ? Settings?.AirQuality?.Current?.Index?.Provider : "WeatherKit";
     const injectedComparison = needInjectComparison ? await InjectComparison(injectedIndex, currentIndexProvider, Settings, Caches, enviroments) : { ...injectedIndex, previousDayComparison: weatherKitComparison };
+
+    // 静默回落防线：污染物、指数、昨日对比均未实际注入成功（且无单位修复）时
+    // 原样返回入参引用，调用方据引用相等判定未替换并走回落短 TTL/截断，
+    // 不得用仅改 metadata 文案的新对象冒充注入成功。
+    const indexInjected =
+        needInjectIndex &&
+        injectedIndex?.metadata &&
+        injectedIndex.metadata.temporarilyUnavailable !== true &&
+        Number.isFinite(injectedIndex.index) &&
+        injectedIndex.index >= 0 &&
+        Number.isFinite(injectedIndex.categoryIndex) &&
+        injectedIndex.categoryIndex >= 0;
+    const comparisonInjected =
+        needInjectComparison &&
+        injectedComparison?.previousDayComparison !== undefined &&
+        injectedComparison.previousDayComparison !== AirQuality.Config.CompareCategoryIndexes.UNKNOWN &&
+        injectedComparison.previousDayComparison !== weatherKitComparison;
+    if (!needPollutants && !indexInjected && !comparisonInjected && !unitsFixed) return originalAirQuality;
 
     // Step5. 生成单行来源文案：只显示数据源名，不再换行堆叠
     const weatherKitMetadata = airQuality?.metadata;

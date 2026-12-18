@@ -172,7 +172,7 @@ test("ConvertPrecipitationIntensity LIGHT 边界含下限", () => {
 function minutelyBody(minutely) {
     return {
         status: "ok",
-        server_time: BASE_TIME,
+        server_time: Math.floor(Date.now() / 1000),
         location: [22.54, 114.06],
         result: { minutely: { status: "ok", description: "未来一小时有雨", ...minutely } },
     };

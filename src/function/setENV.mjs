@@ -108,6 +108,8 @@ export default function setENV(name, platforms, database, argumentOverride = und
         !hasOverride &&
         !hasPersistentOverride(name, platforms)
     ) {
+        // 重置日志级别防单次调试请求（LogLevel 覆盖）污染同 isolate 后续请求。
+        Console.logLevel = cachedDefaultEnv.Settings?.LogLevel;
         Console.info("✅ Set Environment Variables");
         return buildMemoizedReturn(cachedDefaultEnv);
     }

@@ -4,7 +4,20 @@ import test from "node:test";
 globalThis.$environment = { "surge-version": "test" };
 globalThis.$persistentStore = { read: () => null, write: () => true };
 globalThis.$argument = { LogLevel: "OFF", Storage: "Argument" };
-const { adaptWK3ConditionCode, adaptWK3PrecipitationAmount, syncCurrentConditionWithNextHour, resolveCountryForResponse } = await import("../src/process/Response.dev.mjs");
+const { adaptWK3ConditionCode, adaptWK3PrecipitationAmount, syncCurrentConditionWithNextHour: syncRaw, resolveCountryForResponse } = await import("../src/process/Response.dev.mjs");
+// sync 守卫 fail-closed 后，夹具默认补彩云 providerName（显式其它来源保持原样）。
+const syncCurrentConditionWithNextHour = (currentWeather, nextHour) => {
+    if (currentWeather && typeof currentWeather === "object") {
+        currentWeather.metadata = { providerName: "彩云天气", ...(currentWeather.metadata ?? {}) };
+        if (!currentWeather.metadata.providerName) currentWeather.metadata.providerName = "彩云天气";
+        // 夹具默认 expireTime 已收紧至 readTime+120，避免有效期收紧污染天况断言返回值。
+        if (currentWeather.metadata.expireTime === undefined && !currentWeather.metadata.readTime) {
+            const base = Number(currentWeather.metadata.readTime) || Number(nextHour?.metadata?.readTime) || Math.floor(Date.now() / 1000);
+            currentWeather.metadata.expireTime = base + 120;
+        }
+    }
+    return syncRaw(currentWeather, nextHour);
+};
 const { Request: RequestDev } = await import("../src/process/Request.dev.mjs");
 const { Request: RequestProd } = await import("../src/process/Request.mjs");
 

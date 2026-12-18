@@ -43,6 +43,7 @@ function createMockCache() {
 }
 
 const okResponse = capabilities => ({
+    _availabilityMerged: true,
     status: 200,
     headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "private, max-age=3600" },
     body: JSON.stringify(capabilities),
@@ -327,4 +328,38 @@ test("Hono two-segment availability route hits L1 then L2 without refetching", a
         globalThis.fetch = originalFetch;
         globalThis.caches = originalCaches;
     }
+});
+
+test("availability unmerged response is never cached", async () => {
+    let fetchCalls = 0;
+    const fetcher = async () => {
+        fetchCalls++;
+        return { status: 200, headers: { "Content-Type": "application/json" }, body: JSON.stringify(["currentWeather"]) };
+    };
+    await getAvailabilityWithCache({ key: "unmerged", fetcher, cache: undefined });
+    await getAvailabilityWithCache({ key: "unmerged", fetcher, cache: undefined });
+    assert.equal(fetchCalls, 2, "missing _availabilityMerged mark must not enter L1/L2");
+});
+
+test("availability joined request refetches itself when first response is uncacheable", async () => {
+    let fetchCalls = 0;
+    let releaseFirst;
+    const fetcher = async () => {
+        fetchCalls++;
+        if (fetchCalls === 1) {
+            await new Promise(resolve => { releaseFirst = resolve; });
+            return { status: 401, headers: {}, body: "unauthorized" };
+        }
+        return okResponse(["currentWeather", "forecastNextHour"]);
+    };
+    const firstPromise = getAvailabilityWithCache({ key: "joined-null", fetcher, cache: undefined });
+    const secondPromise = getAvailabilityWithCache({ key: "joined-null", fetcher, cache: undefined });
+    // 等首个 fetcher 进入等待后放行，搭车请求应独立再拉一次并成功。
+    await new Promise(resolve => setTimeout(resolve, 10));
+    releaseFirst();
+    const [first, second] = await Promise.all([firstPromise, secondPromise]);
+    assert.equal(first.status, 401);
+    assert.equal(second.status, 200);
+    assert.deepEqual(JSON.parse(second.body), ["currentWeather", "forecastNextHour"]);
+    assert.equal(fetchCalls, 2, "joined request must execute its own fetcher on entry===null");
 });

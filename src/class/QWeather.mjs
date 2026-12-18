@@ -770,7 +770,13 @@ export default class QWeather {
                 if (cached) {
                     const parsed = await cached.json();
                     if (Array.isArray(parsed?.alerts)) {
-                        alertPageL1Set(cacheKey, parsed, (parsed.alerts.length > 0 ? 180 : 60) * 1000);
+                        // 按 L2 实际年龄回填 L1 剩余 TTL，防陈旧窗口翻倍；
+                        // cachedAt 缺失/无效按已耗尽处理（剩余 0 不回填、仍返回本次命中）。
+                        const ttlMs = (parsed.alerts.length > 0 ? 180 : 60) * 1000;
+                        const cachedAt = Number(parsed?.cachedAt);
+                        const remainingMs = Number.isFinite(cachedAt) && cachedAt > 0 ? ttlMs - Math.max(0, Date.now() - cachedAt) : 0;
+                        delete parsed.cachedAt;
+                        if (remainingMs > 0) alertPageL1Set(cacheKey, parsed, remainingMs);
                         Console.info("✅ QWeather.FetchWeatherAlertPage", "Using cache");
                         return parsed;
                     }
@@ -841,10 +847,11 @@ export default class QWeather {
             if (cache) {
                 const putTask = async () => {
                     try {
-                        const cacheResp = new Response(JSON.stringify(result), {
+                        const cacheResp = new Response(JSON.stringify({ ...result, cachedAt: Date.now() }), {
                             headers: {
                                 "Content-Type": "application/json; charset=utf-8",
                                 "Cache-Control": `public, max-age=${ttlSeconds}`,
+                                "X-Cached-At": String(Date.now()),
                             },
                         });
                         await cache.put(new Request(cacheKey, { method: "GET" }), cacheResp);

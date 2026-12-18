@@ -346,6 +346,13 @@ export default class ForecastNextHour {
      * @param {"v2"|"v3"} [version="v2"] - 目标协议版本 / Target protocol version.
      * @returns {Array} 摘要数组 / Summary array.
      */
+    // 裁掉已结束的分钟（startTime+60<=nowSec）：缓存命中且 server_time 落后时，
+    // 已过去分钟不得进入 Summary 切片误报当前降水；进行中的当前分钟保留。
+    static TrimPastMinutes(minutes = [], nowSec = Math.floor(Date.now() / 1000)) {
+        if (!Array.isArray(minutes)) return [];
+        return minutes.filter(minute => Number(minute?.startTime) + 60 > nowSec);
+    }
+
     static Summary(minutes = [], version = "v2") {
         Console.info("☑️ Summary");
         const Summaries = [];

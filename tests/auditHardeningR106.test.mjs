@@ -35,13 +35,13 @@ test("withOutputVersion shares cache state across v3 prefetch and v2 view", asyn
             weatherCalls++;
             return new Response(JSON.stringify({
                 status: "ok",
-                server_time: 1795415760,
+                server_time: Math.floor(Date.now() / 1000),
                 location: [22.54, 114.06],
                 result: {
                     realtime: { status: "ok", skycon: "CLEAR_DAY", temperature: 20, cloudrate: 0.5, humidity: 0.6, pressure: 101000, visibility: 10, wind: { direction: 90, speed: 3 }, precipitation: { local: { intensity: 0 } } },
                     minutely: { status: "ok", description: "未来2小时无降水", precipitation_2h: Array.from({ length: 120 }, () => 0), probability: [0, 0, 0, 0] },
-                    hourly: { status: "ok", skycon: [] },
-                    daily: { status: "ok", skycon: [] },
+                    hourly: { status: "ok", skycon: [{ value: "CLEAR_DAY", datetime: new Date().toISOString() }] },
+                    daily: { status: "ok", skycon: [{ value: "CLEAR_DAY", date: new Date().toISOString() }] },
                     alert: { status: "ok", content: [] },
                 },
             }), { headers: { "Content-Type": "application/json" } });
@@ -50,7 +50,7 @@ test("withOutputVersion shares cache state across v3 prefetch and v2 view", asyn
             minutelyCalls++;
             return new Response(JSON.stringify({
                 status: "ok",
-                server_time: 1795415760,
+                server_time: Math.floor(Date.now() / 1000),
                 location: [22.54, 114.06],
                 result: { minutely: { status: "ok", description: "未来2小时无降水", precipitation_2h: Array.from({ length: 120 }, () => 0), probability: [0, 0, 0, 0] } },
             }), { headers: { "Content-Type": "application/json" } });

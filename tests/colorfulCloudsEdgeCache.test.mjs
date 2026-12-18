@@ -260,6 +260,7 @@ function yesterdayHourlyResponse() {
             location: [114.06, 22.54],
             hourly: {
                 status: "ok",
+                skycon: [{ value: "CLEAR_DAY", datetime: new Date(Math.floor((Date.now() - 864e5) / 3600000) * 3600000).toISOString() }],
                 air_quality: { aqi: [{ datetime: new Date(Math.floor((Date.now() - 864e5) / 3600000) * 3600000).toISOString(), value: { usa: 60, chn: 50 } }] },
             },
         },
@@ -355,7 +356,7 @@ function minutelyResponse() {
 function weatherResponse(firstHourTs = 1795415760, firstDayIso = "2026-11-26T00:00:00+08:00") {
     return {
         status: "ok",
-        server_time: 1795415760,
+        server_time: Math.floor(Date.now() / 1000),
         location: [114.06, 22.54],
         result: {
             realtime: realtimeResponse(20).result.realtime,

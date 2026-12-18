@@ -95,7 +95,7 @@ function roundTrip(dataSet, data) {
 }
 
 const location = [parameters.latitude, parameters.longitude];
-const serverTime = 1_784_160_000;
+const serverTime = Math.floor(Date.now() / 1000);
 
 const colorfulRealtime = {
     location,

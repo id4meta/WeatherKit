@@ -71,8 +71,11 @@ const headerValue = (headers, name) => {
 };
 
 // 仅合并后的 200 JSON 数组可缓存；带 set-cookie/www-authenticate 的响应
-// 可能含鉴权差异，一律不缓存原样返回。
-function cacheableEntry(response, cachedAt) {
+// 可能含鉴权差异，一律不缓存原样返回。requireMerged 时校验 Response 合并
+// 打标 _availabilityMerged，防未合并 forecastNextHour 的大陆数组入缓存；
+// L2 读回条目写入时已验标，读回不再要求标记。
+function cacheableEntry(response, cachedAt, { requireMerged = true } = {}) {
+    if (requireMerged && response?._availabilityMerged !== true) return null;
     const status = response?.status ?? response?.statusCode ?? 200;
     if (status !== 200 || typeof response?.body !== "string") return null;
     if (headerValue(response.headers, "set-cookie") !== undefined) return null;
@@ -135,28 +138,31 @@ function parseCachedAt(headerVal, nowMs) {
  * 失败与非 200 不缓存；无旧值时回源异常原样抛出交 Hono onError。
  */
 export async function getAvailabilityWithCache({ key, fetcher, waitUntil, now = Date.now, cache = globalThis.caches?.default }) {
+    const storeIfCacheable = async (response, startedAt) => {
+        const entry = cacheableEntry(response, startedAt);
+        if (entry) {
+            l1Set(key, entry);
+            const writeTask = writeL2(cache, key, entry);
+            if (typeof waitUntil === "function") {
+                try {
+                    waitUntil(writeTask);
+                } catch {
+                    await writeTask;
+                }
+            } else {
+                await writeTask;
+            }
+        }
+        return entry;
+    };
     const fetchAndStore = () => {
         const inflight = inflightFetches.get(key);
-        if (inflight) return inflight;
+        if (inflight) return inflight.then(result => ({ ...result, joined: true }));
         const task = (async () => {
             const startedAt = now();
             const response = await fetcher();
-            const entry = cacheableEntry(response, startedAt);
-            if (entry) {
-                l1Set(key, entry);
-                const writeTask = writeL2(cache, key, entry);
-                // 有 waitUntil 时写 L2 不阻塞响应；无则 await 保证落盘。
-                if (typeof waitUntil === "function") {
-                    try {
-                        waitUntil(writeTask);
-                    } catch {
-                        await writeTask;
-                    }
-                } else {
-                    await writeTask;
-                }
-            }
-            return { response, entry };
+            const entry = await storeIfCacheable(response, startedAt);
+            return { response, entry, joined: false };
         })();
         inflightFetches.set(key, task);
         task.then(
@@ -209,6 +215,7 @@ export async function getAvailabilityWithCache({ key, fetcher, waitUntil, now = 
                 const entry = cacheableEntry(
                     { status: 200, headers: { "Content-Type": cached.headers?.get?.("Content-Type") || undefined }, body },
                     effectiveCachedAt,
+                    { requireMerged: false },
                 );
                 if (entry && age < HARD_TTL_MS) {
                     l1Set(key, entry);
@@ -219,7 +226,16 @@ export async function getAvailabilityWithCache({ key, fetcher, waitUntil, now = 
         } catch {}
     }
 
-    const { response } = await fetchAndStore();
+    const first = await fetchAndStore();
+    // 搭车请求不复用首个请求的不可缓存失败响应（401/403/5xx/鉴权头等
+    // entry===null）：自身独立执行 fetcher，避免单请求失败传染并发请求。
+    if (first.joined && !first.entry) {
+        const startedAt = now();
+        const ownResponse = await fetcher();
+        await storeIfCacheable(ownResponse, startedAt);
+        return { ...ownResponse, headers: { ...(ownResponse?.headers ?? {}) } };
+    }
+    const { response } = first;
     // 未命中回源响应原样返回（浅拷贝防 Singleflight 共享对象被下游改写）。
     return { ...response, headers: { ...(response?.headers ?? {}) } };
 }
