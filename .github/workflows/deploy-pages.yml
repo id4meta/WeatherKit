@@ -1,4 +1,4 @@
-name: Deploy WeatherKit to Cloudflare Pages
+name: Deploy WeatherKit to Cloudflare Workers
 on:
   workflow_dispatch:
 permissions:
@@ -18,8 +18,8 @@ jobs:
         env:
           NODE_AUTH_TOKEN: ${{ secrets.PACKAGE_TOKEN || secrets.GITHUB_TOKEN }}
         run: npm ci --progress=false
-      - name: Deploy to Cloudflare Pages
+      - name: Deploy to Cloudflare Workers
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-        run: npx wrangler pages deploy ./pages --project-name=weatherkit --branch=${{ github.ref_name }}
+        run: npx wrangler deploy --minify
