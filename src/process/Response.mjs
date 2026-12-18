@@ -29,6 +29,14 @@ function tightenCacheHeaders($response) {
     $response.headers["Cache-Control"] = "no-store";
 }
 
+// availability 合并后能力列表变化极慢：清理旧长度/编码/验证头后给 iOS
+// 客户端 1 小时 private 缓存，避免每次打开天气都回源拉能力列表。
+export function applyAvailabilityCacheHeaders($response) {
+    $response.headers = $response.headers ?? {};
+    for (const key of Object.keys($response.headers)) if (REWRITE_DROP_HEADERS.has(key.toLowerCase())) delete $response.headers[key];
+    $response.headers["Cache-Control"] = "private, max-age=3600";
+}
+
 // 彩云超时/失败/预算到期等回落苹果原厂数据时收短 TTL：HTTP 头压至 60 秒，
 // 避免 iOS NSURLCache 与 weatherd 按原厂长 expireTime 长时间不重新拉取；
 // 正常彩云注入成功路径仍走 tightenCacheHeaders 的 no-store，不受影响。
@@ -296,7 +304,7 @@ export async function Response($request, $response) {
                                 } catch {
                                     break;
                                 }
-                                tightenCacheHeaders($response);
+                                applyAvailabilityCacheHeaders($response);
                                 delete $response.bodyBytes;
                                 $response.body = availabilityText;
                             }

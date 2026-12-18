@@ -1,0 +1,228 @@
+import assert from "node:assert/strict";
+import test, { beforeEach } from "node:test";
+
+globalThis.$environment = { "surge-version": "test" };
+globalThis.$persistentStore = { read: () => null, write: () => true };
+globalThis.$argument = { LogLevel: "OFF", Storage: "Argument" };
+
+const [{ availabilityCacheKey, clearAvailabilityL1Cache, getAvailabilityWithCache }, { default: parseWeatherKitURL }, { Response }, { Response: ResponseDev }, { default: database }, { default: app }] = await Promise.all([
+    import("../src/function/availabilityCache.mjs"),
+    import("../src/function/parseWeatherKitURL.mjs"),
+    import("../src/process/Response.mjs"),
+    import("../src/process/Response.dev.mjs"),
+    import("../src/function/database.mjs"),
+    import("../src/Hono.js"),
+]);
+
+beforeEach(() => {
+    clearAvailabilityL1Cache();
+    globalThis.$argument = { LogLevel: "OFF", Storage: "Argument" };
+});
+
+function createMockCache() {
+    const store = new Map();
+    return {
+        store,
+        putCalls: [],
+        async match(request) {
+            const entry = store.get(request.url);
+            if (!entry) return undefined;
+            return {
+                headers: { get: name => entry.headers[name.toLowerCase()] ?? null },
+                text: async () => entry.text,
+            };
+        },
+        async put(request, response) {
+            const text = await response.text();
+            const headers = {};
+            for (const [name, value] of response.headers.entries()) headers[name.toLowerCase()] = value;
+            store.set(request.url, { text, headers });
+            this.putCalls.push({ url: request.url, cacheControl: headers["cache-control"] });
+        },
+    };
+}
+
+const okResponse = capabilities => ({
+    status: 200,
+    headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "private, max-age=3600" },
+    body: JSON.stringify(capabilities),
+});
+
+test("availability cache key buckets coordinates and separates country/language/params", () => {
+    const keyOf = (url, resolved) => {
+        const parsed = new URL(url);
+        return availabilityCacheKey(parsed, parseWeatherKitURL(parsed), resolved);
+    };
+    const base = keyOf("https://weatherkit.apple.com/api/v1/availability/zh-Hans-CN/22.54/114.06?country=CN");
+    // 同一 0.5 度网格内坐标共享键。
+    assert.equal(keyOf("https://weatherkit.apple.com/api/v1/availability/zh-Hans-CN/22.74/114.24?country=CN"), base);
+    // 跨网格、不同 country、不同语言、额外参数均不串键。
+    assert.notEqual(keyOf("https://weatherkit.apple.com/api/v1/availability/zh-Hans-CN/23.04/114.06?country=CN"), base);
+    assert.notEqual(keyOf("https://weatherkit.apple.com/api/v1/availability/zh-Hans-HK/22.54/114.06?country=HK"), base);
+    assert.notEqual(keyOf("https://weatherkit.apple.com/api/v1/availability/en-CN/22.54/114.06?country=CN"), base);
+    assert.notEqual(keyOf("https://weatherkit.apple.com/api/v1/availability/zh-Hans-CN/22.54/114.06?country=CN&dataSets=currentWeather"), base);
+    // 无 country 参数时用围栏解析国家；坐标非法不缓存。
+    assert.equal(keyOf("https://weatherkit.apple.com/api/v1/availability/zh-Hans/22.54/114.06", "CN"), base);
+    assert.equal(keyOf("https://weatherkit.apple.com/api/v1/availability/zh-Hans/999/114.06", "CN"), null);
+});
+
+test("availability L1 hit returns merged JSON without refetching", async () => {
+    let fetchCalls = 0;
+    const fetcher = async () => {
+        fetchCalls++;
+        return okResponse(["currentWeather", "forecastNextHour"]);
+    };
+    const first = await getAvailabilityWithCache({ key: "k1", fetcher, cache: undefined });
+    const second = await getAvailabilityWithCache({ key: "k1", fetcher, cache: undefined });
+    assert.equal(fetchCalls, 1);
+    assert.deepEqual(JSON.parse(second.body), ["currentWeather", "forecastNextHour"]);
+    assert.equal(second.headers["Cache-Control"], "private, max-age=3600");
+    assert.equal(first.headers["Cache-Control"], "private, max-age=3600");
+});
+
+test("availability soft-expired entry serves stale and SWR-refreshes via waitUntil", async () => {
+    let nowMs = 1_000_000_000_000;
+    const now = () => nowMs;
+    let fetchCalls = 0;
+    const fetcher = async () => okResponse([`v${++fetchCalls}`]);
+    await getAvailabilityWithCache({ key: "k2", fetcher, now, cache: undefined });
+    nowMs += 3601 * 1000;
+    const waitUntilCalls = [];
+    const stale = await getAvailabilityWithCache({ key: "k2", fetcher, now, cache: undefined, waitUntil: p => waitUntilCalls.push(p) });
+    assert.deepEqual(JSON.parse(stale.body), ["v1"], "soft-expired must return stale immediately");
+    assert.ok(waitUntilCalls.length >= 1, "SWR refresh must be registered with waitUntil");
+    await Promise.all(waitUntilCalls);
+    assert.equal(fetchCalls, 2);
+    const fresh = await getAvailabilityWithCache({ key: "k2", fetcher, now, cache: undefined });
+    assert.deepEqual(JSON.parse(fresh.body), ["v2"], "background refresh must replace L1");
+    assert.equal(fetchCalls, 2);
+});
+
+test("availability soft-expired without waitUntil refreshes synchronously and falls back to stale on failure", async () => {
+    let nowMs = 1_000_000_000_000;
+    const now = () => nowMs;
+    let mode = "ok1";
+    const fetcher = async () => {
+        if (mode === "fail") throw new Error("upstream down");
+        return okResponse([mode]);
+    };
+    await getAvailabilityWithCache({ key: "k3", fetcher, now, cache: undefined });
+    nowMs += 3601 * 1000;
+    mode = "ok2";
+    const fresh = await getAvailabilityWithCache({ key: "k3", fetcher, now, cache: undefined });
+    assert.deepEqual(JSON.parse(fresh.body), ["ok2"], "no ctx must degrade to synchronous refresh");
+    nowMs += 3601 * 1000;
+    mode = "fail";
+    const stale = await getAvailabilityWithCache({ key: "k3", fetcher, now, cache: undefined });
+    assert.deepEqual(JSON.parse(stale.body), ["ok2"], "refresh failure within hard TTL must serve stale");
+});
+
+test("availability hard-expired entry refetches synchronously", async () => {
+    let nowMs = 1_000_000_000_000;
+    const now = () => nowMs;
+    let fetchCalls = 0;
+    const fetcher = async () => okResponse([`v${++fetchCalls}`]);
+    await getAvailabilityWithCache({ key: "k4", fetcher, now, cache: undefined });
+    nowMs += 21601 * 1000;
+    const fresh = await getAvailabilityWithCache({ key: "k4", fetcher, now, cache: undefined, waitUntil: () => {} });
+    assert.deepEqual(JSON.parse(fresh.body), ["v2"]);
+    assert.equal(fetchCalls, 2);
+});
+
+test("availability failures, non-200 and auth-varying responses are never cached", async () => {
+    let fetchCalls = 0;
+    const failing = async () => {
+        fetchCalls++;
+        return { status: 502, headers: {}, body: "bad gateway" };
+    };
+    await getAvailabilityWithCache({ key: "k5", fetcher: failing, cache: undefined });
+    await getAvailabilityWithCache({ key: "k5", fetcher: failing, cache: undefined });
+    assert.equal(fetchCalls, 2, "non-200 must not be cached");
+
+    const withCookie = async () => {
+        fetchCalls++;
+        return { status: 200, headers: { "Content-Type": "application/json", "set-cookie": ["a=b"] }, body: JSON.stringify(["currentWeather"]) };
+    };
+    await getAvailabilityWithCache({ key: "k6", fetcher: withCookie, cache: undefined });
+    await getAvailabilityWithCache({ key: "k6", fetcher: withCookie, cache: undefined });
+    assert.equal(fetchCalls, 4, "set-cookie response must not be cached");
+
+    await assert.rejects(
+        getAvailabilityWithCache({
+            key: "k7",
+            fetcher: async () => {
+                throw new Error("down");
+            },
+            cache: undefined,
+        }),
+        /down/,
+    );
+});
+
+test("availability L2 edge cache serves after L1 clear without refetching", async () => {
+    const mockCache = createMockCache();
+    let fetchCalls = 0;
+    const fetcher = async () => {
+        fetchCalls++;
+        return okResponse(["currentWeather", "forecastNextHour"]);
+    };
+    await getAvailabilityWithCache({ key: "k8", fetcher, cache: mockCache });
+    assert.equal(mockCache.putCalls.length, 1);
+    assert.ok(mockCache.putCalls[0].cacheControl.includes("max-age=21600"));
+    clearAvailabilityL1Cache();
+    const hit = await getAvailabilityWithCache({ key: "k8", fetcher, cache: mockCache });
+    assert.equal(fetchCalls, 1, "L2 hit must not refetch");
+    assert.deepEqual(JSON.parse(hit.body), ["currentWeather", "forecastNextHour"]);
+    assert.equal(hit.headers["Cache-Control"], "private, max-age=3600");
+});
+
+test("availability merge keeps forecastNextHour and sets private max-age=3600 in prod and dev", async () => {
+    const appleCapabilities = ["currentWeather", "weatherMaps"];
+    const expected = [...new Set([...appleCapabilities, ...database.WeatherKit.Configs.Availability.v2])];
+    assert.ok(expected.includes("forecastNextHour"));
+    for (const handler of [Response, ResponseDev]) {
+        const response = await handler(
+            { url: "https://weatherkit.apple.com/api/v1/availability/zh-Hans-CN/22.54/114.06?country=CN" },
+            {
+                status: 200,
+                headers: { "Content-Type": "application/json", "Content-Length": "999", "Content-Encoding": "gzip", ETag: "old", "Cache-Control": "no-store" },
+                body: JSON.stringify(appleCapabilities),
+            },
+        );
+        assert.deepEqual(JSON.parse(response.body), expected);
+        assert.equal(response.headers["Cache-Control"], "private, max-age=3600");
+        assert.equal(response.headers["Content-Length"], undefined);
+        assert.equal(response.headers["Content-Encoding"], undefined);
+        assert.equal(response.headers.ETag, undefined);
+    }
+});
+
+test("Hono availability route caches merged response and skips second upstream fetch", async () => {
+    const originalFetch = globalThis.fetch;
+    const originalCaches = globalThis.caches;
+    let fetchCalls = 0;
+    globalThis.fetch = async () => {
+        fetchCalls++;
+        return new globalThis.Response(JSON.stringify(["currentWeather"]), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+        });
+    };
+    globalThis.caches = { default: createMockCache() };
+    try {
+        const url = "https://weatherkit.test/api/v1/availability/zh-Hans-CN/22.54/114.06?country=CN";
+        const init = { headers: { "User-Agent": "Weather/1.0", Authorization: "Bearer test" } };
+        const first = await app.request(url, init);
+        assert.equal(first.status, 200);
+        assert.equal(first.headers.get("cache-control"), "private, max-age=3600");
+        const firstBody = await first.json();
+        assert.ok(firstBody.includes("forecastNextHour"), "merged capabilities must keep forecastNextHour");
+        const second = await app.request(url, init);
+        assert.equal(second.status, 200);
+        assert.deepEqual(await second.json(), firstBody);
+        assert.equal(fetchCalls, 1, "second availability request must hit cache, not Apple");
+    } finally {
+        globalThis.fetch = originalFetch;
+        globalThis.caches = originalCaches;
+    }
+});

@@ -21,9 +21,9 @@ const PERCENT_CLAMP = { min: 0, max: 100 };
 // 缓存软硬双过期策略（秒）：软过期内直接命中，软硬之间返回旧值并后台 SWR 刷新，超硬过期同步回源。
 const CACHE_TTL = {
     REALTIME_SOFT: 30,
-    REALTIME_HARD: 60,
+    REALTIME_HARD: 300,
     MINUTELY_SOFT: 60,
-    MINUTELY_HARD: 120,
+    MINUTELY_HARD: 300,
     HOURLY_SOFT: 600,
     HOURLY_HARD: 1800,
     DAILY_SOFT: 1200,

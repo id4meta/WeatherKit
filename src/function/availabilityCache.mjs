@@ -1,0 +1,222 @@
+// /api/v1/availability/ Workers 侧缓存：L1 isolate 内存 + L2 caches.default。
+// 能力列表只随语言、国家与粗网格位置变化，不含用户数据；仅缓存合并后的
+// 200 JSON 数组体，命中时重建响应头（不透传上游 set-cookie 等鉴权相关头），
+// 访问控制中间件在 Hono 入口先行执行，缓存命中不绕过鉴权。
+export const AVAILABILITY_CACHE_TTL = {
+    SOFT_SECONDS: 3600,
+    HARD_SECONDS: 21600,
+};
+const SOFT_TTL_MS = AVAILABILITY_CACHE_TTL.SOFT_SECONDS * 1000;
+const HARD_TTL_MS = AVAILABILITY_CACHE_TTL.HARD_SECONDS * 1000;
+const MAX_L1_ENTRIES = 128;
+
+// L1 条目 { body, contentType, cachedAt }；命中删除重插做轻量 LRU。
+const l1Cache = new Map();
+// 同键在途回源 Singleflight：同步刷新与 SWR 后台刷新共用，去重并发回源。
+const inflightFetches = new Map();
+
+export function clearAvailabilityL1Cache() {
+    l1Cache.clear();
+}
+
+// 缓存键：语言 + 国家 + 0.5 度经纬度粗网格 + 其余查询参数（country 已单列，
+// 避免参数顺序/显式与 locale 推导两种写法产生重复键）。坐标或语言缺失时
+// 返回 null，调用方走原回源路径不缓存。
+export function availabilityCacheKey(url, parameters, resolvedCountry) {
+    const latitude = parameters?.latitude;
+    const longitude = parameters?.longitude;
+    const language = parameters?.language;
+    if (!Number.isFinite(latitude) || !Number.isFinite(longitude) || !language) return null;
+    const country = (parameters?.country || resolvedCountry || "").toUpperCase();
+    const latBucket = (Math.floor(latitude * 2) / 2).toFixed(1);
+    const lonBucket = (Math.floor(longitude * 2) / 2).toFixed(1);
+    const extraParams = [...url.searchParams.entries()]
+        .filter(([name]) => name.toLowerCase() !== "country")
+        .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+        .map(([name, value]) => `${name}=${value}`)
+        .join("&");
+    return `v1|lang=${language.toLowerCase()}|country=${country}|lat=${latBucket}|lon=${lonBucket}|q=${extraParams}`;
+}
+
+const l2Request = key => new Request(`https://cache.internal/weatherkit/availability?k=${encodeURIComponent(key)}`, { method: "GET" });
+
+function l1Get(key) {
+    const entry = l1Cache.get(key);
+    if (!entry) return undefined;
+    l1Cache.delete(key);
+    l1Cache.set(key, entry);
+    return entry;
+}
+
+function l1Set(key, entry) {
+    // 单调守卫：已有更新条目时不被慢刷新覆写。
+    const existing = l1Cache.get(key);
+    if (existing && existing.cachedAt > entry.cachedAt) return;
+    if (existing) l1Cache.delete(key);
+    l1Cache.set(key, entry);
+    while (l1Cache.size > MAX_L1_ENTRIES) {
+        const oldestKey = l1Cache.keys().next().value;
+        if (oldestKey === undefined || oldestKey === key) break;
+        l1Cache.delete(oldestKey);
+    }
+}
+
+const headerValue = (headers, name) => {
+    if (!headers || typeof headers !== "object") return undefined;
+    for (const [key, value] of Object.entries(headers)) if (key.toLowerCase() === name) return value;
+    return undefined;
+};
+
+// 仅合并后的 200 JSON 数组可缓存；带 set-cookie/www-authenticate 的响应
+// 可能含鉴权差异，一律不缓存原样返回。
+function cacheableEntry(response, cachedAt) {
+    const status = response?.status ?? response?.statusCode ?? 200;
+    if (status !== 200 || typeof response?.body !== "string") return null;
+    if (headerValue(response.headers, "set-cookie") !== undefined) return null;
+    if (headerValue(response.headers, "www-authenticate") !== undefined) return null;
+    let parsed;
+    try {
+        parsed = JSON.parse(response.body);
+    } catch {
+        return null;
+    }
+    if (!Array.isArray(parsed)) return null;
+    return {
+        body: response.body,
+        contentType: headerValue(response.headers, "content-type") || "application/json; charset=utf-8",
+        cachedAt,
+    };
+}
+
+const hitResponse = entry => ({
+    status: 200,
+    statusCode: 200,
+    headers: {
+        "Content-Type": entry.contentType,
+        "Cache-Control": "private, max-age=3600",
+    },
+    body: entry.body,
+});
+
+async function writeL2(cache, key, entry) {
+    if (!cache) return;
+    try {
+        await cache.put(
+            l2Request(key),
+            new Response(entry.body, {
+                headers: {
+                    "Content-Type": entry.contentType,
+                    "Cache-Control": `public, max-age=${AVAILABILITY_CACHE_TTL.HARD_SECONDS}`,
+                    "X-Cached-At": String(entry.cachedAt),
+                },
+            }),
+        );
+    } catch {}
+}
+
+// 严格解析 L2 年龄头：无效一律 NaN（调用方按软过期处理）；未来时钟钳制，
+// 超前 60 秒以上视为无效，60 秒内钳到当前时刻（与 ColorfulClouds 一致）。
+function parseCachedAt(headerVal, nowMs) {
+    if (typeof headerVal !== "string" || !headerVal.trim()) return NaN;
+    const n = Number(headerVal);
+    if (!Number.isFinite(n) || n <= 0) return NaN;
+    if (n > nowMs + 60_000) return NaN;
+    return Math.min(n, nowMs);
+}
+
+/**
+ * availability 缓存主入口。
+ * fetcher: () => Promise<{status, headers, body}>，完成回源 Apple + 本地合并。
+ * 软 TTL 内命中直接返回；软硬之间 SWR（有 waitUntil 后台刷新返回旧值，
+ * 无 waitUntil 同步刷新、失败回退旧值）；超硬过期/未命中同步回源。
+ * 失败与非 200 不缓存；无旧值时回源异常原样抛出交 Hono onError。
+ */
+export async function getAvailabilityWithCache({ key, fetcher, waitUntil, now = Date.now, cache = globalThis.caches?.default }) {
+    const fetchAndStore = () => {
+        const inflight = inflightFetches.get(key);
+        if (inflight) return inflight;
+        const task = (async () => {
+            const startedAt = now();
+            const response = await fetcher();
+            const entry = cacheableEntry(response, startedAt);
+            if (entry) {
+                l1Set(key, entry);
+                const writeTask = writeL2(cache, key, entry);
+                // 有 waitUntil 时写 L2 不阻塞响应；无则 await 保证落盘。
+                if (typeof waitUntil === "function") {
+                    try {
+                        waitUntil(writeTask);
+                    } catch {
+                        await writeTask;
+                    }
+                } else {
+                    await writeTask;
+                }
+            }
+            return { response, entry };
+        })();
+        inflightFetches.set(key, task);
+        task.then(
+            () => {
+                if (inflightFetches.get(key) === task) inflightFetches.delete(key);
+            },
+            () => {
+                if (inflightFetches.get(key) === task) inflightFetches.delete(key);
+            },
+        );
+        return task;
+    };
+
+    const serveStaleWithSwr = async entry => {
+        if (typeof waitUntil === "function") {
+            const refresh = fetchAndStore().catch(() => {});
+            try {
+                waitUntil(refresh);
+            } catch {}
+            return hitResponse(entry);
+        }
+        // 无 executionCtx：降级同步刷新，失败/非 200 时回退硬 TTL 内的旧值。
+        try {
+            const { entry: freshEntry } = await fetchAndStore();
+            if (freshEntry) return hitResponse(freshEntry);
+            return hitResponse(entry);
+        } catch {
+            return hitResponse(entry);
+        }
+    };
+
+    const nowMs = now();
+    const l1Entry = l1Get(key);
+    if (l1Entry) {
+        const age = nowMs - l1Entry.cachedAt;
+        if (age < SOFT_TTL_MS) return hitResponse(l1Entry);
+        if (age < HARD_TTL_MS) return serveStaleWithSwr(l1Entry);
+        l1Cache.delete(key);
+    }
+
+    if (cache) {
+        try {
+            const cached = await cache.match(l2Request(key));
+            if (cached) {
+                const body = await cached.text();
+                const cachedAt = parseCachedAt(cached.headers?.get?.("X-Cached-At"), nowMs);
+                // 年龄头缺失/无效按软过期处理并回拨时间，触发 SWR 而非永久新鲜。
+                const age = Number.isFinite(cachedAt) ? Math.max(0, nowMs - cachedAt) : SOFT_TTL_MS;
+                const effectiveCachedAt = Number.isFinite(cachedAt) ? cachedAt : nowMs - SOFT_TTL_MS;
+                const entry = cacheableEntry(
+                    { status: 200, headers: { "Content-Type": cached.headers?.get?.("Content-Type") || undefined }, body },
+                    effectiveCachedAt,
+                );
+                if (entry && age < HARD_TTL_MS) {
+                    l1Set(key, entry);
+                    if (age < SOFT_TTL_MS) return hitResponse(entry);
+                    return serveStaleWithSwr(entry);
+                }
+            }
+        } catch {}
+    }
+
+    const { response } = await fetchAndStore();
+    // 未命中回源响应原样返回（浅拷贝防 Singleflight 共享对象被下游改写）。
+    return { ...response, headers: { ...(response?.headers ?? {}) } };
+}

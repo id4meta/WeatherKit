@@ -106,7 +106,7 @@ test("slow SWR refresh does not overwrite a newer L1 entry", async () => {
         assert.equal(stale.temperature, 10, "soft-expired entry returns immediately");
         assert.equal(fetchCalls, 1, "background SWR fetch started");
         // 跨过硬过期后同步回源，写入更新的 L1 条目。
-        fakeNow += 30 * 1000;
+        fakeNow += 270 * 1000;
         const fresh = await new ColorfulClouds({ country: "CN", language: "zh-CN", latitude: "22.54", longitude: "114.06" }, "test-token", waitUntil).CurrentWeather();
         assert.equal(fresh.temperature, 20);
         assert.equal(fetchCalls, 2);

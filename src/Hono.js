@@ -8,6 +8,7 @@ import setENV from "./function/setENV.mjs";
 import { resolveCredentials } from "./function/credentials.mjs";
 import { sanitizeErrorMessage } from "./function/sanitizeLog.mjs";
 import { checkAccess } from "./runtime/authMiddleware.mjs";
+import { availabilityCacheKey, getAvailabilityWithCache } from "./function/availabilityCache.mjs";
 
 // Apple 上游原生 fetch + AbortController 超时：CN 分支总超时 4000 ms（工程设计值，
 // 与注入预算 5200 ms 对齐）；二进制 FlatBuffer 只保留 bodyBytes，不做 UTF-8 解码。
@@ -106,6 +107,26 @@ export default new Hono()
         ({ $request, $response } = await Request($request));
         switch (typeof $response) {
             case "undefined": {
+                // availability 能力列表走 L1+L2 缓存（软 3600s/硬 21600s SWR）：
+                // 访问控制中间件已先行执行，命中不回源 Apple；键含语言、国家、
+                // 0.5 度粗网格与其余查询参数。坐标/语言异常时键为 null 走原路径。
+                const availabilityUrl = new URL($request.url);
+                if ($request.method === "GET" && availabilityUrl.hostname === "weatherkit.apple.com" && availabilityUrl.pathname.startsWith("/api/v1/availability/")) {
+                    const availabilityParams = $request._wkContext?.parameters ?? parseWeatherKitURL(availabilityUrl);
+                    const cacheKey = availabilityCacheKey(availabilityUrl, availabilityParams, resolveCountryForResponse(availabilityUrl, availabilityParams));
+                    if (cacheKey) {
+                        $response = await getAvailabilityWithCache({
+                            key: cacheKey,
+                            waitUntil,
+                            fetcher: async () => {
+                                const upstream = await fetchUpstreamWithTimeout($request);
+                                const { Response } = await import("./process/Response.mjs");
+                                return Response($request, upstream);
+                            },
+                        });
+                        break;
+                    }
+                }
                 let passthrough;
                 try {
                     const reqUrl = new URL($request.url);

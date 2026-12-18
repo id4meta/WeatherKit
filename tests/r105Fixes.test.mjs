@@ -129,7 +129,7 @@ test("availability JSON tolerates invalid bodies and rewrites bodyBytes with cle
         assert.equal(rewritten.bodyBytes, undefined, "rewritten availability must drop stale bodyBytes");
         assert.equal(rewritten.headers["content-length"], undefined, "rewritten availability must drop stale Content-Length");
         assert.equal(rewritten.headers.ETag, undefined);
-        assert.equal(rewritten.headers["Cache-Control"], "no-store");
+        assert.equal(rewritten.headers["Cache-Control"], "private, max-age=3600");
     }
 });
 
