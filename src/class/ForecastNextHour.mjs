@@ -32,13 +32,13 @@ export default class ForecastNextHour {
 
     // 动态两档有效期：
     // 有降水或预告降水（波特兰正在下雨、里士满 24 分钟后预报下雨）时
-    // expireTime - readTime 均为精确 300 秒；全程无雨收短为 900 秒（15 分钟，
-    // 工程值）：无雨转雨时 iOS 最多 15 分钟主动重拉逐分钟，不再等满 1 小时。
+    // expireTime - readTime 均为精确 300 秒；全程无雨收短为 300 秒（5 分钟，与晴天实况对齐，
+    // 工程值）：无雨转雨时 iOS 最多 5 分钟主动重拉逐分钟，不再等满 1 小时。
     // 旧 838 秒已废弃：国内长沙实测第 12 分钟 UI 已隐藏卡片，但 weatherd 见未过期
     // 拒绝发刷新请求。Minutely() 按 summary 是否含有效降水动态选档，
     // 并以 forecastEnd 封顶（有效期不超过分钟预报本身的覆盖终点）。
     static ExpirationInterval = 5 * 60;
-    static ClearExpirationInterval = 15 * 60;
+    static ClearExpirationInterval = 5 * 60;
 
     static #Configs = {
         Pollutants: {

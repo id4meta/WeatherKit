@@ -205,8 +205,8 @@ test("truncateCurrentWeatherForMissingNextHourFallback keeps shorter expire and 
     assert.equal(present.currentWeather.metadata.expireTime, 9999);
 });
 
-test("clear next-hour expiration interval is 900s, precipitation stays 300s", async () => {
+test("clear next-hour expiration interval is 300s, precipitation stays 300s", async () => {
     const { default: ForecastNextHour } = await import("../src/class/ForecastNextHour.mjs");
-    assert.equal(ForecastNextHour.ClearExpirationInterval, 900);
+    assert.equal(ForecastNextHour.ClearExpirationInterval, 300);
     assert.equal(ForecastNextHour.ExpirationInterval, 300);
 });

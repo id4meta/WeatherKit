@@ -1065,7 +1065,7 @@ export default class ColorfulClouds {
                             forecastNextHour.forecastEnd = forecastNextHour.forecastStart + 60 * forecastNextHour.minutes.length;
                             forecastNextHour.condition = ForecastNextHour.Condition(forecastNextHour.summary, this.version);
                             // 苹果原厂动态两档有效期：summary 含有效降水（clear === false）时 300 秒，
-                            // 全程无降水时 900 秒；有效期不超过分钟预报覆盖终点
+                            // 全程无降水时 300 秒；有效期不超过分钟预报覆盖终点
                             //（短数据时收紧，空数据时不回拨过期时间）。
                             const minutelyAgeSec = Math.max(this.#CacheAgeSec("minutely"), Number.isFinite(serverTime) && serverTime > 0 ? Math.max(0, timeStamp - serverTime) : 0);
                             forecastNextHour.metadata.expireTime = timeStamp + this.#ExpireAfterAge(hasPrecipitation ? ForecastNextHour.ExpirationInterval : ForecastNextHour.ClearExpirationInterval, minutelyAgeSec);
