@@ -22,14 +22,15 @@ export function clearAvailabilityL1Cache() {
 // 缓存键：语言 + 国家 + 0.5 度经纬度粗网格 + 其余查询参数（country 已单列，
 // 避免参数顺序/显式与 locale 推导两种写法产生重复键）。真机两段式路径无
 // locale，language 缺失按空串入键（能力列表为语言无关的数据集名称数组）；
-// 仅坐标缺失/非法时返回 null，调用方走原回源路径不缓存。URL 无 country
-// 参数时用 resolvedCountry（地理围栏推导）入键。
+// 仅坐标缺失/非法时返回 null，调用方走原回源路径不缓存。country 优先用
+// resolvedCountry（地理围栏纠偏结果）：国行设备带 ?country=CN 查香港/澳门
+// 时不得与同 0.5 度网格内的深圳/珠海撞键；围栏无结果时回退 URL country。
 export function availabilityCacheKey(url, parameters, resolvedCountry) {
     const latitude = parameters?.latitude;
     const longitude = parameters?.longitude;
     const language = parameters?.language || "";
     if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) return null;
-    const country = (parameters?.country || resolvedCountry || "").toUpperCase();
+    const country = (resolvedCountry || parameters?.country || "").toUpperCase();
     const latBucket = (Math.floor(latitude * 2) / 2).toFixed(1);
     const lonBucket = (Math.floor(longitude * 2) / 2).toFixed(1);
     const extraParams = [...url.searchParams.entries()]

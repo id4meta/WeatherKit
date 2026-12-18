@@ -264,6 +264,30 @@ test("real iOS two-segment availability path parses and keys without locale", ()
     assert.equal(parseWeatherKitURL(new URL("https://weatherkit.apple.com/api/v1/weather/27.259/111.729")).version, undefined);
 });
 
+test("availability cache key prefers resolvedCountry over explicit country=CN", () => {
+    const keyOf = (url, resolved) => {
+        const parsed = new URL(url);
+        return availabilityCacheKey(parsed, parseWeatherKitURL(parsed), resolved);
+    };
+    // 国行带 ?country=CN 查香港与深圳：同 0.5 度网格（lat=22.5/lon=114.0），
+    // 围栏纠偏后的 resolvedCountry 不同，缓存键必须不同且分别带 HK/CN。
+    const hkKey = keyOf("https://weatherkit.apple.com/api/v1/availability/22.51/114.21?country=CN", "HK");
+    const szKey = keyOf("https://weatherkit.apple.com/api/v1/availability/22.54/114.06?country=CN", "CN");
+    assert.ok(hkKey.includes("country=HK|lat=22.5|lon=114.0"), hkKey);
+    assert.ok(szKey.includes("country=CN|lat=22.5|lon=114.0"), szKey);
+    assert.notEqual(hkKey, szKey);
+    // 澳门与珠海同理（lat=22.0/lon=113.5）。
+    const moKey = keyOf("https://weatherkit.apple.com/api/v1/availability/22.19/113.54?country=CN", "MO");
+    const zhKey = keyOf("https://weatherkit.apple.com/api/v1/availability/22.27/113.57?country=CN", "CN");
+    assert.ok(moKey.includes("country=MO|lat=22.0|lon=113.5"), moKey);
+    assert.ok(zhKey.includes("country=CN|lat=22.0|lon=113.5"), zhKey);
+    assert.notEqual(moKey, zhKey);
+    // resolvedCountry 缺失/为空时回退 URL 的 country 参数。
+    assert.equal(keyOf("https://weatherkit.apple.com/api/v1/availability/22.54/114.06?country=CN"), szKey);
+    assert.equal(keyOf("https://weatherkit.apple.com/api/v1/availability/22.54/114.06?country=CN", ""), szKey);
+    assert.equal(keyOf("https://weatherkit.apple.com/api/v1/availability/22.54/114.06?country=cn", undefined), szKey);
+});
+
 test("Hono two-segment availability route hits L1 then L2 without refetching", async () => {
     const originalFetch = globalThis.fetch;
     const originalCaches = globalThis.caches;
