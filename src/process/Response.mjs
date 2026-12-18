@@ -29,6 +29,54 @@ function tightenCacheHeaders($response) {
     $response.headers["Cache-Control"] = "no-store";
 }
 
+// 彩云超时/失败/预算到期等回落苹果原厂数据时收短 TTL：HTTP 头压至 60 秒，
+// 避免 iOS NSURLCache 与 weatherd 按原厂长 expireTime 长时间不重新拉取；
+// 正常彩云注入成功路径仍走 tightenCacheHeaders 的 no-store，不受影响。
+// rewritten=true 表示响应体已重写（删旧长度/编码/验证头）；透传原体时只删
+// 缓存与验证头，保留 Content-Length/Content-Encoding 与原体一致。
+const FALLBACK_PASSTHROUGH_DROP_HEADERS = new Set(["cache-control", "expires", "etag", "last-modified", "age", "pragma"]);
+export function applyAppleFallbackShortTtlHeaders($response, rewritten = false) {
+    $response.headers = $response.headers ?? {};
+    if (rewritten) {
+        tightenCacheHeaders($response);
+    } else {
+        for (const key of Object.keys($response.headers)) if (FALLBACK_PASSTHROUGH_DROP_HEADERS.has(key.toLowerCase())) delete $response.headers[key];
+    }
+    $response.headers["Cache-Control"] = "private, max-age=60";
+    $response.headers["X-WK-Fallback"] = "apple-short-ttl";
+}
+
+// 回落数据集 metadata.expireTime 截断：实况/逐分钟上限 now+90 秒，
+// 其余上限 now+180 秒；原值更短或缺失/非有限时保持原值。只改已解码对象，
+// 不做深拷贝；返回实际截断的数据集名，供调用方决定是否重编码。
+const FALLBACK_INJECTABLE_DATA_SETS = new Set(["currentWeather", "forecastNextHour", "forecastHourly", "forecastDaily", "airQuality"]);
+export function truncateAppleFallbackExpireTimes(container, dataSetNames, nowSec = Math.floor(Date.now() / 1000)) {
+    const truncated = [];
+    if (!container || typeof container !== "object" || !Array.isArray(dataSetNames)) return truncated;
+    for (const name of dataSetNames) {
+        const metadata = container[name]?.metadata;
+        if (!metadata || typeof metadata !== "object") continue;
+        const cap = nowSec + (name === "currentWeather" || name === "forecastNextHour" ? 90 : 180);
+        const current = Number(metadata.expireTime);
+        if (Number.isFinite(current) && current > cap) {
+            metadata.expireTime = cap;
+            truncated.push(name);
+        }
+    }
+    return truncated;
+}
+
+// 回落判定：可注入数据集未被供应商结果替换即回落（超时/报错/暂时不可用/
+// 预算到期/解码失败均落此口径）；weatherAlerts 无补充属正常不计，news 等
+// 非注入产品不计；苹果原版逐分钟有效而主动保留（upstream present）不计，
+// 避免把有效原版产品压成短 TTL 反复回源。
+function appleFallbackDataSets(dataSets, isReplaced, enviroments) {
+    return dataSets.filter(name =>
+        FALLBACK_INJECTABLE_DATA_SETS.has(name) &&
+        !isReplaced(name) &&
+        !(name === "forecastNextHour" && enviroments?.__nhUpstreamPresent === true));
+}
+
 export async function Response($request, $response) {
     // 非 200 响应原样透传，不进入注入/解码/JSON 解析：上游 304（非 CN 保留 If-None-Match 后
     // 的原生缓存命中）为空体，旧路径会在 JSON 分支 JSON.parse("") 或二进制分支写回空
@@ -103,15 +151,28 @@ export async function Response($request, $response) {
             let skipDefaultWrite = false;
             if (isWeatherKit3JSON) {
                 if (responseStatus !== 200) break;
-                // JSON 最多 4 MiB；超限、非对象或解析失败均原样透传 / JSON is capped at 4 MiB; oversize, non-object or parse failures pass through untouched.
-                rawText = $response.bodyBytes ? UTF8_FATAL_DECODER.decode(toUint8ArrayView($response.bodyBytes)) : $response.body;
-                if ((typeof rawText === "string" ? rawText.length : 0) > 4 * 1024 * 1024) break;
+                // JSON 最多 4 MiB；超限、非对象或解析失败均透传原体，CN 请求附短 TTL 头防长缓存。
+                const markJsonFallback = () => {
+                    try {
+                        const parameters = _wkContext?.parameters ?? parseWeatherKitURL(url);
+                        const country = _wkContext?.country ?? resolveCountryForResponse(url, parameters);
+                        if (country === "CN") applyAppleFallbackShortTtlHeaders($response);
+                    } catch {}
+                };
+                try {
+                    rawText = $response.bodyBytes ? UTF8_FATAL_DECODER.decode(toUint8ArrayView($response.bodyBytes)) : $response.body;
+                } catch {
+                    markJsonFallback();
+                    break;
+                }
+                if ((typeof rawText === "string" ? rawText.length : 0) > 4 * 1024 * 1024) { markJsonFallback(); break; }
                 try {
                     body = JSON.parse(rawText);
                 } catch {
+                    markJsonFallback();
                     break;
                 }
-                if (!body || typeof body !== "object" || Array.isArray(body)) break;
+                if (!body || typeof body !== "object" || Array.isArray(body)) { markJsonFallback(); break; }
             } else {
                 // 非 v3 JSON 仅 availability 需要改写：其余原样透传，不解析、不重序列化，
                 // 避免格式变化后残留错误的 Content-Length；availability 的 bodyBytes
@@ -139,6 +200,8 @@ export async function Response($request, $response) {
                                 parameters.country = _wkContext?.country ?? resolveCountryForResponse(url, parameters);
                                 const dataSets = parameters.dataSets.filter(dataSet => Settings.DataSets.includes(dataSet) && ["airQuality", "currentWeather", "forecastDaily", "forecastHourly", "forecastNextHour", "weatherAlerts"].includes(dataSet));
                                 let changed = false;
+                                const replacedDataSets = new Set();
+                                let fallbackDataSets = [];
                                 if (parameters.country === "CN" && dataSets.length > 0) {
                                     // REST JSON 表示沿用标量形状，供应商按标量产出 / REST JSON uses scalar shapes, so providers produce scalars.
                                     const providerParameters = { ...parameters, version: "v2", weatherKitLanguage: body.weatherAlerts?.metadata?.language };
@@ -163,6 +226,7 @@ export async function Response($request, $response) {
                                             if (result?.metadata && result.metadata.temporarilyUnavailable !== true) {
                                                 body[name] = result;
                                                 changed = true;
+                                                replacedDataSets.add(name);
                                             }
                                         } catch (error) {
                                             Console.warn("WeatherKit.api.v3.weather", `preserved ${name}: ${error?.name ?? "Error"}`);
@@ -200,22 +264,27 @@ export async function Response($request, $response) {
                                     // 最终输出前兜底清理各数据集元数据：删第三方图标链接，第三方归属链接改苹果官方地址
                                     if (sanitizeResponseMetadata(body)) changed = true;
                                     applyWkSourceHeader($response, enviroments);
+                                    fallbackDataSets = appleFallbackDataSets(dataSets, name => replacedDataSets.has(name), enviroments);
+                                    if (fallbackDataSets.length > 0 && truncateAppleFallbackExpireTimes(body, fallbackDataSets).length > 0) changed = true;
                                 }
                                 skipDefaultWrite = true;
-                                // 仅在实际改写时序列化、重写并清理缓存验证头 / Serialize, rewrite and revalidate headers only when actually changed.
+                                // 实际改写时序列化回写；回落分支改走短 TTL 头，纯注入成功仍 no-store。
                                 if (changed) {
                                     let text;
                                     try {
                                         text = JSON.stringify(body);
                                     } catch {
-                                        // 不可序列化的结果保留原包（控制流，不是数值防御）/ Unserializable results keep the original package (control flow, not value defense).
+                                        // 不可序列化时保留原包；回落分支仍附短 TTL 头降级透传。
+                                        if (fallbackDataSets.length > 0) applyAppleFallbackShortTtlHeaders($response);
                                         break;
                                     }
-                                    // 改写后移除旧正文长度、编码与缓存验证头；bodyBytes 旧载荷一并移除。
-                                    // After rewriting, drop stale length/encoding/cache-validation headers and any old bodyBytes payload.
-                                    tightenCacheHeaders($response);
+                                    if (fallbackDataSets.length > 0) applyAppleFallbackShortTtlHeaders($response, true);
+                                    else tightenCacheHeaders($response);
                                     delete $response.bodyBytes;
                                     $response.body = text;
+                                } else if (fallbackDataSets.length > 0) {
+                                    // 全回落且无 expireTime 可截断：原体透传 + 短 TTL 头。
+                                    applyAppleFallbackShortTtlHeaders($response);
                                 }
                             } else if (url.pathname.startsWith("/api/v1/availability/")) {
                                 if (Console.logLevel === "DEBUG" || Console.logLevel === "ALL") Console.debug(`body: ${JSON.stringify(body)}`);
@@ -269,7 +338,14 @@ export async function Response($request, $response) {
                                     const dataSets = parameters.dataSets.filter(dataSet => Settings.DataSets.includes(dataSet));
                                     const rootNames = [...new Set(dataSets.map(dataSet => Configs.DataSets[dataSet] ?? dataSet))];
                                     const { default: WeatherKit2 } = await import("../class/WeatherKit2.mjs");
-                                    body = WeatherKit2.decode(ByteBuffer, rootNames);
+                                    try {
+                                        body = WeatherKit2.decode(ByteBuffer, rootNames);
+                                    } catch (error) {
+                                        Console.warn("WeatherKit.api.v2.weather", `decode failed, preserved upstream: ${error?.name ?? "Error"}`);
+                                        applyAppleFallbackShortTtlHeaders($response);
+                                        break;
+                                    }
+                                    const originalDataSetRefs = Object.fromEntries(dataSets.map(name => [name, body?.[name]]));
                                     const providerParameters = { ...parameters, weatherKitLanguage: body.weatherAlerts?.metadata?.language };
                                     let matchEnum;
                                     if (Settings?.LogLevel === "DEBUG" || Settings?.LogLevel === "ALL") {
@@ -386,9 +462,18 @@ export async function Response($request, $response) {
                                     syncCurrentConditionWithNextHour(body.currentWeather, body.forecastNextHour);
                                     sanitizeResponseMetadata(body);
                                     applyWkSourceHeader($response, enviroments);
-                                    rawBody = WeatherKit2.encode(ByteBuffer, body);
+                                    const fallbackDataSets = appleFallbackDataSets(dataSets, name => body?.[name] !== originalDataSetRefs[name], enviroments);
+                                    if (fallbackDataSets.length > 0) truncateAppleFallbackExpireTimes(body, fallbackDataSets);
+                                    try {
+                                        rawBody = WeatherKit2.encode(ByteBuffer, body);
+                                    } catch (error) {
+                                        Console.warn("WeatherKit.api.v2.weather", `encode failed, preserved upstream: ${error?.name ?? "Error"}`);
+                                        applyAppleFallbackShortTtlHeaders($response);
+                                        break;
+                                    }
                                     rawBodyModified = true;
-                                    if (rawBodyModified) tightenCacheHeaders($response);
+                                    if (fallbackDataSets.length > 0) applyAppleFallbackShortTtlHeaders($response, true);
+                                    else tightenCacheHeaders($response);
                                     break;
                                 }
                                 case url.pathname.startsWith("/api/v3/weather/"): {
@@ -407,7 +492,15 @@ export async function Response($request, $response) {
                                     if (dataSets.length === 0 && sweepDataSets.length === 0) break;
                                     const rootNames = [...new Set([...dataSets, ...sweepDataSets].map(dataSet => Configs.DataSets[dataSet] ?? dataSet))];
                                     const { default: WeatherKit3 } = await import("../class/WeatherKit3.mjs");
-                                    const { json, failures } = WeatherKit3.decodeWithReport(ByteBuffer, rootNames);
+                                    let decoded;
+                                    try {
+                                        decoded = WeatherKit3.decodeWithReport(ByteBuffer, rootNames);
+                                    } catch (error) {
+                                        Console.warn("WeatherKit.api.v3.weather", `decode failed, preserved upstream: ${error?.name ?? "Error"}`);
+                                        applyAppleFallbackShortTtlHeaders($response);
+                                        break;
+                                    }
+                                    const { json, failures } = decoded;
                                     body = json;
                                     // 读取或解码失败的产品保留原始 arena，不参与注入与重写。
                                     // Products that fail to read or decode keep their original arenas and are neither injected nor rewritten.
@@ -512,6 +605,8 @@ export async function Response($request, $response) {
                                             }
                                         } })),
                                         $request, enviroments);
+                                    // 回落口径在 sync/sanitize 补 patch 前定格：patch 缺失即未注入。
+                                    const fallbackDataSets = appleFallbackDataSets(dataSets, name => name in patch, enviroments);
                                     const effectiveCurrentWeather = patch.currentWeather ?? body.currentWeather;
                                     const effectiveNextHour = patch.forecastNextHour ?? body.forecastNextHour;
                                     const cwBeforeCond = Array.isArray(effectiveCurrentWeather?.conditionCode)
@@ -531,12 +626,28 @@ export async function Response($request, $response) {
                                     });
                                     sanitizeResponseMetadata(body, patch);
                                     applyWkSourceHeader($response, enviroments);
+                                    if (fallbackDataSets.length > 0) {
+                                        // 截断回落数据集 expireTime 并纳入 patch 重编码；解码失败
+                                        // 的数据集 body 无对象可截断，只靠短 TTL 头降级。
+                                        for (const name of truncateAppleFallbackExpireTimes(body, fallbackDataSets)) {
+                                            if (!(name in patch)) patch[name] = body[name];
+                                        }
+                                    }
                                     adaptWK3ConditionCode(patch);
                                     adaptWK3PrecipitationAmount(patch);
                                     if (Object.keys(patch).length > 0) {
-                                        rawBody = WeatherKit3.encode(ByteBuffer, patch);
+                                        try {
+                                            rawBody = WeatherKit3.encode(ByteBuffer, patch);
+                                        } catch (error) {
+                                            Console.warn("WeatherKit.api.v3.weather", `encode failed, preserved upstream: ${error?.name ?? "Error"}`);
+                                            applyAppleFallbackShortTtlHeaders($response);
+                                            break;
+                                        }
                                         rawBodyModified = true;
-                                        tightenCacheHeaders($response);
+                                        if (fallbackDataSets.length > 0) applyAppleFallbackShortTtlHeaders($response, true);
+                                        else tightenCacheHeaders($response);
+                                    } else if (fallbackDataSets.length > 0) {
+                                        applyAppleFallbackShortTtlHeaders($response);
                                     }
                                     break;
                                 }
@@ -1236,6 +1347,7 @@ async function InjectForecastNextHour(forecastNextHour, Settings, enviroments) {
             `upstream present, skipped provider: coord=${formatCoordBucket(forecastNextHour?.metadata?.latitude, forecastNextHour?.metadata?.longitude)} provider=${forecastNextHour?.metadata?.providerName ?? ""} clear=${forecastNextHour?.summary?.[0]?.clear} cond=${JSON.stringify(forecastNextHour?.summary?.[0]?.condition ?? null)}`,
         );
         markWkSource(enviroments, "nh", false);
+        if (enviroments && typeof enviroments === "object") enviroments.__nhUpstreamPresent = true;
         Console.info("✅ InjectForecastNextHour");
         return forecastNextHour;
     }
