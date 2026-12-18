@@ -1579,7 +1579,7 @@ export default class ColorfulClouds {
         Console.info("☑️ CurrentWeather");
         const realtime = await this.#RealTime();
         if (!realtime.result) {
-            Console.error("CurrentWeather", "无法获取realtime数");
+            Console.error("CurrentWeather", "无法获取realtime数据");
             return {
                 metadata: this.#Metadata(undefined, undefined, true, 5 * 60),
             };

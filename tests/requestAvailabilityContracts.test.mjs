@@ -33,6 +33,14 @@ test("WeatherKit locales split language, script, and country deterministically",
     }
 });
 
+test("v3 weather URLs expose numeric coordinates through the shared parser", () => {
+    const parsed = parseWeatherKitURL(new URL("https://weatherkit.apple.com/api/v3/weather/zh-Hans/32.115/118.814?country=CN&dataSets=currentWeather"));
+    assert.equal(typeof parsed.latitude, "number");
+    assert.equal(parsed.latitude, 32.115);
+    assert.equal(typeof parsed.longitude, "number");
+    assert.equal(parsed.longitude, 118.814);
+});
+
 test("air-quality scale URLs expose their exact language and scale through the shared parser", () => {
     assert.deepEqual(parseWeatherKitURL(new URL("https://weatherkit.apple.com/api/v1/airQualityScale/zh-Hans-CN/HK.AQHI.2414")), {
         version: "v1",
@@ -50,8 +58,8 @@ test("WeatherKit Alert URLs expose validated coordinates through the shared URL 
         version: "v1",
         language: "zh-CN",
         scale: undefined,
-        latitude: "32.115",
-        longitude: "118.814",
+        latitude: 32.115,
+        longitude: 118.814,
         country: "CN",
         dataSets: [],
     });

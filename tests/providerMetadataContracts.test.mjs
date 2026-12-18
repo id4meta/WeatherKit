@@ -79,6 +79,16 @@ test("QWeather serializes provider updateTime as reportedTime in every forecast 
     assert.equal(roundTrip("forecastNextHour", nextHour).metadata.reportedTime, expectedMinutely);
 });
 
+test("QWeather writes numeric metadata coordinates even from string parameters (WK3 float guard)", async () => {
+    const provider = new QWeather({ ...parameters, latitude: "22.537", longitude: "113.899", version: "v3" }, "token");
+    for (const product of [await provider.Hourly(24), await provider.Daily(10), await provider.Minutely()]) {
+        assert.equal(typeof product.metadata.latitude, "number");
+        assert.equal(product.metadata.latitude, 22.537);
+        assert.equal(typeof product.metadata.longitude, "number");
+        assert.equal(product.metadata.longitude, 113.899);
+    }
+});
+
 function roundTrip(dataSet, data) {
     const rawBody = WeatherKit2.encode(undefined, { [dataSet]: data });
     return WeatherKit2.decode(new ByteBuffer(rawBody), [dataSet])[dataSet];

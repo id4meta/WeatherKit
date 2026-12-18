@@ -4,7 +4,7 @@
 
 数据来源：中国大陆及管辖海域的实况、逐分钟、逐小时、逐日与空气质量数据来自彩云天气 v2.6 接口，预警来自和风天气；港澳台与国外全量保留 Apple 上游原始数据。
 
-部署：GitHub Actions（`.github/workflows/deploy-pages.yml`，手动触发）经 Wrangler 直推 Cloudflare Workers（`wrangler deploy --minify`，入口 `src/Hono.js`）。端点地址不公开。
+部署：GitHub Actions（`.github/workflows/deploy-workers.yml`，手动触发）经 Wrangler 直推 Cloudflare Workers（`wrangler deploy --minify`，入口 `src/Hono.js`）。端点地址不公开。
 
 ## 请求链路
 

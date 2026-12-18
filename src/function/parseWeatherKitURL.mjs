@@ -24,8 +24,8 @@ export default function parseWeatherKitURL(url) {
                 const latitude = Number(coordinates.latitude);
                 const longitude = Number(coordinates.longitude);
                 if (Number.isFinite(latitude) && Number.isFinite(longitude) && latitude >= -90 && latitude <= 90 && longitude >= -180 && longitude <= 180) {
-                    result.latitude = coordinates.latitude;
-                    result.longitude = coordinates.longitude;
+                    result.latitude = latitude;
+                    result.longitude = longitude;
                 }
             }
             break;
@@ -50,8 +50,8 @@ export default function parseWeatherKitURL(url) {
             const latitude = Number(parameters?.latitude);
             const longitude = Number(parameters?.longitude);
             if (parameters?.latitude !== undefined && Number.isFinite(latitude) && latitude >= -90 && latitude <= 90 && Number.isFinite(longitude) && longitude >= -180 && longitude <= 180) {
-                result.latitude = parameters.latitude;
-                result.longitude = parameters.longitude;
+                result.latitude = latitude;
+                result.longitude = longitude;
             }
             result.country = url.searchParams.get("country")?.toUpperCase() || localeCountry;
             result.dataSets = url.searchParams.get("dataSets")?.split(",") || [];
