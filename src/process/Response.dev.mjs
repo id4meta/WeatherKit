@@ -74,6 +74,26 @@ export function truncateAppleFallbackExpireTimes(container, dataSetNames, nowSec
     return truncated;
 }
 
+// 部分回落盲区：forecastNextHour 回落但苹果原厂 body 无该数据集（CN 冷启动
+// 典型形态）时无 metadata 可截断，iOS 会按实况长 expireTime 长时间不重拉
+// 逐分钟。联动把本次生效的 currentWeather expireTime 上限压至 now+90 秒：
+// patch.currentWeather 存在直接截断它，否则截断 body.currentWeather 并纳入
+// patch 触发重编码（无 patch 的 JSON/v2 分支 body 即生效对象）。原值更短
+// 不延长；currentWeather/metadata 缺失时静默跳过。返回是否实际截断。
+export function truncateCurrentWeatherForMissingNextHourFallback(body, fallbackDataSets, patch = null, nowSec = Math.floor(Date.now() / 1000)) {
+    if (!body || typeof body !== "object" || !Array.isArray(fallbackDataSets)) return false;
+    if (!fallbackDataSets.includes("forecastNextHour") || body.forecastNextHour || patch?.forecastNextHour) return false;
+    const target = patch?.currentWeather ?? body.currentWeather;
+    const metadata = target?.metadata;
+    if (!metadata || typeof metadata !== "object") return false;
+    const cap = nowSec + 90;
+    const current = Number(metadata.expireTime);
+    if (!Number.isFinite(current) || current <= cap) return false;
+    metadata.expireTime = cap;
+    if (patch && target === body.currentWeather) patch.currentWeather = target;
+    return true;
+}
+
 // 回落判定：可注入数据集未被供应商结果替换即回落（超时/报错/暂时不可用/
 // 预算到期/解码失败均落此口径）；weatherAlerts 无补充属正常不计，news 等
 // 非注入产品不计；苹果原版逐分钟有效而主动保留（upstream present）不计，
@@ -274,6 +294,7 @@ export async function Response($request, $response) {
                                     applyWkSourceHeader($response, enviroments);
                                     fallbackDataSets = appleFallbackDataSets(dataSets, name => replacedDataSets.has(name), enviroments);
                                     if (fallbackDataSets.length > 0 && truncateAppleFallbackExpireTimes(body, fallbackDataSets).length > 0) changed = true;
+                                    if (truncateCurrentWeatherForMissingNextHourFallback(body, fallbackDataSets)) changed = true;
                                 }
                                 skipDefaultWrite = true;
                                 // 实际改写时序列化回写；回落分支改走短 TTL 头，纯注入成功仍 no-store。
@@ -472,6 +493,7 @@ export async function Response($request, $response) {
                                     applyWkSourceHeader($response, enviroments);
                                     const fallbackDataSets = appleFallbackDataSets(dataSets, name => body?.[name] !== originalDataSetRefs[name], enviroments);
                                     if (fallbackDataSets.length > 0) truncateAppleFallbackExpireTimes(body, fallbackDataSets);
+                                    truncateCurrentWeatherForMissingNextHourFallback(body, fallbackDataSets);
                                     try {
                                         rawBody = WeatherKit2.encode(ByteBuffer, body);
                                     } catch (error) {
@@ -640,6 +662,7 @@ export async function Response($request, $response) {
                                         for (const name of truncateAppleFallbackExpireTimes(body, fallbackDataSets)) {
                                             if (!(name in patch)) patch[name] = body[name];
                                         }
+                                        truncateCurrentWeatherForMissingNextHourFallback(body, fallbackDataSets, patch);
                                     }
                                     adaptWK3ConditionCode(patch);
                                     adaptWK3PrecipitationAmount(patch);

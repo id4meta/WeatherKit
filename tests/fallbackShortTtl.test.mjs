@@ -141,3 +141,72 @@ test("WK3 binary encode failure degrades to original body with short TTL headers
     assert.equal(output.headers["X-WK-Fallback"], "apple-short-ttl");
     assert.equal(output.bodyBytes, original, "original bytes preserved on encode failure");
 });
+
+test("missing forecastNextHour fallback truncates injected patch.currentWeather to now+90", async t => {
+    const body = appleBody();
+    delete body.forecastNextHour;
+    const injectedExpire = nowSec() + 3600;
+    t.mock.method(WeatherKit3, "decodeWithReport", () => ({ json: body, failures: [] }));
+    let encodedPatch;
+    t.mock.method(WeatherKit3, "encode", (_buffer, patch) => { encodedPatch = patch; return new Uint8Array([7]); });
+    t.mock.method(ColorfulClouds.prototype, "CurrentWeather", async () => ({ metadata: { providerName: "彩云天气", expireTime: injectedExpire }, temperature: 27, conditionCode: "CLEAR" }));
+    t.mock.method(ColorfulClouds.prototype, "Minutely", async () => ({ metadata: { providerName: "彩云天气", temporarilyUnavailable: true } }));
+    const before = nowSec();
+    const output = await Response(request("currentWeather,forecastNextHour"), {
+        status: 200,
+        headers: { "Content-Type": "application/vnd.apple.flatbuffer", "Cache-Control": "public, max-age=3600" },
+        bodyBytes: new Uint8Array([1, 2, 3]),
+    });
+    assert.equal(output.headers["X-WK-Fallback"], "apple-short-ttl");
+    assert.ok(encodedPatch.currentWeather.metadata.expireTime <= before + 91, `patch cw expire ${encodedPatch.currentWeather.metadata.expireTime}`);
+    assert.equal(encodedPatch.forecastNextHour, undefined);
+});
+
+test("missing forecastNextHour fallback pulls body.currentWeather into patch truncated", async t => {
+    const body = appleBody();
+    delete body.forecastNextHour;
+    t.mock.method(WeatherKit3, "decodeWithReport", () => ({ json: body, failures: [] }));
+    let encodedPatch;
+    t.mock.method(WeatherKit3, "encode", (_buffer, patch) => { encodedPatch = patch; return new Uint8Array([7]); });
+    t.mock.method(ColorfulClouds.prototype, "CurrentWeather", async () => ({ metadata: { providerName: "彩云天气", temporarilyUnavailable: true } }));
+    t.mock.method(ColorfulClouds.prototype, "Minutely", async () => { throw new Error("offline"); });
+    const before = nowSec();
+    await Response(request("currentWeather,forecastNextHour"), {
+        status: 200,
+        headers: { "Content-Type": "application/vnd.apple.flatbuffer", "Cache-Control": "public, max-age=3600" },
+        bodyBytes: new Uint8Array([1, 2, 3]),
+    });
+    assert.ok(encodedPatch.currentWeather, "body currentWeather enters patch for re-encode");
+    assert.ok(encodedPatch.currentWeather.metadata.expireTime <= before + 91);
+});
+
+test("WK3 JSON CN only forecastNextHour fallback truncates injected currentWeather expireTime", async t => {
+    const body = appleBody();
+    delete body.forecastNextHour;
+    const injectedExpire = nowSec() + 3600;
+    t.mock.method(ColorfulClouds.prototype, "CurrentWeather", async () => ({ metadata: { providerName: "彩云天气", expireTime: injectedExpire }, temperature: 27, conditionCode: "CLEAR" }));
+    t.mock.method(ColorfulClouds.prototype, "Minutely", async () => ({ metadata: { providerName: "彩云天气", temporarilyUnavailable: true } }));
+    const before = nowSec();
+    const output = await Response(request("currentWeather,forecastNextHour"), jsonResponse(body));
+    const parsed = JSON.parse(output.body);
+    assert.equal(parsed.currentWeather.temperature, 27, "injected currentWeather kept");
+    assert.ok(parsed.currentWeather.metadata.expireTime <= before + 91, `cw expire ${parsed.currentWeather.metadata.expireTime}`);
+    assert.equal(output.headers["X-WK-Fallback"], "apple-short-ttl");
+});
+
+test("truncateCurrentWeatherForMissingNextHourFallback keeps shorter expire and tolerates missing currentWeather", async () => {
+    const { truncateCurrentWeatherForMissingNextHourFallback } = await import("../src/process/Response.dev.mjs");
+    const short = { currentWeather: { metadata: { expireTime: 2050 } } };
+    assert.equal(truncateCurrentWeatherForMissingNextHourFallback(short, ["forecastNextHour"], null, 2000), false);
+    assert.equal(short.currentWeather.metadata.expireTime, 2050, "shorter expire not extended");
+    assert.equal(truncateCurrentWeatherForMissingNextHourFallback({}, ["forecastNextHour"], {}, 2000), false);
+    const present = { forecastNextHour: { metadata: { expireTime: 9999 } }, currentWeather: { metadata: { expireTime: 9999 } } };
+    assert.equal(truncateCurrentWeatherForMissingNextHourFallback(present, ["forecastNextHour"], null, 2000), false, "upstream nextHour present: no linked truncation");
+    assert.equal(present.currentWeather.metadata.expireTime, 9999);
+});
+
+test("clear next-hour expiration interval is 900s, precipitation stays 300s", async () => {
+    const { default: ForecastNextHour } = await import("../src/class/ForecastNextHour.mjs");
+    assert.equal(ForecastNextHour.ClearExpirationInterval, 900);
+    assert.equal(ForecastNextHour.ExpirationInterval, 300);
+});
