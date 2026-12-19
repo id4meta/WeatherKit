@@ -976,7 +976,6 @@ export default class ColorfulClouds {
             Console.warn("Minutely", `Unsupported country: ${this.country}`);
             return;
         }
-
         let forecastNextHour;
         try {
             const body = await this.#FetchMinutely();
@@ -988,102 +987,7 @@ export default class ColorfulClouds {
                                 Console.warn("Minutely", "Empty or missing precipitation_2h");
                                 break;
                             }
-                            const timeStamp = Math.trunc(Date.now() / 1000);
-                            const metadata = {
-                                attributionUrl: "https://developer.apple.com/weatherkit/data-source-attribution/",
-                                expireTime: timeStamp + ForecastNextHour.ExpirationInterval,
-                                language: "zh-CN", // `${this.language}-${this.country}`, // body?.lang,
-                                latitude: body?.location?.[0],
-                                longitude: body?.location?.[1],
-                                providerLogo: providerNameToLogo("彩云天气", this.version),
-                                providerName: "彩云天气",
-                                readTime: timeStamp,
-                                reportedTime: body?.server_time,
-                                temporarilyUnavailable: false,
-                                sourceType: "MODELED",
-                            };
-                            // 彩云 v2.6 minutely.probability 实测同时存在 0–1 小数（如 0.99）与 0–100 整数（如 10）两种口径：
-                            // 数组内若存在 > 1 的值则按 0–100 百分比直取，否则按 0–1 小数乘 100，并统一钳制在 [0, 100] 防 FlatBuffer uint8 溢出。
-                            const rawProbability = Array.isArray(body?.result?.minutely?.probability) ? body.result.minutely.probability : [];
-                            const isPercentScale = this.#IsPercentProbabilityScale(rawProbability);
-                            const normalizedProbability = rawProbability.map(probability => this.#NormalizeProbability(probability, isPercentScale));
-                            const serverTime = toFiniteNum(body?.server_time);
-                            const minuteStemp = Math.floor((Number.isFinite(serverTime) && serverTime > 0 ? serverTime : timeStamp) / 60) * 60;
-                            // precipitation_2h 非数组（对象/字符串等畸形上游）时按空数组处理，不抛错丢整包；
-                            // rawProbability 短于 4 段或元素缺失时概率兜底 0，避免 undefined 进入
-                            // Summary() 的 Math.max 产出 NaN。
-                            const precipitation2h = Array.isArray(body?.result?.minutely?.precipitation_2h) ? body.result.minutely.precipitation_2h : [];
-                            forecastNextHour = {
-                                metadata: metadata,
-                                condition: [],
-                                forecastEnd: 0,
-                                forecastStart: minuteStemp,
-                                minutes: precipitation2h.map((precipitationIntensity, index) => {
-                                    const minute = {
-                                        perceivedPrecipitationIntensity: 0,
-                                        precipitationChance: 0,
-                                        precipitationIntensity: finiteOrUndefined(precipitationIntensity) ?? 0,
-                                        startTime: minuteStemp + 60 * index,
-                                    };
-                                    if (index < 30) minute.precipitationChance = normalizedProbability[0] ?? 0;
-                                    else if (index < 60) minute.precipitationChance = normalizedProbability[1] ?? 0;
-                                    else if (index < 90) minute.precipitationChance = normalizedProbability[2] ?? 0;
-                                    else minute.precipitationChance = normalizedProbability[3] ?? 0;
-                                    return minute;
-                                }),
-                                summary: [],
-                            };
-                            forecastNextHour.metadata.reportedTime = minuteStemp;
-                            forecastNextHour.minutes.length = Math.min(85, forecastNextHour.minutes.length);
-                            // 缓存/server_time 落后：裁掉已结束分钟；全部过期视为不可用走回落。
-                            forecastNextHour.minutes = ForecastNextHour.TrimPastMinutes(forecastNextHour.minutes, timeStamp);
-                            if (forecastNextHour.minutes.length === 0) {
-                                Console.warn("Minutely", "All minutes expired");
-                                forecastNextHour = undefined;
-                                break;
-                            }
-                            forecastNextHour.forecastStart = forecastNextHour.minutes[0].startTime;
-                            // 同点实况上下文供逐分钟相态判定（通用「降水」继承 skycon、气温兜底）：
-                            // 只读实例缓存与 L1 热缓存，零额外网络请求；并发下读不到时字段为 undefined，走兜底链。
-                            let realtimeData = this.#state.cache.realtime?.result?.realtime ?? l1GetFresh(this.#BuildCacheKey("realtime", "", 2))?.body?.result?.realtime;
-                            const hasRawPrecip = precipitation2h.some(value => toFiniteNum(value) > 0);
-                            if (!realtimeData && this.#state.inflight.realtime && hasRawPrecip) {
-                                let waitTimer;
-                                try {
-                                    await Promise.race([this.#state.inflight.realtime.catch(() => {}), new Promise(resolve => { waitTimer = setTimeout(resolve, 200); })]);
-                                } finally {
-                                    clearTimeout(waitTimer);
-                                }
-                                realtimeData = this.#state.cache.realtime?.result?.realtime ?? l1GetFresh(this.#BuildCacheKey("realtime", "", 2))?.body?.result?.realtime;
-                            }
-                            const precipContext = { skycon: realtimeData?.skycon, temperature: realtimeData?.temperature };
-                            forecastNextHour.minutes = ForecastNextHour.SmoothMinutes(ForecastNextHour.Minute(forecastNextHour.minutes, body?.result?.minutely?.description, "caiyun_mmph", precipContext));
-                            forecastNextHour.summary = ForecastNextHour.Summary(forecastNextHour.minutes, this.version);
-
-                            const hasPrecipitation = forecastNextHour.summary.some(item => item.clear === false);
-
-                            forecastNextHour.forecastEnd = forecastNextHour.forecastStart + 60 * forecastNextHour.minutes.length;
-                            forecastNextHour.condition = ForecastNextHour.Condition(forecastNextHour.summary, this.version);
-                            // 苹果原厂动态两档有效期：summary 含有效降水（clear === false）时 300 秒，
-                            // 全程无降水时 300 秒；有效期不超过分钟预报覆盖终点
-                            //（短数据时收紧，空数据时不回拨过期时间）。
-                            const minutelyAgeSec = Math.max(this.#CacheAgeSec("minutely"), Number.isFinite(serverTime) && serverTime > 0 ? Math.max(0, timeStamp - serverTime) : 0);
-                            forecastNextHour.metadata.expireTime = timeStamp + this.#ExpireAfterAge(hasPrecipitation ? ForecastNextHour.ExpirationInterval : ForecastNextHour.ClearExpirationInterval, minutelyAgeSec);
-                            if (forecastNextHour.forecastEnd > timeStamp) forecastNextHour.metadata.expireTime = Math.max(timeStamp + 30, Math.min(forecastNextHour.metadata.expireTime, forecastNextHour.forecastEnd));
-                            // 低温或实况/逐分钟相态冲突时打一行诊断日志（常温与晴天零日志，不含 Token），
-                            // 用于区分彩云快照振荡与苹果原版保留两类雨雪判读不一致。
-                            const firstSummary = forecastNextHour.summary[0];
-                            const firstSummaryCond = Array.isArray(firstSummary?.condition) ? firstSummary.condition[0] : firstSummary?.condition;
-                            const skyconCond = Weather.ConvertWeatherCode(precipContext.skycon);
-                            const skyconGroup = skyconCond && ["FLURRIES", "SNOW", "HEAVY_SNOW", "BLIZZARD"].includes(skyconCond) ? "SNOW" : skyconCond && ["DRIZZLE", "RAIN", "HEAVY_RAIN", "THUNDERSTORMS"].includes(skyconCond) ? "RAIN" : null;
-                            const minGroup = firstSummaryCond === "SNOW" || firstSummaryCond === "RAIN" ? firstSummaryCond : null;
-                            const temp = precipContext.temperature;
-                            if (hasPrecipitation && ((typeof temp === "number" && temp <= 4) || (skyconGroup && minGroup && skyconGroup !== minGroup))) {
-                                Console.warn(
-                                    "MinutelyDiag",
-                                    `coord=${formatCoordBucket(this.latitude, this.longitude)} temp=${temp ?? "na"} skycon=${precipContext.skycon ?? "na"} desc=${String(body?.result?.minutely?.description ?? "").slice(0, 40)} minType=${firstSummaryCond ?? "na"} maxCond=${firstSummary?.maxCondition ?? "na"} int0=${forecastNextHour.minutes[0]?.precipitationIntensity ?? 0} srvTime=${body?.server_time ?? 0}`,
-                                );
-                            }
+                            forecastNextHour = await this.#BuildForecastNextHour(body, true);
                             break;
                         }
                         case "error":
@@ -1101,8 +1005,124 @@ export default class ColorfulClouds {
             forecastNextHour = undefined;
             Console.error(`Minutely: ${sanitizeErrorMessage(error)}`);
         } finally {
-            //Console.debug(`forecastNextHour: ${JSON.stringify(forecastNextHour, null, 2)}`);
             Console.info("✅ Minutely");
+        }
+        return forecastNextHour;
+    }
+
+    // 零开销窥视 L1 minutely 快照并构造临时 forecastNextHour（单拉实况扶正用）：
+    // 只读进程内 L1（未超 hardTtl、核心数组非空），不查 L2、不回源、不等待
+    // 在途请求；无快照或快照分钟全过期返回 undefined。坐标键与 #FetchMinutely
+    // 一致（2 位精度归一），构造不改写缓存 body，可重复调用。
+    async peekCachedNextHour() {
+        if (!ColorfulClouds.#Config.Availability.Minutely.includes(this.country)) return undefined;
+        const entry = l1GetFresh(this.#BuildCacheKey("minutely", "", 2));
+        if (!entry || !isCacheableBody(entry.body, "minutely")) return undefined;
+        try {
+            return await this.#BuildForecastNextHour(entry.body, false);
+        } catch {
+            return undefined;
+        }
+    }
+
+    // 由彩云 minutely body 构造 forecastNextHour；waitForRealtime 仅 Minutely
+    // 主路径开启（短等实况上下文定相态），窥视路径零等待。
+    async #BuildForecastNextHour(body, waitForRealtime = false) {
+        let forecastNextHour;
+        const timeStamp = Math.trunc(Date.now() / 1000);
+        const metadata = {
+            attributionUrl: "https://developer.apple.com/weatherkit/data-source-attribution/",
+            expireTime: timeStamp + ForecastNextHour.ExpirationInterval,
+            language: "zh-CN", // `${this.language}-${this.country}`, // body?.lang,
+            latitude: body?.location?.[0],
+            longitude: body?.location?.[1],
+            providerLogo: providerNameToLogo("彩云天气", this.version),
+            providerName: "彩云天气",
+            readTime: timeStamp,
+            reportedTime: body?.server_time,
+            temporarilyUnavailable: false,
+            sourceType: "MODELED",
+        };
+        // 彩云 v2.6 minutely.probability 实测同时存在 0–1 小数（如 0.99）与 0–100 整数（如 10）两种口径：
+        // 数组内若存在 > 1 的值则按 0–100 百分比直取，否则按 0–1 小数乘 100，并统一钳制在 [0, 100] 防 FlatBuffer uint8 溢出。
+        const rawProbability = Array.isArray(body?.result?.minutely?.probability) ? body.result.minutely.probability : [];
+        const isPercentScale = this.#IsPercentProbabilityScale(rawProbability);
+        const normalizedProbability = rawProbability.map(probability => this.#NormalizeProbability(probability, isPercentScale));
+        const serverTime = toFiniteNum(body?.server_time);
+        const minuteStemp = Math.floor((Number.isFinite(serverTime) && serverTime > 0 ? serverTime : timeStamp) / 60) * 60;
+        // precipitation_2h 非数组（对象/字符串等畸形上游）时按空数组处理，不抛错丢整包；
+        // rawProbability 短于 4 段或元素缺失时概率兜底 0，避免 undefined 进入
+        // Summary() 的 Math.max 产出 NaN。
+        const precipitation2h = Array.isArray(body?.result?.minutely?.precipitation_2h) ? body.result.minutely.precipitation_2h : [];
+        forecastNextHour = {
+            metadata: metadata,
+            condition: [],
+            forecastEnd: 0,
+            forecastStart: minuteStemp,
+            minutes: precipitation2h.map((precipitationIntensity, index) => {
+                const minute = {
+                    perceivedPrecipitationIntensity: 0,
+                    precipitationChance: 0,
+                    precipitationIntensity: finiteOrUndefined(precipitationIntensity) ?? 0,
+                    startTime: minuteStemp + 60 * index,
+                };
+                if (index < 30) minute.precipitationChance = normalizedProbability[0] ?? 0;
+                else if (index < 60) minute.precipitationChance = normalizedProbability[1] ?? 0;
+                else if (index < 90) minute.precipitationChance = normalizedProbability[2] ?? 0;
+                else minute.precipitationChance = normalizedProbability[3] ?? 0;
+                return minute;
+            }),
+            summary: [],
+        };
+        forecastNextHour.metadata.reportedTime = minuteStemp;
+        forecastNextHour.minutes.length = Math.min(85, forecastNextHour.minutes.length);
+        // 缓存/server_time 落后：裁掉已结束分钟；全部过期视为不可用走回落。
+        forecastNextHour.minutes = ForecastNextHour.TrimPastMinutes(forecastNextHour.minutes, timeStamp);
+        if (forecastNextHour.minutes.length === 0) {
+            Console.warn("Minutely", "All minutes expired");
+            return undefined;
+        }
+        forecastNextHour.forecastStart = forecastNextHour.minutes[0].startTime;
+        // 同点实况上下文供逐分钟相态判定（通用「降水」继承 skycon、气温兜底）：
+        // 只读实例缓存与 L1 热缓存，零额外网络请求；并发下读不到时字段为 undefined，走兜底链。
+        let realtimeData = this.#state.cache.realtime?.result?.realtime ?? l1GetFresh(this.#BuildCacheKey("realtime", "", 2))?.body?.result?.realtime;
+        const hasRawPrecip = precipitation2h.some(value => toFiniteNum(value) > 0);
+        if (waitForRealtime && !realtimeData && this.#state.inflight.realtime && hasRawPrecip) {
+            let waitTimer;
+            try {
+                await Promise.race([this.#state.inflight.realtime.catch(() => {}), new Promise(resolve => { waitTimer = setTimeout(resolve, 200); })]);
+            } finally {
+                clearTimeout(waitTimer);
+            }
+            realtimeData = this.#state.cache.realtime?.result?.realtime ?? l1GetFresh(this.#BuildCacheKey("realtime", "", 2))?.body?.result?.realtime;
+        }
+        const precipContext = { skycon: realtimeData?.skycon, temperature: realtimeData?.temperature };
+        forecastNextHour.minutes = ForecastNextHour.SmoothMinutes(ForecastNextHour.Minute(forecastNextHour.minutes, body?.result?.minutely?.description, "caiyun_mmph", precipContext));
+        forecastNextHour.summary = ForecastNextHour.Summary(forecastNextHour.minutes, this.version);
+
+        const hasPrecipitation = forecastNextHour.summary.some(item => item.clear === false);
+
+        forecastNextHour.forecastEnd = forecastNextHour.forecastStart + 60 * forecastNextHour.minutes.length;
+        forecastNextHour.condition = ForecastNextHour.Condition(forecastNextHour.summary, this.version);
+        // 苹果原厂动态两档有效期：summary 含有效降水（clear === false）时 120 秒（与降水期实况统一），
+        // 全程无降水时 300 秒；有效期不超过分钟预报覆盖终点
+        //（短数据时收紧，空数据时不回拨过期时间）。
+        const minutelyAgeSec = Math.max(this.#CacheAgeSec("minutely"), Number.isFinite(serverTime) && serverTime > 0 ? Math.max(0, timeStamp - serverTime) : 0);
+        forecastNextHour.metadata.expireTime = timeStamp + this.#ExpireAfterAge(hasPrecipitation ? ForecastNextHour.ExpirationInterval : ForecastNextHour.ClearExpirationInterval, minutelyAgeSec);
+        if (forecastNextHour.forecastEnd > timeStamp) forecastNextHour.metadata.expireTime = Math.max(timeStamp + 30, Math.min(forecastNextHour.metadata.expireTime, forecastNextHour.forecastEnd));
+        // 低温或实况/逐分钟相态冲突时打一行诊断日志（常温与晴天零日志，不含 Token），
+        // 用于区分彩云快照振荡与苹果原版保留两类雨雪判读不一致。
+        const firstSummary = forecastNextHour.summary[0];
+        const firstSummaryCond = Array.isArray(firstSummary?.condition) ? firstSummary.condition[0] : firstSummary?.condition;
+        const skyconCond = Weather.ConvertWeatherCode(precipContext.skycon);
+        const skyconGroup = skyconCond && ["FLURRIES", "SNOW", "HEAVY_SNOW", "BLIZZARD"].includes(skyconCond) ? "SNOW" : skyconCond && ["DRIZZLE", "RAIN", "HEAVY_RAIN", "THUNDERSTORMS"].includes(skyconCond) ? "RAIN" : null;
+        const minGroup = firstSummaryCond === "SNOW" || firstSummaryCond === "RAIN" ? firstSummaryCond : null;
+        const temp = precipContext.temperature;
+        if (hasPrecipitation && ((typeof temp === "number" && temp <= 4) || (skyconGroup && minGroup && skyconGroup !== minGroup))) {
+            Console.warn(
+                "MinutelyDiag",
+                `coord=${formatCoordBucket(this.latitude, this.longitude)} temp=${temp ?? "na"} skycon=${precipContext.skycon ?? "na"} desc=${String(body?.result?.minutely?.description ?? "").slice(0, 40)} minType=${firstSummaryCond ?? "na"} maxCond=${firstSummary?.maxCondition ?? "na"} int0=${forecastNextHour.minutes[0]?.precipitationIntensity ?? 0} srvTime=${body?.server_time ?? 0}`,
+            );
         }
         return forecastNextHour;
     }

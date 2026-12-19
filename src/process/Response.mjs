@@ -306,8 +306,11 @@ export async function Response($request, $response) {
                                             }
                                         } })),
                                         $request, enviroments);
-                                    // 分钟雷达确认正在下雨、实况却报无雨云况时，同步实况状况
-                                    if (syncCurrentConditionWithNextHour(body.currentWeather, body.forecastNextHour)) changed = true;
+                                    // 分钟雷达确认正在下雨、实况却报无雨云况时，同步实况状况；
+                                    // 单拉实况（未请求逐分钟）时用 L1 minutely 快照零开销扶正。
+                                    if (!parameters.dataSets.includes("forecastNextHour") && replacedDataSets.has("currentWeather")) {
+                                        if (await syncCurrentWithCachedNextHour(body.currentWeather, enviroments.colorfulClouds)) changed = true;
+                                    } else if (syncCurrentConditionWithNextHour(body.currentWeather, body.forecastNextHour)) changed = true;
                                     // 最终输出前兜底清理各数据集元数据：删第三方图标链接，第三方归属链接改苹果官方地址
                                     if (sanitizeResponseMetadata(body)) changed = true;
                                     applyWkSourceHeader($response, enviroments);
@@ -512,7 +515,11 @@ export async function Response($request, $response) {
                                             }
                                         } })),
                                         $request, enviroments);
-                                    syncCurrentConditionWithNextHour(body.currentWeather, body.forecastNextHour);
+                                    if (!parameters.dataSets.includes("forecastNextHour") && body.currentWeather !== originalDataSetRefs.currentWeather) {
+                                        await syncCurrentWithCachedNextHour(body.currentWeather, enviroments.colorfulClouds);
+                                    } else {
+                                        syncCurrentConditionWithNextHour(body.currentWeather, body.forecastNextHour);
+                                    }
                                     sanitizeResponseMetadata(body);
                                     applyWkSourceHeader($response, enviroments);
                                     const fallbackDataSets = appleFallbackDataSets(dataSets, name => body?.[name] !== originalDataSetRefs[name], enviroments);
@@ -666,8 +673,18 @@ export async function Response($request, $response) {
                                     const cwBeforeCond = Array.isArray(effectiveCurrentWeather?.conditionCode)
                                         ? effectiveCurrentWeather.conditionCode[0]
                                         : effectiveCurrentWeather?.conditionCode;
-                                    const synced = syncCurrentConditionWithNextHour(effectiveCurrentWeather, effectiveNextHour);
+                                    const nhExpireBeforeSync = effectiveNextHour?.metadata?.expireTime;
+                                    let synced;
+                                    if (!parameters.dataSets.includes("forecastNextHour") && patch.currentWeather) {
+                                        synced = await syncCurrentWithCachedNextHour(effectiveCurrentWeather, enviroments.colorfulClouds);
+                                    } else {
+                                        synced = syncCurrentConditionWithNextHour(effectiveCurrentWeather, effectiveNextHour);
+                                    }
                                     if (synced) patch.currentWeather = effectiveCurrentWeather;
+                                    // 双向对齐改了逐分钟 expireTime 且其尚未入 patch 时一并写回重编码。
+                                    if (effectiveNextHour && !("forecastNextHour" in patch) && effectiveNextHour.metadata?.expireTime !== nhExpireBeforeSync) {
+                                        patch.forecastNextHour = effectiveNextHour;
+                                    }
                                     logCurrentSyncDiag({
                                         dataSets,
                                         country: parameters.country,
@@ -986,6 +1003,30 @@ export function syncCurrentConditionWithNextHour(currentWeather, forecastNextHou
         }
     }
 
+    // 双向对齐 expireTime：同包第三方注入的实况与逐分钟因缓存 ageSec 不同
+    // 错峰数十秒过期时，挂后台切回会先单独重拉实况且无逐分钟扶正。双方
+    // expireTime 均有限有效时对齐为较小者（受 forecastEnd 封顶、下限
+    // now+30s 防客户端风暴；forecastEnd 早于下限时以 forecastEnd 为准）。
+    // 逐分钟非第三方注入（原厂透传）时不对齐，避免误改原厂有效期。
+    const nhProviderName = String(forecastNextHour?.metadata?.providerName ?? "").trim();
+    if (nhProviderName && /彩云|和风|ColorfulClouds|QWeather/i.test(nhProviderName) && currentWeather.metadata && forecastNextHour.metadata) {
+        const cwExpire = Number(currentWeather.metadata.expireTime);
+        const nhExpire = Number(forecastNextHour.metadata.expireTime);
+        if (Number.isFinite(cwExpire) && cwExpire > 0 && Number.isFinite(nhExpire) && nhExpire > 0 && cwExpire !== nhExpire) {
+            let aligned = Math.min(cwExpire, nhExpire);
+            aligned = Math.max(aligned, Math.floor(Date.now() / 1000) + 30);
+            if (Number.isFinite(forecastEnd) && forecastEnd > 0) aligned = Math.min(aligned, forecastEnd);
+            if (currentWeather.metadata.expireTime !== aligned) {
+                currentWeather.metadata.expireTime = aligned;
+                expireChanged = true;
+            }
+            if (forecastNextHour.metadata.expireTime !== aligned) {
+                forecastNextHour.metadata.expireTime = aligned;
+                expireChanged = true;
+            }
+        }
+    }
+
     // 按当前 readTime 定位客户端正在展示的「现在」分钟与摘要段，而非死板读可能已过期 1–2 分钟的 minutes[0]
     const forecastStart = firstValidTs(forecastNextHour?.forecastStart, minutes[0]?.startTime) ?? NaN;
     // 预报尚未开始（无摘要段时同样适用）：不凭未来分钟提前翻雨。
@@ -1117,6 +1158,27 @@ export function syncCurrentConditionWithNextHour(currentWeather, forecastNextHou
 }
 
 /**
+ * 单拉 currentWeather（请求不含 forecastNextHour）时的零开销扶正兜底：
+ * 同坐标 L1 已有未超 hardTtl 的彩云 minutely 快照时，构造临时
+ * forecastNextHour 扶正实况天况与降水强度；临时对象不注入响应体。
+ * 临时逐分钟 expireTime 预对齐实况，避免双向对齐把实况有效期额外收紧
+ * （hasUnexpiredRain 的 expireBase+120 收紧语义保留）。
+ */
+export async function syncCurrentWithCachedNextHour(currentWeather, colorfulClouds) {
+    if (!currentWeather || typeof colorfulClouds?.peekCachedNextHour !== "function") return false;
+    let tempNextHour;
+    try {
+        tempNextHour = await colorfulClouds.peekCachedNextHour();
+    } catch {
+        return false;
+    }
+    if (!tempNextHour) return false;
+    const cwExpire = Number(currentWeather?.metadata?.expireTime);
+    if (tempNextHour.metadata && Number.isFinite(cwExpire) && cwExpire > 0) tempNextHour.metadata.expireTime = cwExpire;
+    return syncCurrentConditionWithNextHour(currentWeather, tempNextHour);
+}
+
+/**
  * 实况/逐分钟不一致诊断日志：仅 CN 注入路径、单侧降水刷新或同响应不一致时打 1 行 warn，
  * 常温无雨零日志，不含 Token。用于区分客户端分数据集缓存、sync 盲区、Worker 缓存分裂、
  * 彩云 skycon 滞后与 reportedTime 滞后五类归因。
@@ -1173,7 +1235,7 @@ function logCurrentSyncDiag({ dataSets, country, parameters, enviroments, cwBefo
 
 const APPLE_ATTRIBUTION_URL = "https://developer.apple.com/weatherkit/data-source-attribution/";
 const THIRD_PARTY_ATTRIBUTION_PATTERN = /qweather\.com|caiyunapp\.com/i;
-const NO_RAIN_CONDITIONS = new Set(["CLEAR", "MOSTLY_CLEAR", "PARTLY_CLOUDY", "MOSTLY_CLOUDY", "CLOUDY", "HAZE", "FOGGY", "WINDY", "BREEZY", "SMOKY", "BLOWING_DUST", "DUST", "HOT", "FRIGID"]);
+const NO_RAIN_CONDITIONS = new Set(["CLEAR", "MOSTLY_CLEAR", "PARTLY_CLOUDY", "MOSTLY_CLOUDY", "CLOUDY", "OVERCAST", "HAZE", "FOGGY", "WINDY", "BREEZY", "SMOKY", "BLOWING_DUST", "DUST", "HOT", "FRIGID"]);
 const PRECIP_SUMMARY_CONDITIONS = new Set([
     "RAIN",
     "DRIZZLE",

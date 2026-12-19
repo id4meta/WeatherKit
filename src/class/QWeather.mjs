@@ -1203,7 +1203,7 @@ export default class QWeather {
                     forecastNextHour.minutes = ForecastNextHour.SmoothMinutes(ForecastNextHour.Minute(forecastNextHour.minutes, body?.summary, "mmph"));
                     forecastNextHour.summary = ForecastNextHour.Summary(forecastNextHour.minutes, this.version);
                     forecastNextHour.condition = ForecastNextHour.Condition(forecastNextHour.summary, this.version);
-                    // 苹果原厂动态两档有效期：summary 含有效降水（clear === false）时 300 秒，
+                    // 苹果原厂动态两档有效期：summary 含有效降水（clear === false）时 120 秒（与降水期实况统一），
                     // 全程无降水时 300 秒；有效期不超过分钟预报本身的覆盖终点
                     //（短数据时收紧，空数据时不回拨过期时间）。
                     const hasPrecipitation = forecastNextHour.summary.some(item => item.clear === false);
