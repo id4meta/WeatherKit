@@ -38,7 +38,7 @@
   - 全相态统一归零下限 0.08 mm/h（彩云 v2.6 分钟级无降水定义，严格小于返回 0；0.08 mm/h RAIN perceived=0.052，落入 POSSIBLE_DRIZZLE）；不引入 precipitationChance 门控。
 - 雨雪相态三级判定：显式文案优先（中英文词表，否定剥离），通用「降水」继承实况 skycon 相态，干球气温 0.5/2.5°C 双阈值兜底；不做温度硬覆盖，不用体感温度。单分钟相态优先于段相态。
 - 降水概率自适应归一化：同一接口并存 0–1 与 0–100 两种口径，按实际值判定并钳制 [0, 100]；缺失返回 undefined，不回填 0。`precipitation_2h` 非数组或为空返回 undefined，不产出空分钟锁缓存；异常时清除残缺对象。
-- 有效期动态分档（与实况双端统一）：有降水或预告降水 120 秒（同降水期实况），全无降水 300 秒（同晴天实况），以 forecastEnd 封顶；同包第三方注入实况与逐分钟 expireTime 双向对齐为较小者（下限 now+30 秒），防挂后台切回错峰单独重拉。
+- 有效期动态分档（与实况双端统一）：有降水或预告降水 120 秒（同降水期实况），全无降水 300 秒（同晴天实况），以 forecastEnd 封顶；同包第三方注入实况与逐分钟 expireTime 双向对齐为较小者（下限 now+30 秒），防挂后台切回错峰单独重拉；START/START_STOP 当前无雨但 120 秒内起雨时不提前翻雨，双端 expireTime 进一步收紧至起雨点（下限 now+30 秒），防逐分钟自动推进与实况缓存撕裂。
 - 逐分钟卡片雨系文案统一：Condition 输出层雨系（DRIZZLE/HEAVY_RAIN/POSSIBLE_DRIZZLE/POSSIBLE_RAIN）归一为 RAIN、雪系（FLURRIES/HEAVY_SNOW/POSSIBLE_FLURRIES/POSSIBLE_SNOW）归一为 SNOW，不具体分级，强弱由柱高表达；雨夹雪/冻雨/冰雹等独立相态不归并，minutes 的 condition 与 perceived 不动。
 - 段内平滑：连续降水段内部 3 点平滑 perceived，跨分档（>2 / >1 / ≥0.1）时保留原值，不改起雨与停雨边界；不做 1 分钟填坑与孤峰消除。
 - Summary/Condition 末段省略 endTime，与 Apple 原厂形态一致；Summary 覆盖上限 60 分钟。
@@ -126,7 +126,7 @@
 ## 测试
 
 - 运行：`node --test`
-- 现状：497 项，455 通过、42 失败、0 跳过。42 项失败全部为本地缺真实协议编解码包（`@nsringo/weatherkit` 不在公开 npm registry），与业务代码无关，失败名录无新增。
+- 现状：500 项，458 通过、42 失败、0 跳过。42 项失败全部为本地缺真实协议编解码包（`@nsringo/weatherkit` 不在公开 npm registry），与业务代码无关，失败名录无新增。
 - 覆盖重点：逐分钟曲线与相态、实况同步、地理围栏边界、缓存与 SWR、Singleflight、预警组装、WK3 形态适配、请求路由与头处理。
 
 ## 已知限制

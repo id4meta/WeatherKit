@@ -589,7 +589,7 @@ test("syncCurrentConditionWithNextHour falls back to SNOW/HEAVY_SNOW when minute
 });
 
 test("syncCurrentConditionWithNextHour keeps CLOUDY when rain only starts in future minutes", () => {
-    const base = 1765700000;
+    const base = Math.floor(Date.now() / 1000);
     const currentWeather = {
         metadata: { readTime: base + 10 },
         conditionCode: ["CLOUDY"],
@@ -605,10 +605,10 @@ test("syncCurrentConditionWithNextHour keeps CLOUDY when rain only starts in fut
             { startTime: base + 60, clear: false, condition: ["RAIN"], maxCondition: "DRIZZLE" },
         ],
     };
-    // 天况不预同步未来起雨；短临含降水仅收紧 expireTime，故返回 true。
+    // 天况不预同步未来起雨；起雨点在 120 秒内，expireTime 收紧至起雨点，故返回 true。
     assert.equal(syncCurrentConditionWithNextHour(currentWeather, futureRain), true);
     assert.deepEqual(currentWeather.conditionCode, ["CLOUDY"]);
-    assert.equal(currentWeather.metadata.expireTime, base + 10 + 120);
+    assert.equal(currentWeather.metadata.expireTime, base + 60);
 });
 
 test("syncCurrentConditionWithNextHour upgrades DRIZZLE/FLURRIES tiers and preserves Apple native current weather", () => {

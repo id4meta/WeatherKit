@@ -997,7 +997,21 @@ export function syncCurrentConditionWithNextHour(currentWeather, forecastNextHou
         return !(Number.isFinite(end) && end > 0 && end <= readTime);
     });
     if (hasUnexpiredRain && currentWeather.metadata) {
-        const tightened = expireBase + 120;
+        let tightened = expireBase + 120;
+        // START/START_STOP 临界窗口：当前段无雨不提前翻雨，但起雨点在
+        // 120 秒内时 iOS 逐分钟会按时间自动推进到降水段，实况若仍缓存至
+        // expireBase+120 会与卡片撕裂。收紧至起雨点（下限 now+30s 防风暴），
+        // 到点客户端重拉实况扶正；下方双向对齐同步逐分钟 expireTime。
+        const nextRain = summaries.find(item => {
+            if (item?.clear !== false) return false;
+            const start = Number(item?.startTime);
+            const end = Number(item?.endTime);
+            if (!(Number.isFinite(start) && start > readTime)) return false;
+            return !(Number.isFinite(end) && end > 0 && end <= readTime);
+        });
+        if (nextRain && Number(nextRain.startTime) < tightened) {
+            tightened = Math.max(Math.floor(Date.now() / 1000) + 30, Number(nextRain.startTime));
+        }
         const curExpire = Number(currentWeather.metadata.expireTime);
         if (!(Number.isFinite(curExpire) && curExpire > 0) || curExpire > tightened) {
             currentWeather.metadata.expireTime = tightened;

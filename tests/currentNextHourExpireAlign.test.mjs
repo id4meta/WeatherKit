@@ -124,3 +124,48 @@ test("currentWeather-only request is corrected from L1 snowy minutely snapshot w
         globalThis.fetch = originalFetch;
     }
 });
+
+function startStopPair(rainInSec) {
+    const t = now();
+    const cw = {
+        conditionCode: "CLOUDY",
+        precipitationIntensity: 0,
+        perceivedPrecipitationIntensity: 0,
+        metadata: { providerName: "彩云天气", readTime: t, expireTime: t + 300 },
+    };
+    const nh = {
+        forecastStart: t - 60,
+        forecastEnd: t + 3600,
+        minutes: [{ startTime: t - 60, precipitationIntensity: 0, perceivedPrecipitationIntensity: 0, condition: "CLEAR", summaryCondition: "CLEAR", clear: true }],
+        summary: [
+            { startTime: t - 60, endTime: t + rainInSec, clear: true, condition: ["CLEAR"], maxCondition: "CLEAR" },
+            { startTime: t + rainInSec, endTime: t + rainInSec + 600, clear: false, condition: ["RAIN"], maxCondition: "RAIN" },
+        ],
+        metadata: { providerName: "彩云天气", readTime: t, expireTime: t + 300 },
+    };
+    return { cw, nh, t };
+}
+
+test("START_STOP rain in 60s: no early flip, both expires tighten to rain start", () => {
+    const { cw, nh, t } = startStopPair(60);
+    assert.equal(syncCurrentConditionWithNextHour(cw, nh), true);
+    assert.equal(cw.conditionCode, "CLOUDY");
+    assert.equal(cw.metadata.expireTime, t + 60);
+    assert.equal(nh.metadata.expireTime, t + 60);
+});
+
+test("START_STOP rain in 10s: expire floor now+30 protects against refetch storm", () => {
+    const { cw, nh, t } = startStopPair(10);
+    assert.equal(syncCurrentConditionWithNextHour(cw, nh), true);
+    assert.equal(cw.conditionCode, "CLOUDY");
+    assert.ok(cw.metadata.expireTime >= t + 30);
+    assert.equal(cw.metadata.expireTime, nh.metadata.expireTime);
+});
+
+test("rain in 10 minutes: expire stays expireBase+120", () => {
+    const { cw, nh, t } = startStopPair(600);
+    assert.equal(syncCurrentConditionWithNextHour(cw, nh), true);
+    assert.equal(cw.conditionCode, "CLOUDY");
+    assert.equal(cw.metadata.expireTime, t + 120);
+    assert.equal(nh.metadata.expireTime, t + 120);
+});
