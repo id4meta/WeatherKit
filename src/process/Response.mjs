@@ -307,7 +307,7 @@ export async function Response($request, $response) {
                                         } })),
                                         $request, enviroments);
                                     // 分钟雷达确认正在下雨、实况却报无雨云况时，同步实况状况；
-                                    // 单拉实况（未请求逐分钟）时用 L1 minutely 快照零开销扶正。
+                                    // 单拉实况（未请求逐分钟）时用 L1/L2 minutely 快照扶正。
                                     if (!parameters.dataSets.includes("forecastNextHour") && replacedDataSets.has("currentWeather")) {
                                         if (await syncCurrentWithCachedNextHour(body.currentWeather, enviroments.colorfulClouds)) changed = true;
                                     } else if (syncCurrentConditionWithNextHour(body.currentWeather, body.forecastNextHour)) changed = true;
@@ -1161,7 +1161,7 @@ export function syncCurrentConditionWithNextHour(currentWeather, forecastNextHou
 
 /**
  * 单拉 currentWeather（请求不含 forecastNextHour）时的零开销扶正兜底：
- * 同坐标 L1 已有未超 hardTtl 的彩云 minutely 快照时，构造临时
+ * 同坐标 L1/L2 已有未超 hardTtl 的彩云 minutely 快照时，构造临时
  * forecastNextHour 扶正实况天况与降水强度；临时对象不注入响应体。
  * 临时逐分钟 expireTime 预对齐实况，避免双向对齐把实况有效期额外收紧
  * （hasUnexpiredRain 的 expireBase+120 收紧语义保留）。

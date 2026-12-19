@@ -85,7 +85,7 @@ test("slow SWR refresh does not overwrite a newer L1 entry", async () => {
     Date.now = () => fakeNow;
     mockCache.store.set(cacheKey, {
         text: JSON.stringify(realtimeResponse(10)),
-        headers: { "cache-control": "public, max-age=60", "x-cached-at": String(fakeNow - 35 * 1000) },
+        headers: { "cache-control": "public, max-age=60", "x-cached-at": String(fakeNow - 60 * 1000) },
     });
     let fetchCalls = 0;
     let resolveSlowFetch;

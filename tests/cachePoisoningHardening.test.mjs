@@ -152,7 +152,7 @@ test("soft-expired L2 minutely returns without waiting for inflight weather", as
     const key = "https://cache.internal/caiyun/v2.6/minutely/114.06,22.54?lang=zh_CN";
     mockCache.store.set(key, {
         text: JSON.stringify(minutelyBody(Array.from({ length: 120 }, () => 0.01))),
-        headers: { "cache-control": "public, max-age=300", "x-cached-at": String(Date.now() - 120 * 1000) },
+        headers: { "cache-control": "public, max-age=120", "x-cached-at": String(Date.now() - 90 * 1000) },
     });
     const waitUntilCalls = [];
     const instance = newInstance(promise => waitUntilCalls.push(promise));
@@ -249,7 +249,8 @@ test("cache age deducts expireTime with 30s floor and past minutes are trimmed",
         assert.ok(result.minutes[0].startTime + 60 > nowSec, "first kept minute must not have ended");
         assert.equal(result.forecastStart, result.minutes[0].startTime);
         assert.ok(result.metadata.expireTime >= Math.floor(Date.now() / 1000) + 29, "expireTime floor is now+30");
-        assert.ok(result.metadata.expireTime <= Math.floor(Date.now() / 1000) + 31, "stale cache age must deduct to the 30s floor");
+        assert.ok(result.metadata.expireTime >= Math.floor(Date.now() / 1000) + 110, "server_time lag must not deduct expireTime beyond cache age");
+        assert.ok(result.metadata.expireTime <= Math.floor(Date.now() / 1000) + 121, "expireTime stays within the 120s precipitation interval");
     } finally {
         globalThis.fetch = originalFetch;
         globalThis.caches = originalCaches;

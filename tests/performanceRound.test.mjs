@@ -120,7 +120,7 @@ test("peekCachedNextHour triggers SWR refresh in soft-hard window without blocki
         const cc = new ColorfulClouds({ country: "CN", language: "zh-CN", latitude: 30.25, longitude: 120.15 }, "token", p => waitUntilTasks.push(p));
         await cc.prefetchMinutely();
         assert.equal(fetches, 1);
-        Date.now = () => originalNow() + 120_000;
+        Date.now = () => originalNow() + 60_000;
         const peeked = await cc.peekCachedNextHour();
         assert.ok(peeked?.minutes?.length > 0, "peek returns snapshot");
         await Promise.all(waitUntilTasks);

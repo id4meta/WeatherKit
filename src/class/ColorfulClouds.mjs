@@ -19,11 +19,12 @@ const scaleFinite = (value, factor = 1, round = false, clamp = undefined) => {
 const PERCENT_CLAMP = { min: 0, max: 100 };
 
 // 缓存软硬双过期策略（秒）：软过期内直接命中，软硬之间返回旧值并后台 SWR 刷新，超硬过期同步回源。
+// realtime/minutely 软硬统一（45/120）：消除同包跨时刻分裂，挂后台 2 分钟以上切回同步回源不返旧快照。
 const CACHE_TTL = {
-    REALTIME_SOFT: 30,
-    REALTIME_HARD: 300,
-    MINUTELY_SOFT: 60,
-    MINUTELY_HARD: 300,
+    REALTIME_SOFT: 45,
+    REALTIME_HARD: 120,
+    MINUTELY_SOFT: 45,
+    MINUTELY_HARD: 120,
     HOURLY_SOFT: 600,
     HOURLY_HARD: 1800,
     DAILY_SOFT: 1200,
@@ -1030,23 +1031,52 @@ export default class ColorfulClouds {
         return forecastNextHour;
     }
 
-    // 零开销窥视 L1 minutely 快照并构造临时 forecastNextHour（单拉实况扶正用）：
-    // 只读进程内 L1（未超 hardTtl、核心数组非空），不查 L2、不回源、不等待
-    // 在途请求；无快照或快照分钟全过期返回 undefined。坐标键与 #FetchMinutely
-    // 一致（2 位精度归一），构造不改写缓存 body，可重复调用。
+    // 窥视 minutely 快照并构造临时 forecastNextHour（单拉实况扶正用）：
+    // 先读进程内 L1，未命中回退 L2（跨 isolate 漏扶正修复），校验核心数组
+    // 非空且未超硬 TTL 后回填 L1；不回源上游、不等待在途请求，L2 读失败
+    // 或毒化静默返回 undefined。坐标键与 #FetchMinutely 一致（2 位精度归一），
+    // 构造不改写缓存 body，可重复调用。
     async peekCachedNextHour() {
         if (!ColorfulClouds.#Config.Availability.Minutely.includes(this.country)) return undefined;
         const cacheKey = this.#BuildCacheKey("minutely", "", 2);
+        let body;
+        let ageMs;
+        let source;
         const entry = l1GetFresh(cacheKey);
-        if (!entry || !isCacheableBody(entry.body, "minutely")) return undefined;
-        // 命中软硬窗口（60–300s）顺手后台 SWR 刷新下一次请求，不阻塞本次扶正；
+        if (entry && isCacheableBody(entry.body, "minutely")) {
+            body = entry.body;
+            ageMs = Date.now() - entry.cachedAt;
+            source = "l1";
+        } else {
+            if (entry) l1Delete(cacheKey);
+            const cache = globalThis.caches?.default;
+            if (!cache) return undefined;
+            try {
+                const cached = await cache.match(new Request(cacheKey, { method: "GET" }));
+                if (!cached) return undefined;
+                const parsed = await cached.json();
+                if (!isCacheableBody(parsed, "minutely")) return undefined;
+                const cachedAt = parseCachedAt(cached.headers?.get?.("X-Cached-At"));
+                // 年龄头缺失/无效按软过期处理（与 #TryCacheFast 同口径），触发 SWR 而非永久新鲜。
+                ageMs = Number.isFinite(cachedAt) ? Math.max(0, Date.now() - cachedAt) : CACHE_TTL.MINUTELY_SOFT * 1000;
+                if (ageMs >= CACHE_TTL.MINUTELY_HARD * 1000) return undefined;
+                const effectiveCachedAt = Number.isFinite(cachedAt) ? cachedAt : Date.now() - ageMs;
+                l1Set(cacheKey, parsed, CACHE_TTL.MINUTELY_SOFT * 1000, CACHE_TTL.MINUTELY_HARD * 1000, effectiveCachedAt);
+                body = parsed;
+                source = "l2";
+            } catch {
+                return undefined;
+            }
+        }
+        // 记录快照年龄供 #BuildForecastNextHour 扣减 expireTime，与实况口径对齐。
+        this.#state.cacheMeta.minutely = { source, ageSec: Math.max(0, Math.round(ageMs / 1000)) };
+        // 命中软硬窗口（45–120s）顺手后台 SWR 刷新下一次请求，不阻塞本次扶正；
         // #TriggerSwr 自带同键去重，不会重复触发失控。
-        const ageMs = Date.now() - entry.cachedAt;
         if (ageMs >= CACHE_TTL.MINUTELY_SOFT * 1000 && ageMs < CACHE_TTL.MINUTELY_HARD * 1000) {
             this.#TriggerSwr(cacheKey, CACHE_TTL.MINUTELY_HARD, CACHE_TTL.MINUTELY_SOFT, () => this.#FetchWithTimeout({ url: `${this.endpoint}/minutely?unit=metric:v2&lang=${this.language}`, headers: this.headers }, FETCH_TIMEOUT_MS.LIGHT).then(response => JSON.parse(response?.body ?? "{}")), "minutely");
         }
         try {
-            return await this.#BuildForecastNextHour(entry.body, false);
+            return await this.#BuildForecastNextHour(body, false);
         } catch {
             return undefined;
         }
@@ -1134,8 +1164,10 @@ export default class ColorfulClouds {
         // 苹果原厂动态两档有效期：summary 含有效降水（clear === false）时 120 秒（与降水期实况统一），
         // 全程无降水时 300 秒；有效期不超过分钟预报覆盖终点
         //（短数据时收紧，空数据时不回拨过期时间）。
-        const minutelyAgeSec = Math.max(this.#CacheAgeSec("minutely"), Number.isFinite(serverTime) && serverTime > 0 ? Math.max(0, timeStamp - serverTime) : 0);
-        forecastNextHour.metadata.expireTime = timeStamp + this.#ExpireAfterAge(hasPrecipitation ? ForecastNextHour.ExpirationInterval : ForecastNextHour.ClearExpirationInterval, minutelyAgeSec);
+        // expireTime 仅扣缓存年龄（与 CurrentWeather 扣 realtime 年龄对齐），不再叠加
+        // server_time 滞后，避免雷达滞后 60–90s 把逐分钟单方面压到下限与实况错峰过期；
+        // TrimPastMinutes 仍按 server_time 裁切已结束分钟（见上）。
+        forecastNextHour.metadata.expireTime = timeStamp + this.#ExpireAfterAge(hasPrecipitation ? ForecastNextHour.ExpirationInterval : ForecastNextHour.ClearExpirationInterval, this.#CacheAgeSec("minutely"));
         if (forecastNextHour.forecastEnd > timeStamp) forecastNextHour.metadata.expireTime = Math.max(timeStamp + 30, Math.min(forecastNextHour.metadata.expireTime, forecastNextHour.forecastEnd));
         // 低温或实况/逐分钟相态冲突时打一行诊断日志（常温与晴天零日志，不含 Token），
         // 用于区分彩云快照振荡与苹果原版保留两类雨雪判读不一致。
@@ -1802,7 +1834,9 @@ export default class ColorfulClouds {
         Console.info("✅ CurrentWeather");
         return {
             // 降水期收紧实况有效期至 120 秒（工程设计值），缓解客户端实况滞后；无降水维持 300 秒。
-            metadata: this.#Metadata(realtime.server_time ?? realtime.result.server_time, realtime.location, false, precipitationIntensity >= 0.08 || perceivedIntensity >= 0.1 ? 2 * 60 : 5 * 60, this.#CacheAgeSec("realtime")),
+            // 最终 conditionCode 为降水类（不在无雨集合）时同样收紧，防 LIGHT_RAIN/LIGHT_SNOW
+            // 低雨强（intensity < 0.08）被锁 300 秒不刷新。
+            metadata: this.#Metadata(realtime.server_time ?? realtime.result.server_time, realtime.location, false, precipitationIntensity >= 0.08 || perceivedIntensity >= 0.1 || (weatherCodeField.conditionCode && !NO_RAIN_REALTIME.has(weatherCodeField.conditionCode)) ? 2 * 60 : 5 * 60, this.#CacheAgeSec("realtime")),
             cloudCover: scaleFinite(toFiniteNum(rt.cloudrate), 100, true, PERCENT_CLAMP),
             ...weatherCodeField,
             humidity: scaleFinite(rt.humidity, 100, true, PERCENT_CLAMP),
