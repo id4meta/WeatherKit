@@ -341,7 +341,7 @@ function minutelyResponse() {
     return {
         status: "ok",
         result: {
-            server_time: 1795415760,
+            server_time: Math.floor(Date.now() / 1000),
             location: [114.06, 22.54],
             minutely: {
                 status: "ok",

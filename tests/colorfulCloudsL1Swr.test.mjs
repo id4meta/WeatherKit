@@ -29,7 +29,7 @@ function minutelyResponse(probability = [0.1, 0.2, 0.3, 0.4]) {
     return {
         status: "ok",
         result: {
-            server_time: 1795415760,
+            server_time: Math.floor(Date.now() / 1000),
             location: [114.06, 22.54],
             minutely: {
                 status: "ok",

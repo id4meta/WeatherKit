@@ -101,7 +101,16 @@ const finiteOrUndefined = value => {
 // 否则空包在硬 TTL 内持续毒化缓存；realtime/alert 无核心数组不误伤。
 const coreArrayOk = (body, subfield) => {
     const result = body?.result?.[subfield];
-    if (subfield === "minutely") return Array.isArray(result?.precipitation_2h) && result.precipitation_2h.length > 0;
+    // realtime 字段残缺（无温度/天况）的 status ok 体同样不得毒化缓存。
+    if (subfield === "realtime") return Number.isFinite(toFiniteNum(result?.temperature)) && typeof result?.skycon === "string" && result.skycon.length > 0;
+    if (subfield === "minutely") {
+        if (!Array.isArray(result?.precipitation_2h) || result.precipitation_2h.length === 0) return false;
+        // server_time 距今满 85 分钟时 2 小时序列已全部过期（末段亦过时），
+        // 拒绝写入并在 L1/L2 读回时淘汰；缺失/非有限不误伤。
+        const serverTime = toFiniteNum(body?.server_time ?? body?.result?.server_time);
+        if (Number.isFinite(serverTime) && Math.trunc(Date.now() / 1000) - serverTime >= 85 * 60) return false;
+        return true;
+    }
     if (subfield === "hourly" || subfield === "daily") return Array.isArray(result?.skycon) && result.skycon.length > 0;
     return true;
 };
@@ -408,7 +417,14 @@ export default class ColorfulClouds {
         const inflight = inflightFetches.get(cacheKey);
         if (inflight) {
             const body = await inflight;
-            if (metaKind) this.#state.cacheMeta[metaKind] = { source: "singleflight", ageSec: 0 };
+            if (metaKind) {
+                // 合流等待的可能是 L2 SWR 旧快照：按 L1 条目真实 cachedAt
+                // 记录年龄，避免 ageSec 0 放大 expireTime；无条目（回源结果
+                // 不可缓存）时回退 0，此时本就是刚回源的新鲜结果。
+                const cachedAt = l1Cache.get(cacheKey)?.cachedAt;
+                const ageSec = Number.isFinite(cachedAt) ? Math.max(0, Math.round((Date.now() - cachedAt) / 1000)) : 0;
+                this.#state.cacheMeta[metaKind] = { source: "singleflight", ageSec };
+            }
             return body;
         }
         if (!shared) return this.#FetchJsonWithEdgeCacheOnce(cacheKey, hardTtlSeconds, fetcher, subfield, softTtlSeconds, metaKind, skipL2Check);
@@ -754,12 +770,20 @@ export default class ColorfulClouds {
 
     // prefetchWeather 预检：L1 → L2，年龄未超 hardTtlMs 即复用；软过期时触发后台 SWR 刷新。
     async #PrefetchKindCheck(kind, cacheKey, softTtlMs, hardTtlMs, swrFetcher) {
+        // 命中即记录真实来源与年龄：预取复用路径下 #CacheAgeSec 不再回退 0
+        // 放大 expireTime（后续快查/聚合填充会以更新口径覆盖）。
+        const record = (source, cachedAt) => {
+            this.#state.cacheMeta[kind] = { source, ageSec: Math.max(0, Math.round((Date.now() - cachedAt) / 1000)) };
+        };
         const entry = l1Get(cacheKey);
         if (entry && !isCacheableBody(entry.body, kind)) l1Delete(cacheKey);
         else if (entry) {
             const age = Date.now() - entry.cachedAt;
             if (age < entry.hardTtlMs) {
-                if (age >= entry.softTtlMs) this.#TriggerSwr(cacheKey, entry.hardTtlMs / 1000, entry.softTtlMs / 1000, swrFetcher, kind);
+                if (age >= entry.softTtlMs) {
+                    record("l1_swr", entry.cachedAt);
+                    this.#TriggerSwr(cacheKey, entry.hardTtlMs / 1000, entry.softTtlMs / 1000, swrFetcher, kind);
+                } else record("l1", entry.cachedAt);
                 return { body: entry.body, fresh: age < entry.softTtlMs };
             }
             l1Delete(cacheKey);
@@ -777,7 +801,10 @@ export default class ColorfulClouds {
                         const effectiveCachedAt = Number.isFinite(cachedAt) ? cachedAt : Date.now() - softTtlMs;
                         if (age < hardTtlMs) {
                             l1Set(cacheKey, parsed, softTtlMs, hardTtlMs, effectiveCachedAt);
-                            if (age >= softTtlMs) this.#TriggerSwr(cacheKey, hardTtlMs / 1000, softTtlMs / 1000, swrFetcher, kind);
+                            if (age >= softTtlMs) {
+                                record("l2_swr", effectiveCachedAt);
+                                this.#TriggerSwr(cacheKey, hardTtlMs / 1000, softTtlMs / 1000, swrFetcher, kind);
+                            } else record("l2", effectiveCachedAt);
                             return { body: parsed, fresh: age < softTtlMs };
                         }
                     }
@@ -956,7 +983,7 @@ export default class ColorfulClouds {
             };
             const serverTime = body.server_time;
             const location = body.location;
-            if (body?.result?.realtime?.status === "ok") {
+            if (body?.result?.realtime?.status === "ok" && coreArrayOk(body, "realtime")) {
                 slices.realtime = { status: "ok", server_time: serverTime, location, result: { realtime: body.result.realtime, alert: body.result.alert } };
                 switch (body?.result?.alert?.status) {
                     case "ok":
