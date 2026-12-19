@@ -1196,6 +1196,9 @@ export default class QWeather {
                         summary: [],
                     };
                     forecastNextHour.minutes.length = Math.min(85, forecastNextHour.minutes.length);
+                    // updateTime/fxTime 落后时裁掉已结束分钟再切片（与彩云一致）；
+                    // 全部过期标记暂不可用，不凭过期分钟翻雨。
+                    forecastNextHour.minutes = ForecastNextHour.TrimPastMinutes(forecastNextHour.minutes, timeStamp);
                     if (forecastNextHour.minutes.length === 0) forecastNextHour.metadata.temporarilyUnavailable = true;
                     // 以首个分钟的实际 startTime 锚定起止，避免 updateTime 与 fxTime 不对齐。
                     if (Number.isFinite(forecastNextHour.minutes[0]?.startTime)) forecastNextHour.forecastStart = forecastNextHour.minutes[0].startTime;
@@ -1209,6 +1212,8 @@ export default class QWeather {
                     const hasPrecipitation = forecastNextHour.summary.some(item => item.clear === false);
                     forecastNextHour.metadata.expireTime = timeStamp + (hasPrecipitation ? ForecastNextHour.ExpirationInterval : ForecastNextHour.ClearExpirationInterval);
                     if (forecastNextHour.forecastEnd > timeStamp) forecastNextHour.metadata.expireTime = Math.min(forecastNextHour.metadata.expireTime, forecastNextHour.forecastEnd);
+                    // 下限保护：短覆盖/全过期时 expireTime 至少 now+30s，防客户端风暴。
+                    forecastNextHour.metadata.expireTime = Math.max(forecastNextHour.metadata.expireTime, timeStamp + 30);
                     break;
                 }
                 case "204":

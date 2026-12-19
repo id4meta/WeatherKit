@@ -329,8 +329,8 @@ test("P1-4 setENV memoized copies isolate nested Settings and Configs", () => {
     const first = setENV("iRingo", "WeatherKit", database);
     first.Settings.Weather.Provider = "Mutated";
     first.Settings.DataSets.push("mutatedDataSet");
-    first.Configs.DataSets.airQuality = "mutated";
-    if (first.Configs.Locale instanceof Map) first.Configs.Locale.set("mutated", true);
+    assert.throws(() => { first.Configs.DataSets.airQuality = "mutated"; }, TypeError);
+    if (first.Configs.Locale instanceof Map) assert.throws(() => first.Configs.Locale.set("mutated", true), TypeError);
     const second = setENV("iRingo", "WeatherKit", database);
     assert.equal(second.Settings.Weather.Provider, "ColorfulClouds", "nested Settings mutation must not corrupt the memo");
     assert.equal(second.Settings.DataSets.includes("mutatedDataSet"), false);

@@ -11,7 +11,7 @@ import getStorage from "@nsnanocat/util/getStorage.mjs";
  */
 
 // 模块级默认环境记忆化：无 $argument 覆盖且无持久存储覆盖时，复用首次解析的默认 Settings/Configs。
-// 每次返回深拷贝与全新的 Caches: {}，避免跨请求共享可变状态。
+// Settings 每次深拷贝、Configs 深冻结按引用返回、全新的 Caches: {}，避免跨请求共享可变状态。
 let cachedDefaultEnv = null;
 
 // 对象形式 $argument（单测/Surge）取全部键；字符串形式（路由传入 url.search.slice(1)）
@@ -71,7 +71,25 @@ const cloneEnvPart = value => {
         return typeof structuredClone === "function" ? structuredClone(value) : value;
     }
 };
-const buildMemoizedReturn = cached => ({ Settings: cloneEnvPart(cached.Settings), Caches: {}, Configs: cloneEnvPart(cached.Configs) });
+// 只读 Configs 深冻结后按引用返回（下游仅读 Configs.DataSets 等，无原地修改），
+// 省每请求深克隆（非 CN 透传亦然）；Settings 仍克隆隔离。Map 本体冻结后
+// mutator 已封死。覆盖参数/持久化覆盖路径不走记忆化、
+// 仍返回 databaseCopy 克隆出的可变 Configs。
+const deepFreeze = (value, seen = new WeakSet()) => {
+    if (!value || typeof value !== "object" || seen.has(value)) return value;
+    seen.add(value);
+    if (value instanceof Map || value instanceof Set) {
+        for (const entry of value.values()) deepFreeze(entry, seen);
+        // Object.freeze 挡不住 Map/Set 内部写入，封 mutator 保只读语义。
+        const deny = () => { throw new TypeError("Configs is read-only"); };
+        const mutators = value instanceof Map ? ["set", "delete", "clear"] : ["add", "delete", "clear"];
+        for (const name of mutators) Object.defineProperty(value, name, { value: deny, writable: false, configurable: false });
+    } else {
+        for (const entry of Object.values(value)) deepFreeze(entry, seen);
+    }
+    return Object.freeze(value);
+};
+const buildMemoizedReturn = cached => ({ Settings: cloneEnvPart(cached.Settings), Caches: {}, Configs: cached.Configs });
 
 // 云端入口传入的 $argument 来自不可信客户端查询参数/请求头：拒绝其覆盖 API.*
 // 凭据与 Host（Surge 本地插件形态走 globalThis.$argument，不受此限）。
@@ -135,7 +153,7 @@ export default function setENV(name, platforms, database, argumentOverride = und
     if (Configs.i18n) for (const type in Configs.i18n) Configs.i18n[type] = new Map(Configs.i18n[type]);
     Console.info("✅ Set Environment Variables");
     if (!hasOverride && !hasPersistentOverride(name, platforms)) {
-        cachedDefaultEnv = { name, platforms: platformsKey, database, Settings, Configs };
+        cachedDefaultEnv = { name, platforms: platformsKey, database, Settings, Configs: deepFreeze(Configs) };
         return buildMemoizedReturn(cachedDefaultEnv);
     }
     return { Settings, Caches, Configs };

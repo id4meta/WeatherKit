@@ -300,7 +300,7 @@ test("daily soft-expired L2 entry returns immediately and refreshes in the backg
     const originalFetch = globalThis.fetch;
     const originalCaches = globalThis.caches;
     const mockCache = createMockCache();
-    mockCache.store.set("https://cache.internal/caiyun/v2.6/daily/114.06,22.54?lang=zh_CN&steps=11", {
+    mockCache.store.set("https://cache.internal/caiyun/v2.6/daily/114.1,22.5?lang=zh_CN&steps=11", {
         text: JSON.stringify(dailyResponse()),
         headers: { "cache-control": "public, max-age=3600", "x-cached-at": String(Date.now() - 1500 * 1000) },
     });

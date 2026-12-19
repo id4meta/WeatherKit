@@ -982,7 +982,9 @@ export function syncCurrentConditionWithNextHour(currentWeather, forecastNextHou
     const readTime = firstValidTs(currentWeather?.metadata?.readTime, forecastNextHour?.metadata?.readTime) ?? Math.floor(Date.now() / 1000);
     // 逐分钟预报已整体过期时不钳位末段翻雨，也不收紧有效期。
     const forecastEnd = Number(forecastNextHour?.forecastEnd);
-    if (Number.isFinite(forecastEnd) && forecastEnd > 0 && readTime >= forecastEnd) return false;
+    // 全局过期守卫同时看真实 now：readTime < forecastEnd <= now 时预报已整体
+    // 过期，不得再对齐写出 Math.min(aligned, forecastEnd) 的已过期 expireTime。
+    if (Number.isFinite(forecastEnd) && forecastEnd > 0 && (readTime >= forecastEnd || Math.floor(Date.now() / 1000) >= forecastEnd)) return false;
 
     // 短临含未过期有效降水段时收紧实况有效期至 readTime+120（工程设计值），
     // 缓解客户端实况滞后；原厂实况已由上方护栏排除，无降水维持原 expireTime。

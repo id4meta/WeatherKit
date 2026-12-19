@@ -78,7 +78,7 @@ test("mergeAlerts accepts millisecond and numeric-string expire times, rejects 9
 });
 
 test("sync falls back to next-hour readTime and does not flip before forecast start", () => {
-    const readTime = 1795415760;
+    const readTime = Math.floor(Date.now() / 1000);
     const cw = { conditionCode: "CLOUDY", metadata: { providerName: "彩云天气", readTime: 0 } };
     const nh = {
         metadata: { readTime },
@@ -178,7 +178,7 @@ test("setENV memoized copies are deeply isolated", () => {
     const first = setENV("iRingo", "WeatherKit", database);
     first.Settings.Weather.Provider = "Mutated";
     first.Settings.DataSets.push("mutated");
-    first.Configs.DataSets.airQuality = "mutated";
+    assert.throws(() => { first.Configs.DataSets.airQuality = "mutated"; }, TypeError, "Configs frozen by reference");
     const second = setENV("iRingo", "WeatherKit", database);
     assert.notEqual(second.Settings.Weather.Provider, "Mutated");
     assert.equal(second.Settings.DataSets.includes("mutated"), false);

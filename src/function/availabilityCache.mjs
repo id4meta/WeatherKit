@@ -74,19 +74,27 @@ const headerValue = (headers, name) => {
 // 可能含鉴权差异，一律不缓存原样返回。requireMerged 时校验 Response 合并
 // 打标 _availabilityMerged，防未合并 forecastNextHour 的大陆数组入缓存；
 // L2 读回条目写入时已验标，读回不再要求标记。
-function cacheableEntry(response, cachedAt, { requireMerged = true } = {}) {
+// L2 读回轻量校验：写入时已验标+JSON.parse 全校验，读回只验字符串数组形态
+// （能力列表恒为数据集名称字符串数组），省冗余 JSON.parse 分配；形态不符
+// （毒化/截断）仍拒绝，不把坏体透传客户端。
+const STRING_ARRAY_BODY = /^\s*\[(?:\s*"(?:[^"\\]|\\.)*"\s*(?:,\s*"(?:[^"\\]|\\.)*"\s*)*)?\]\s*$/;
+function cacheableEntry(response, cachedAt, { requireMerged = true, lightweight = false } = {}) {
     if (requireMerged && response?._availabilityMerged !== true) return null;
     const status = response?.status ?? response?.statusCode ?? 200;
     if (status !== 200 || typeof response?.body !== "string") return null;
     if (headerValue(response.headers, "set-cookie") !== undefined) return null;
     if (headerValue(response.headers, "www-authenticate") !== undefined) return null;
-    let parsed;
-    try {
-        parsed = JSON.parse(response.body);
-    } catch {
-        return null;
+    if (lightweight) {
+        if (!STRING_ARRAY_BODY.test(response.body)) return null;
+    } else {
+        let parsed;
+        try {
+            parsed = JSON.parse(response.body);
+        } catch {
+            return null;
+        }
+        if (!Array.isArray(parsed)) return null;
     }
-    if (!Array.isArray(parsed)) return null;
     return {
         body: response.body,
         contentType: headerValue(response.headers, "content-type") || "application/json; charset=utf-8",
@@ -94,15 +102,21 @@ function cacheableEntry(response, cachedAt, { requireMerged = true } = {}) {
     };
 }
 
-const hitResponse = entry => ({
-    status: 200,
-    statusCode: 200,
-    headers: {
-        "Content-Type": entry.contentType,
-        "Cache-Control": "private, max-age=3600",
-    },
-    body: entry.body,
-});
+// 命中 max-age 按剩余软 TTL 动态计算（下限 60s、上限软 TTL），
+// 避免陈旧条目被客户端再缓存满 3600s 叠加陈旧窗口。
+const hitResponse = (entry, nowMs = Date.now()) => {
+    const ageSec = Math.max(0, Math.floor((nowMs - entry.cachedAt) / 1000));
+    const maxAge = Math.min(AVAILABILITY_CACHE_TTL.SOFT_SECONDS, Math.max(60, AVAILABILITY_CACHE_TTL.SOFT_SECONDS - ageSec));
+    return {
+        status: 200,
+        statusCode: 200,
+        headers: {
+            "Content-Type": entry.contentType,
+            "Cache-Control": `private, max-age=${maxAge}`,
+        },
+        body: entry.body,
+    };
+};
 
 async function writeL2(cache, key, entry) {
     if (!cache) return;
@@ -182,15 +196,15 @@ export async function getAvailabilityWithCache({ key, fetcher, waitUntil, now = 
             try {
                 waitUntil(refresh);
             } catch {}
-            return hitResponse(entry);
+            return hitResponse(entry, now());
         }
         // 无 executionCtx：降级同步刷新，失败/非 200 时回退硬 TTL 内的旧值。
         try {
             const { entry: freshEntry } = await fetchAndStore();
-            if (freshEntry) return hitResponse(freshEntry);
-            return hitResponse(entry);
+            if (freshEntry) return hitResponse(freshEntry, now());
+            return hitResponse(entry, now());
         } catch {
-            return hitResponse(entry);
+            return hitResponse(entry, now());
         }
     };
 
@@ -198,7 +212,7 @@ export async function getAvailabilityWithCache({ key, fetcher, waitUntil, now = 
     const l1Entry = l1Get(key);
     if (l1Entry) {
         const age = nowMs - l1Entry.cachedAt;
-        if (age < SOFT_TTL_MS) return hitResponse(l1Entry);
+        if (age < SOFT_TTL_MS) return hitResponse(l1Entry, nowMs);
         if (age < HARD_TTL_MS) return serveStaleWithSwr(l1Entry);
         l1Cache.delete(key);
     }
@@ -215,11 +229,11 @@ export async function getAvailabilityWithCache({ key, fetcher, waitUntil, now = 
                 const entry = cacheableEntry(
                     { status: 200, headers: { "Content-Type": cached.headers?.get?.("Content-Type") || undefined }, body },
                     effectiveCachedAt,
-                    { requireMerged: false },
+                    { requireMerged: false, lightweight: true },
                 );
                 if (entry && age < HARD_TTL_MS) {
                     l1Set(key, entry);
-                    if (age < SOFT_TTL_MS) return hitResponse(entry);
+                    if (age < SOFT_TTL_MS) return hitResponse(entry, now());
                     return serveStaleWithSwr(entry);
                 }
             }

@@ -193,7 +193,7 @@ test("Daily with begin hits the edge cache with max-age=3600", async () => {
         assert.equal(firstResult.days.length, 2);
         assert.equal(secondResult.days.length, 2);
         assert.equal(mockCache.putCalls.length, 1);
-        assert.equal(mockCache.putCalls[0].url, "https://cache.internal/caiyun/v2.6/daily/114.06,22.54?lang=zh_CN&steps=11&begin=1795449600");
+        assert.equal(mockCache.putCalls[0].url, "https://cache.internal/caiyun/v2.6/daily/114.1,22.5?lang=zh_CN&steps=11&begin=1795449600");
         assert.ok(!mockCache.putCalls[0].url.includes("test-token"), `cache key must not contain the token, got ${mockCache.putCalls[0].url}`);
         assert.ok(mockCache.putCalls[0].cacheControl.includes("max-age=3600"), `Cache-Control must contain max-age=3600, got ${mockCache.putCalls[0].cacheControl}`);
     } finally {
@@ -398,7 +398,7 @@ test("prefetchWeather cold hit backfills 4 memory caches and 4 edge caches with 
         assert.ok(byUrl["https://cache.internal/caiyun/v2.6/realtime/114.06,22.54?lang=zh_CN"]?.includes("max-age=300"), `realtime put: ${JSON.stringify(mockCache.putCalls)}`);
         assert.ok(byUrl["https://cache.internal/caiyun/v2.6/minutely/114.06,22.54?lang=zh_CN"]?.includes("max-age=300"), `minutely put: ${JSON.stringify(mockCache.putCalls)}`);
         assert.ok(byUrl["https://cache.internal/caiyun/v2.6/hourly/114.06,22.54?lang=zh_CN&steps=273"]?.includes("max-age=1800"), `hourly put: ${JSON.stringify(mockCache.putCalls)}`);
-        assert.ok(byUrl["https://cache.internal/caiyun/v2.6/daily/114.06,22.54?lang=zh_CN&steps=11"]?.includes("max-age=3600"), `daily put: ${JSON.stringify(mockCache.putCalls)}`);
+        assert.ok(byUrl["https://cache.internal/caiyun/v2.6/daily/114.1,22.5?lang=zh_CN&steps=11"]?.includes("max-age=3600"), `daily put: ${JSON.stringify(mockCache.putCalls)}`);
         const current = await cc.CurrentWeather();
         assert.equal(current.temperature, 20);
         const minutely = await cc.Minutely();
@@ -422,7 +422,7 @@ test("prefetchWeather semi-warm hit skips /weather and only refreshes realtime/m
     const hourlyBody = { status: "ok", server_time: 1795415760, location: [114.06, 22.54], result: { hourly: hourlyModule(1795415760, 273) } };
     const dailyBody = { status: "ok", server_time: 1795415760, location: [114.06, 22.54], result: { daily: dailyModule("2026-11-26T00:00:00+08:00", 11) } };
     mockCache.store.set("https://cache.internal/caiyun/v2.6/hourly/114.06,22.54?lang=zh_CN&steps=273", { text: JSON.stringify(hourlyBody), headers: { "cache-control": "public, max-age=600" } });
-    mockCache.store.set("https://cache.internal/caiyun/v2.6/daily/114.06,22.54?lang=zh_CN&steps=11", { text: JSON.stringify(dailyBody), headers: { "cache-control": "public, max-age=1200" } });
+    mockCache.store.set("https://cache.internal/caiyun/v2.6/daily/114.1,22.5?lang=zh_CN&steps=11", { text: JSON.stringify(dailyBody), headers: { "cache-control": "public, max-age=1200" } });
     const router = createRoutingFetch([
         { match: url => url.includes("/realtime?"), body: () => realtimeResponse(20) },
         { match: url => url.includes("/minutely?"), body: () => minutelyResponse() },
@@ -609,7 +609,7 @@ test("prefetchWeather semi-warm race: un-awaited prefetch plus 6 concurrent call
     const hourlyBody = { status: "ok", server_time: 1795415760, location: [114.06, 22.54], result: { hourly: hourlyModule(yesterdayBegin, 273) } };
     const dailyBody = { status: "ok", server_time: 1795415760, location: [114.06, 22.54], result: { daily: dailyModule(firstDayIso, 11) } };
     mockCache.store.set(`https://cache.internal/caiyun/v2.6/hourly/114.06,22.54?lang=zh_CN&steps=273&begin=${yesterdayBegin}`, { text: JSON.stringify(hourlyBody), headers: { "cache-control": "public, max-age=600" } });
-    mockCache.store.set(`https://cache.internal/caiyun/v2.6/daily/114.06,22.54?lang=zh_CN&steps=11&begin=${yesterdayBegin}`, { text: JSON.stringify(dailyBody), headers: { "cache-control": "public, max-age=1200" } });
+    mockCache.store.set(`https://cache.internal/caiyun/v2.6/daily/114.1,22.5?lang=zh_CN&steps=11&begin=${yesterdayBegin}`, { text: JSON.stringify(dailyBody), headers: { "cache-control": "public, max-age=1200" } });
     const router = createRoutingFetch([
         {
             match: url => url.includes("/realtime?"),

@@ -759,7 +759,7 @@ export default class ColorfulClouds {
             const age = Date.now() - entry.cachedAt;
             if (age < entry.hardTtlMs) {
                 if (age >= entry.softTtlMs) this.#TriggerSwr(cacheKey, entry.hardTtlMs / 1000, entry.softTtlMs / 1000, swrFetcher, kind);
-                return entry.body;
+                return { body: entry.body, fresh: age < entry.softTtlMs };
             }
             l1Delete(cacheKey);
         }
@@ -777,7 +777,7 @@ export default class ColorfulClouds {
                         if (age < hardTtlMs) {
                             l1Set(cacheKey, parsed, softTtlMs, hardTtlMs, effectiveCachedAt);
                             if (age >= softTtlMs) this.#TriggerSwr(cacheKey, hardTtlMs / 1000, softTtlMs / 1000, swrFetcher, kind);
-                            return parsed;
+                            return { body: parsed, fresh: age < softTtlMs };
                         }
                     }
                 }
@@ -835,7 +835,7 @@ export default class ColorfulClouds {
         );
         let shared = inflightWeathers.get(weatherKey);
         if (!shared) {
-            shared = this.#PrefetchWeatherOnce({ begin, beginHour, hasBegin, needHourly, needDaily });
+            shared = this.#PrefetchWeatherOnce({ begin, beginHour, hasBegin, needHourly, needDaily, needRealtime, needMinutely });
             inflightWeathers.set(weatherKey, shared);
             const cleanup = () => {
                 if (inflightWeathers.get(weatherKey) === shared) inflightWeathers.delete(weatherKey);
@@ -883,31 +883,49 @@ export default class ColorfulClouds {
         if (slices.daily) this.#state.cache.daily = slices.daily;
     }
 
-    async #PrefetchWeatherOnce({ begin, beginHour, hasBegin, needHourly, needDaily }) {
+    async #PrefetchWeatherOnce({ begin, beginHour, hasBegin, needHourly, needDaily, needRealtime = false, needMinutely = false }) {
         let hourlyCached = null;
         let dailyCached = null;
         let weatherAttempted = false;
         try {
-            if (needHourly || needDaily) {
+            let hourlyFresh = false;
+            let dailyFresh = false;
+            {
+                // realtime/minutely 快查与 hourly/daily 同批并行：冷 isolate 暖 L2 时
+                // 四路 L2 读取重叠，不再等聚合包后串行多付一个 L2 RTT；快查只暖 L1，
+                // 后续 RealTime/FetchMinutely 快查直接命中 L1（半热路径亦然）。
                 const checks = [];
+                if (needRealtime) {
+                    checks.push(this.#PrefetchKindCheck("realtime", this.#BuildCacheKey("realtime", "", 2), CACHE_TTL.REALTIME_SOFT * 1000, CACHE_TTL.REALTIME_HARD * 1000, () => this.#FetchWithTimeout({ url: `${this.endpoint}/realtime?lang=${this.language}&unit=metric:v2&alert=true`, headers: this.headers }, FETCH_TIMEOUT_MS.LIGHT).then(response => JSON.parse(response?.body ?? "{}"))));
+                }
+                if (needMinutely) {
+                    checks.push(this.#PrefetchKindCheck("minutely", this.#BuildCacheKey("minutely", "", 2), CACHE_TTL.MINUTELY_SOFT * 1000, CACHE_TTL.MINUTELY_HARD * 1000, () => this.#FetchWithTimeout({ url: `${this.endpoint}/minutely?unit=metric:v2&lang=${this.language}`, headers: this.headers }, FETCH_TIMEOUT_MS.LIGHT).then(response => JSON.parse(response?.body ?? "{}"))));
+                }
                 if (needHourly) {
                     checks.push(
                         (async () => {
                             const hourlyBegin = beginHour !== undefined ? normalizeHourlyBegin(beginHour) : undefined;
                             const key = this.#BuildCacheKey("hourly", hourlyBegin !== undefined ? `steps=273&begin=${hourlyBegin}` : "steps=273", 2);
-                            hourlyCached = await this.#PrefetchKindCheck("hourly", key, CACHE_TTL.HOURLY_SOFT * 1000, CACHE_TTL.HOURLY_HARD * 1000, () => this.#FetchWithTimeout(this.#HourlyRequest(273, hourlyBegin), FETCH_TIMEOUT_MS.AGGREGATE).then(response => JSON.parse(response?.body ?? "{}")));
+                            const hit = await this.#PrefetchKindCheck("hourly", key, CACHE_TTL.HOURLY_SOFT * 1000, CACHE_TTL.HOURLY_HARD * 1000, () => this.#FetchWithTimeout(this.#HourlyRequest(273, hourlyBegin), FETCH_TIMEOUT_MS.AGGREGATE).then(response => JSON.parse(response?.body ?? "{}")));
+                            hourlyCached = hit?.body ?? null;
+                            hourlyFresh = hit?.fresh === true;
                         })(),
                     );
                 }
                 if (needDaily) {
                     checks.push(
                         (async () => {
-                            const key = this.#BuildCacheKey("daily", beginHour !== undefined ? `steps=11&begin=${beginHour}` : "steps=11", 2);
-                            dailyCached = await this.#PrefetchKindCheck("daily", key, CACHE_TTL.DAILY_SOFT * 1000, CACHE_TTL.DAILY_HARD * 1000, () => this.#FetchWithTimeout(this.#DailyRequest(11, begin), FETCH_TIMEOUT_MS.AGGREGATE).then(response => JSON.parse(response?.body ?? "{}")));
+                            // daily begin 归一到东八区日界、坐标精度放宽 1 位：
+                            // 同日同粗网格共享一份逐日缓存，键与 Daily() 一致。
+                            const dailyBegin = beginHour !== undefined ? normalizeHourlyBegin(beginHour) : undefined;
+                            const key = this.#BuildCacheKey("daily", dailyBegin !== undefined ? `steps=11&begin=${dailyBegin}` : "steps=11", 1);
+                            const hit = await this.#PrefetchKindCheck("daily", key, CACHE_TTL.DAILY_SOFT * 1000, CACHE_TTL.DAILY_HARD * 1000, () => this.#FetchWithTimeout(this.#DailyRequest(11, dailyBegin), FETCH_TIMEOUT_MS.AGGREGATE).then(response => JSON.parse(response?.body ?? "{}")));
+                            dailyCached = hit?.body ?? null;
+                            dailyFresh = hit?.fresh === true;
                         })(),
                     );
                 }
-                await Promise.all(checks);
+                if (checks.length > 0) await Promise.all(checks);
             }
             const needHourlyFetch = needHourly && !hourlyCached;
             const needDailyFetch = needDaily && !dailyCached;
@@ -926,11 +944,13 @@ export default class ColorfulClouds {
             const writeTasks = [];
             const slices = {};
             // 单调守卫：回源期间 L1 已有更新条目时保留更新条目作切片，不覆写 L1/L2。
-            const applySlice = (cacheKey, slice, softTtlSeconds, hardTtlSeconds) => {
+            const applySlice = (cacheKey, slice, softTtlSeconds, hardTtlSeconds, skipEdgeWrite = false) => {
                 const existing = l1Cache.get(cacheKey);
                 if (existing && existing.cachedAt > startedAt) return existing.body;
                 l1Set(cacheKey, slice, softTtlSeconds * 1000, hardTtlSeconds * 1000, startedAt);
-                writeTasks.push(this.#WriteEdgeCache(cacheKey, hardTtlSeconds, slice, { cachedAt: startedAt }));
+                // 原缓存仍在软 TTL 内有效时跳过重复 L2 写放大（L1 已更新为新切片，
+                // L2 待软过期 SWR 自然刷新）。
+                if (!skipEdgeWrite) writeTasks.push(this.#WriteEdgeCache(cacheKey, hardTtlSeconds, slice, { cachedAt: startedAt }));
                 return slice;
             };
             const serverTime = body.server_time;
@@ -954,12 +974,12 @@ export default class ColorfulClouds {
             if (body?.result?.hourly?.status === "ok" && coreArrayOk(body, "hourly")) {
                 slices.hourly = { status: "ok", server_time: serverTime, location, result: { hourly: body.result.hourly } };
                 const hourlyKey = this.#BuildCacheKey("hourly", beginHour !== undefined ? `steps=273&begin=${normalizeHourlyBegin(beginHour)}` : "steps=273", 2);
-                slices.hourly = applySlice(hourlyKey, slices.hourly, CACHE_TTL.HOURLY_SOFT, CACHE_TTL.HOURLY_HARD);
+                slices.hourly = applySlice(hourlyKey, slices.hourly, CACHE_TTL.HOURLY_SOFT, CACHE_TTL.HOURLY_HARD, hourlyFresh);
             }
             if (body?.result?.daily?.status === "ok" && coreArrayOk(body, "daily")) {
                 slices.daily = { status: "ok", server_time: serverTime, location, result: { daily: body.result.daily } };
-                const dailyKey = this.#BuildCacheKey("daily", beginHour !== undefined ? `steps=11&begin=${beginHour}` : "steps=11", 2);
-                slices.daily = applySlice(dailyKey, slices.daily, CACHE_TTL.DAILY_SOFT, CACHE_TTL.DAILY_HARD);
+                const dailyKey = this.#BuildCacheKey("daily", beginHour !== undefined ? `steps=11&begin=${normalizeHourlyBegin(beginHour)}` : "steps=11", 1);
+                slices.daily = applySlice(dailyKey, slices.daily, CACHE_TTL.DAILY_SOFT, CACHE_TTL.DAILY_HARD, dailyFresh);
             }
             if (typeof this.waitUntil !== "function") await Promise.all(writeTasks);
             Console.info("✅ prefetchWeather");
@@ -1016,8 +1036,15 @@ export default class ColorfulClouds {
     // 一致（2 位精度归一），构造不改写缓存 body，可重复调用。
     async peekCachedNextHour() {
         if (!ColorfulClouds.#Config.Availability.Minutely.includes(this.country)) return undefined;
-        const entry = l1GetFresh(this.#BuildCacheKey("minutely", "", 2));
+        const cacheKey = this.#BuildCacheKey("minutely", "", 2);
+        const entry = l1GetFresh(cacheKey);
         if (!entry || !isCacheableBody(entry.body, "minutely")) return undefined;
+        // 命中软硬窗口（60–300s）顺手后台 SWR 刷新下一次请求，不阻塞本次扶正；
+        // #TriggerSwr 自带同键去重，不会重复触发失控。
+        const ageMs = Date.now() - entry.cachedAt;
+        if (ageMs >= CACHE_TTL.MINUTELY_SOFT * 1000 && ageMs < CACHE_TTL.MINUTELY_HARD * 1000) {
+            this.#TriggerSwr(cacheKey, CACHE_TTL.MINUTELY_HARD, CACHE_TTL.MINUTELY_SOFT, () => this.#FetchWithTimeout({ url: `${this.endpoint}/minutely?unit=metric:v2&lang=${this.language}`, headers: this.headers }, FETCH_TIMEOUT_MS.LIGHT).then(response => JSON.parse(response?.body ?? "{}")), "minutely");
+        }
         try {
             return await this.#BuildForecastNextHour(entry.body, false);
         } catch {
@@ -1416,15 +1443,16 @@ export default class ColorfulClouds {
         }
         if (this.#state.weatherPrefetchFailed) return undefined;
         const hasBegin = parseBegin(begin) !== undefined;
-        const beginHour = hasBegin ? Math.floor(Number(begin) / 3600) * 3600 : undefined;
+        // begin 归一到东八区日界、坐标精度 1 位，与 prefetchWeather 键一致共享缓存。
+        const beginHour = hasBegin ? normalizeHourlyBegin(Number(begin)) : undefined;
         // 步数归一化：统一按 11 步请求与缓存（与 prefetchWeather 的 steps=11 键一致），返回仍按 requestedSteps 裁剪。
         const fetchSteps = 11;
-        const request = this.#DailyRequest(fetchSteps, begin);
+        const request = this.#DailyRequest(fetchSteps, beginHour);
         let forecastDaily;
         try {
             const fetchDaily = () => this.#FetchWithTimeout(request, FETCH_TIMEOUT_MS.AGGREGATE).then(response => JSON.parse(response?.body ?? "{}"));
             const extraQuery = beginHour !== undefined ? `steps=${fetchSteps}&begin=${beginHour}` : `steps=${fetchSteps}`;
-            const cacheKey = this.#BuildCacheKey("daily", extraQuery, 2);
+            const cacheKey = this.#BuildCacheKey("daily", extraQuery, 1);
             const body = await this.#FetchJsonWithEdgeCache(
                 cacheKey,
                 CACHE_TTL.DAILY_HARD,

@@ -74,9 +74,9 @@ const qWeatherHighTemperatureAlert = qWeatherAlertAPI.alerts[1];
 const qWeatherMinutelyAPI = {
     code: "200",
     fxLink: "https://www.qweather.com/",
-    minutely: [{ fxTime: "2026-07-16T08:05:00+08:00", precip: "0.2" }],
+    minutely: [{ fxTime: new Date(Date.now() + 5 * 60000).toISOString(), precip: "0.2" }],
     summary: "未来一小时有小雨",
-    updateTime: "2026-07-16T08:00:37+08:00",
+    updateTime: new Date().toISOString(),
 };
 const colorfulCloudsRealtimeAPI = {
     status: "ok",

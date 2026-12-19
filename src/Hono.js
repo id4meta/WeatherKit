@@ -119,8 +119,7 @@ export default new Hono()
                             key: cacheKey,
                             waitUntil,
                             fetcher: async () => {
-                                const upstream = await fetchUpstreamWithTimeout($request);
-                                const { Response } = await import("./process/Response.mjs");
+                                const [upstream, { Response }] = await Promise.all([fetchUpstreamWithTimeout($request), import("./process/Response.mjs")]);
                                 return Response($request, upstream);
                             },
                         });
@@ -128,6 +127,8 @@ export default new Hono()
                     }
                 }
                 let passthrough;
+                let upstreamPromise;
+                let responseModulePromise;
                 try {
                     const reqUrl = new URL($request.url);
                     if (reqUrl.pathname.startsWith("/api/v3/weather/") || reqUrl.pathname.startsWith("/api/v2/weather/")) {
@@ -145,6 +146,13 @@ export default new Hono()
                             if ($request.body !== undefined && $request.method !== "GET" && $request.method !== "HEAD") upstreamInit.body = $request.body;
                             passthrough = fetchPassthroughWithHeaderTimeout($request.url, upstreamInit);
                         } else if (country === "CN") {
+                            // 冷 isolate 并行：Apple 回源、Response 与彩云模块加载同时发起，
+                            // 预取设置（同步计算 + 彩云 import）不再串行挡在回源之前；
+                            // 错误仍在下方 await 处按原语义抛出，catch 兜底防未处理拒绝。
+                            upstreamPromise = fetchUpstreamWithTimeout($request);
+                            upstreamPromise.catch(() => {});
+                            responseModulePromise = import("./process/Response.mjs");
+                            responseModulePromise.catch(() => {});
                             const { Settings } = wkContext?.env ?? setENV("iRingo", "WeatherKit", database, $request?._argument);
                             const token = resolveCredentials(Settings, $request?._runtimeEnv).caiyunToken;
                             // 预热前按 Settings.DataSets 过滤请求数据集，并按各产品实际注入条件分流：
@@ -219,8 +227,8 @@ export default new Hono()
                     console.warn("prefetch setup error:", sanitizeErrorMessage(error));
                 }
                 if (passthrough) return passthrough;
-                $response = await fetchUpstreamWithTimeout($request);
-                const { Response } = await import("./process/Response.mjs");
+                $response = await (upstreamPromise ?? fetchUpstreamWithTimeout($request));
+                const { Response } = await (responseModulePromise ?? import("./process/Response.mjs"));
                 $response = await Response($request, $response);
                 break;
             }
