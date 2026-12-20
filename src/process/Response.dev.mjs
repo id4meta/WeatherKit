@@ -17,16 +17,23 @@ import { resolveCredentials } from "../function/credentials.mjs";
 import { formatCoordBucket } from "../function/sanitizeLog.mjs";
 import { appendAlertSignature } from "../runtime/authMiddleware.mjs";
 /***************** Processing *****************/
-// 改写响应体后移除旧正文长度、编码与缓存验证头并禁止缓存：苹果 CN 原始
-// 响应不含逐分钟产品，其 Cache-Control/ETag 若原样透传，可能阻断客户端
-// 在逐分钟倒计时跨段时自动刷新。未改写时不调用，保持原样透传。
+// 改写响应体后移除旧正文长度、编码与缓存验证头：苹果 CN 原始响应不含
+// 逐分钟产品，其 Cache-Control/ETag 若原样透传，可能阻断客户端在逐分钟
+// 倒计时跨段时自动刷新。未改写时不调用，保持原样透传。v2 维持 no-store；
+// 国内 v3 正常注入成功给 private, max-age=180（≤苹果原厂 299s），客户端
+// 短时切换/刷新可复用缓存、少跨洋拉取；回落/异常仍走短 TTL 60 或 no-store。
 const UTF8_FATAL_DECODER = new TextDecoder("utf-8", { fatal: true });
 const REWRITE_DROP_HEADERS = new Set(["content-length", "content-encoding", "etag", "last-modified", "content-md5", "digest", "cache-control", "transfer-encoding", "expires", "age", "pragma"]);
 const toUint8ArrayView = buf => (buf instanceof Uint8Array ? buf : new Uint8Array(buf));
-function tightenCacheHeaders($response) {
+function tightenCacheHeaders($response, cacheControl = "no-store") {
     $response.headers = $response.headers ?? {};
     for (const key of Object.keys($response.headers)) if (REWRITE_DROP_HEADERS.has(key.toLowerCase())) delete $response.headers[key];
-    $response.headers["Cache-Control"] = "no-store";
+    $response.headers["Cache-Control"] = cacheControl;
+}
+
+// 国内 v3 正常完成（200 已由入口保证、非回落）专用：private 防边缘共享串数据。
+export function applyDomesticV3CacheHeaders($response) {
+    tightenCacheHeaders($response, "private, max-age=180");
 }
 
 // availability 合并后能力列表变化极慢：清理旧长度/编码/验证头后给 iOS
@@ -39,7 +46,7 @@ export function applyAvailabilityCacheHeaders($response) {
 
 // 彩云超时/失败/预算到期等回落苹果原厂数据时收短 TTL：HTTP 头压至 60 秒，
 // 避免 iOS NSURLCache 与 weatherd 按原厂长 expireTime 长时间不重新拉取；
-// 正常彩云注入成功路径仍走 tightenCacheHeaders 的 no-store，不受影响。
+// 正常彩云注入成功路径走 private, max-age=180，不受回落短 TTL 影响。
 // rewritten=true 表示响应体已重写（删旧长度/编码/验证头）；透传原体时只删
 // 缓存与验证头，保留 Content-Length/Content-Encoding 与原体一致。
 const FALLBACK_PASSTHROUGH_DROP_HEADERS = new Set(["cache-control", "expires", "etag", "last-modified", "age", "pragma"]);
@@ -319,7 +326,7 @@ export async function Response($request, $response) {
                                     if (truncateCurrentWeatherForMissingNextHourFallback(body, fallbackDataSets)) changed = true;
                                 }
                                 skipDefaultWrite = true;
-                                // 实际改写时序列化回写；回落分支改走短 TTL 头，纯注入成功仍 no-store。
+                                // 实际改写时序列化回写；回落分支改走短 TTL 头，纯注入成功 max-age=180。
                                 if (changed) {
                                     let text;
                                     try {
@@ -330,7 +337,7 @@ export async function Response($request, $response) {
                                         break;
                                     }
                                     if (fallbackDataSets.length > 0) applyAppleFallbackShortTtlHeaders($response, true);
-                                    else tightenCacheHeaders($response);
+                                    else applyDomesticV3CacheHeaders($response);
                                     delete $response.bodyBytes;
                                     $response.body = text;
                                 } else if (fallbackDataSets.length > 0) {
@@ -717,7 +724,7 @@ export async function Response($request, $response) {
                                         }
                                         rawBodyModified = true;
                                         if (fallbackDataSets.length > 0) applyAppleFallbackShortTtlHeaders($response, true);
-                                        else tightenCacheHeaders($response);
+                                        else applyDomesticV3CacheHeaders($response);
                                     } else if (fallbackDataSets.length > 0) {
                                         applyAppleFallbackShortTtlHeaders($response);
                                     }

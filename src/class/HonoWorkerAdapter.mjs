@@ -195,7 +195,10 @@ export default class HonoWorkerAdapter {
         const validBodyBytes = ($response.bodyBytes instanceof ArrayBuffer || ArrayBuffer.isView($response.bodyBytes)) && $response.bodyBytes.byteLength > 0 ? $response.bodyBytes : undefined;
         const body = isNullBodyStatus || c.req?.method === "HEAD" ? null : (validBodyBytes ?? $response.body ?? $response.bodyBytes ?? null);
         const acceptEncoding = c.req?.header?.("accept-encoding") || "";
-        if (body && typeof CompressionStream === "function" && acceptsGzip(acceptEncoding)) {
+        // 已有 Content-Encoding 不重复压缩：内部 body 经 fetch 解压后与旧编码头
+        // 可能不一致，cleanup 已剥离该头，此处仅跳过 gzip、原样写回 body。
+        const hasContentEncoding = Object.entries($response.headers ?? {}).some(([key, value]) => key.toLowerCase() === "content-encoding" && String(value ?? "").trim() !== "" && String(value).trim().toLowerCase() !== "identity");
+        if (status === 200 && body && !hasContentEncoding && typeof CompressionStream === "function" && acceptsGzip(acceptEncoding)) {
             const rawBytes =
                 body instanceof Uint8Array
                     ? body
@@ -213,6 +216,7 @@ export default class HonoWorkerAdapter {
                         respHeaders.set(key, value.toString());
                     }
                 }
+                respHeaders.delete("Content-Length");
                 respHeaders.set("Content-Encoding", "gzip");
                 const existingVary = respHeaders.get("Vary");
                 if (!existingVary) respHeaders.set("Vary", "Accept-Encoding");
@@ -236,6 +240,29 @@ export default class HonoWorkerAdapter {
         }
         c.status(status);
         return c.body(body);
+    }
+
+    /**
+     * 非 CN 原生流式直通响应补 gzip：CF 不自动压缩 flatbuffer MIME，
+     * 原厂约 62KB 明文裸传。仅 200、有 body、无 Content-Encoding 且
+     * 客户端接受 gzip 时压缩；已有编码原样透传，不重复压缩。
+     * @param {Response} response 上游原生响应 / Upstream native response.
+     * @param {string} acceptEncoding 客户端 Accept-Encoding / Client header.
+     * @param {string} method 请求方法 / Request method.
+     * @returns {Response} 可能已压缩的响应 / Possibly gzipped response.
+     */
+    static gzipPassthroughResponse(response, acceptEncoding = "", method = "GET") {
+        if (!response || response.status !== 200 || method === "HEAD" || !response.body) return response;
+        const existing = response.headers?.get?.("content-encoding");
+        if (existing && existing.trim().toLowerCase() !== "identity") return response;
+        if (typeof CompressionStream !== "function" || !acceptsGzip(acceptEncoding)) return response;
+        const headers = new Headers(response.headers);
+        headers.delete("Content-Length");
+        headers.set("Content-Encoding", "gzip");
+        const existingVary = headers.get("Vary");
+        if (!existingVary) headers.set("Vary", "Accept-Encoding");
+        else if (!/\baccept-encoding\b/i.test(existingVary)) headers.set("Vary", `${existingVary}, Accept-Encoding`);
+        return new Response(response.body.pipeThrough(new CompressionStream("gzip")), { status: response.status, statusText: response.statusText, headers, encodeBody: "manual" });
     }
 
     /**

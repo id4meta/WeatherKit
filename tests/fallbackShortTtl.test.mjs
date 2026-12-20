@@ -92,10 +92,10 @@ test("WK3 JSON partial fallback truncates only the fallback dataset, injected ke
     assert.ok(body.forecastDaily.metadata.expireTime <= before + 181);
 });
 
-test("WK3 JSON full injection success keeps no-store and no fallback header", async t => {
+test("WK3 JSON full injection success gets private max-age=180 and no fallback header", async t => {
     t.mock.method(ColorfulClouds.prototype, "CurrentWeather", async () => ({ metadata: { providerName: "彩云天气" }, temperature: 27, conditionCode: "CLEAR" }));
     const output = await Response(request("currentWeather"), jsonResponse());
-    assert.equal(output.headers["Cache-Control"], "no-store");
+    assert.equal(output.headers["Cache-Control"], "private, max-age=180");
     assert.equal(output.headers["X-WK-Fallback"], undefined);
 });
 

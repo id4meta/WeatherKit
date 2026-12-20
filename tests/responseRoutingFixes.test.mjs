@@ -215,7 +215,7 @@ test("P1-1 weatherChange and trendComparison are swept for attribution cleanup",
     assert.equal(patch.weatherChanges.metadata.attributionUrl, "https://developer.apple.com/weatherkit/data-source-attribution/");
     assert.equal(patch.historicalComparisons.metadata.providerLogo, undefined);
     assert.deepEqual([...output.body], [9]);
-    assert.equal(output.headers["Cache-Control"], "no-store");
+    assert.equal(output.headers["Cache-Control"], "private, max-age=180");
 });
 
 // restOfDayForecast 保持苹果原样（裁决：不注入全天统计）；苹果 hours 为空时直接用第三方 hours。

@@ -226,7 +226,7 @@ const app = new Hono()
                 } catch (error) {
                     console.warn("prefetch setup error:", sanitizeErrorMessage(error));
                 }
-                if (passthrough) return passthrough;
+                if (passthrough) return HonoWorkerAdapter.gzipPassthroughResponse(await passthrough, c.req.header("accept-encoding") || "", c.req.method);
                 $response = await (upstreamPromise ?? fetchUpstreamWithTimeout($request));
                 const { Response } = await (responseModulePromise ?? import("./process/Response.mjs"));
                 $response = await Response($request, $response);
