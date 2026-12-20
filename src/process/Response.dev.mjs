@@ -1597,7 +1597,7 @@ async function InjectWeatherAlerts(weatherAlerts, Settings, enviroments) {
  * @param {any} enviroments - 各数据源实例与定位信息
  * @returns {Promise<any>} 合并后的空气质量对象
  */
-async function InjectAirQuality(airQuality, Settings, Caches, enviroments) {
+export async function InjectAirQuality(airQuality, Settings, Caches, enviroments) {
     const originalAirQuality = airQuality;
     // Step1. 修复污染物单位（Apple 原始产品入口，CO 误标场景按 PR #107 幂等处理）
     // Step 1. Fix pollutant units.
@@ -1703,6 +1703,9 @@ async function InjectAirQuality(airQuality, Settings, Caches, enviroments) {
     const indexUnavailable = !injectedIndex?.metadata || injectedIndex.metadata.temporarilyUnavailable === true;
     const hasUsableIndex = Number.isFinite(airQuality.index) && airQuality.index >= 0 && typeof airQuality.scale === "string" && airQuality.scale !== "" && Number.isFinite(airQuality.categoryIndex) && airQuality.categoryIndex > 0;
     if (indexUnavailable && !hasUsableIndex) airQuality.metadata.temporarilyUnavailable = true;
+    // 原厂空壳（temporarilyUnavailable=true、污染物为空，偏远县域常见）注入成功后
+    // 必须清除不可用标记，否则调用方据此拒绝 patch、整包走回落短 TTL（叶城实测）。
+    else if ((needPollutants || indexInjected) && hasUsableIndex) airQuality.metadata.temporarilyUnavailable = false;
     if (Console.logLevel === "DEBUG" || Console.logLevel === "ALL") Console.debug(`airQuality: ${JSON.stringify(airQuality, null, 2)}`);
     return airQuality;
 }
