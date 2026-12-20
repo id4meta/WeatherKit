@@ -128,4 +128,4 @@ hostname = %APPEND% weatherkit.apple.com
 1. **Cloudflare Workers 阶段暂不接管 `weather-map2.apple.com` 地图瓦片**：降水雷达与未来降水图层要求 `KTX1 + ASTC 8x8` GPU 压缩纹理，Workers 边缘环境不适合做实时栅格切片与 ASTC 编码，该能力留待后续迁移 VPS 后实现。
 2. **地图与「重点」卡片斜纹无法消除**：预警覆盖区或缺少雷达底图区域在天气地图及「重点」右侧缩略图出现的斜纹属于客户端原生渲染/瓦片缺失表现，服务端注入无法去除。
 3. **不支持原生 APNs 后台气象推送**：本项目仅在客户端主动请求 WeatherKit 接口时进行实时数据注入，无法接入苹果官方 APNs 推送通道；系统级后台降雨提醒、极端天气弹窗仍完全依赖苹果原厂下发，无法由彩云数据主动触发。
-4. **部署安全与运行时依赖**：未启用 `PROXY_AUTH_SECRET` 时仅依赖路径前缀与 UA 校验，请勿公开部署域名；`caches.default`、`executionCtx.waitUntil` 与 `encodeBody: "manual"` 为 Cloudflare Workers 特性，迁移至 Node.js / Bun / VPS 需替换为内存/Redis 缓存与标准压缩；`wrangler.jsonc` 日志采样率为 `0.1` 以节省免费配额，排查时可临时调高。
+4. **部署安全与运行时依赖**：未启用 `PROXY_AUTH_SECRET` 时仅依赖路径前缀与 UA 校验，请勿公开部署域名；`caches.default`、`executionCtx.waitUntil` 与 `encodeBody: "manual"` 为 Cloudflare Workers 特性，迁移至 Node.js / Bun / VPS 需替换为内存/Redis 缓存与标准压缩；`wrangler.jsonc` 日志采样率为 `1` 全量采样便于排查。
