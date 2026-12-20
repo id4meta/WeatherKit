@@ -728,6 +728,23 @@ export async function Response($request, $response) {
                                     } else if (fallbackDataSets.length > 0) {
                                         applyAppleFallbackShortTtlHeaders($response);
                                     }
+                                    // slot#15 重点卡片：CN 且原厂 items 为空时，用已注入的彩云逐小时
+                                    // 聚合降水过程摘要注入；原厂非空透传，异常回退原字节不影响主响应。
+                                    if (patch.forecastHourly?.hours?.length && rawBodyModified) {
+                                        try {
+                                            const { aggregateHighlights, injectHighlights } = await import("../class/Highlights.mjs");
+                                            const items = aggregateHighlights(patch.forecastHourly.hours, {
+                                                timeZone: url.searchParams.get("timezone") || "Asia/Shanghai",
+                                            });
+                                            if (items.length > 0) {
+                                                const bytes = rawBody instanceof Uint8Array ? rawBody : new Uint8Array(rawBody);
+                                                const injected = injectHighlights(bytes, items);
+                                                if (injected !== bytes) rawBody = injected;
+                                            }
+                                        } catch (error) {
+                                            Console.warn("WeatherKit.api.v3.weather", `highlights skipped: ${error?.name ?? "Error"}`);
+                                        }
+                                    }
                                     break;
                                 }
                             }
