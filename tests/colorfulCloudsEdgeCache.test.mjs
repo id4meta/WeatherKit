@@ -675,7 +675,7 @@ test("CurrentAirQuality returns the temporarilyUnavailable fallback when the usa
     const originalFetch = globalThis.fetch;
     const originalCaches = globalThis.caches;
     const body = realtimeResponse(20);
-    body.result.realtime.air_quality = { description: { usa: "", chn: "" }, aqi: { usa: 60, chn: 50 }, obs_time: 1795415760 };
+    body.result.realtime.air_quality = { description: { usa: "", chn: "" }, aqi: { usa: 0, chn: 0 }, pm25: -1, obs_time: 1795415760 };
     globalThis.fetch = async () => new Response(JSON.stringify(body));
     globalThis.caches = undefined;
     try {

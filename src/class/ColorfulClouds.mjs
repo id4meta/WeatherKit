@@ -1727,22 +1727,32 @@ export default class ColorfulClouds {
             return failedAirQuality;
         }
 
-        // 彩云在不支持位置时 usa 描述为空字符串；air_quality 缺失时同样视为不可用。
+        // 彩云在不支持位置时 usa 描述为空字符串；但偏远县域 realtime 仍可能带
+        // 有效 aqi.chn / pm25，此时复用同一份已拉取数据走 CN 口径，不额外请求。
+        // aqi.chn 须 > 0（0 与昨日接口同为不支持哨兵），pm25 须 > 0（-1 为缺失哨兵），
+        // 两者皆无效才判定不支持，绝不编造 0 值。
         const airQualityData = realtime.result?.realtime?.air_quality;
-        if (!airQualityData || airQualityData.description?.usa === "") {
-            Console.error("CurrentAirQuality", `不支持的位置`);
+        const chnIndex = finiteOrUndefined(airQualityData?.aqi?.chn);
+        const pm25Amount = finiteOrUndefined(airQualityData?.pm25);
+        const hasReusableCn = (Number.isFinite(chnIndex) && chnIndex > 0) || (Number.isFinite(pm25Amount) && pm25Amount > 0);
+        const usaUnsupported = airQualityData?.description?.usa === "";
+        if (!airQualityData || (usaUnsupported && !hasReusableCn)) {
+            Console.error("CurrentAirQuality", `不支持的位置（realtime 无有效 aqi.chn/pm25，保持原厂状态）`);
             return failedAirQuality;
         }
+        const reuseCn = usaUnsupported && hasReusableCn;
+        if (reuseCn) Console.warn("CurrentAirQuality", `usa 描述为空，复用 realtime aqi.chn/pm25 走 CN 口径`);
+        const effectiveUseUsa = useUsa && !reuseCn;
 
         // 构建与算法无关的基础空气质量结构。
         const particularAirQuality = {
             metadata: this.#Metadata(airQualityData.obs_time, realtime.location, false, 60 * 60, this.#CacheAgeSec("realtime")),
-            pollutants: this.#CreatePollutants(airQualityData, useUsa ? undefined : "HJ6332012"),
+            pollutants: this.#CreatePollutants(airQualityData, effectiveUseUsa ? undefined : "HJ6332012"),
             previousDayComparison: AirQuality.Config.CompareCategoryIndexes.UNKNOWN,
         };
 
         // US 口径：直接使用 usa AQI，并按 EPA_NowCast 分类。
-        if (useUsa) {
+        if (effectiveUseUsa) {
             const scale = AirQuality.Config.Scales.EPA_NowCast;
             const index = airQualityData.aqi?.usa;
             const categoryIndex = AirQuality.CategoryIndex(index, scale.categories);
@@ -1760,8 +1770,19 @@ export default class ColorfulClouds {
             return airQuality;
         } else {
             // CN 口径：使用 chn AQI，并基于分污染物 IAQI 判定主污染物。
+            // chn 无效（缺失/0 哨兵）但 pm25 有效时，用现成 HJ633 算法由污染物推算，
+            // 数据仍来自同一份 realtime，不编造数值。
             const scale = AirQuality.Config.Scales.HJ6332012;
-            const index = airQualityData.aqi?.chn;
+            let index = chnIndex;
+            let computedPrimaryPollutant;
+            if (!(Number.isFinite(index) && index > 0) && Number.isFinite(pm25Amount) && pm25Amount > 0) {
+                const computed = AirQuality.Pollutants2AQI(particularAirQuality, undefined, { algorithm: "WAQI_InstantCast_CN", forcePrimaryPollutant });
+                if (Number.isFinite(computed?.index) && computed.index > 0) {
+                    index = computed.index;
+                    computedPrimaryPollutant = computed.primaryPollutant;
+                    Console.warn("CurrentAirQuality", `aqi.chn 无效，由 realtime pm25 推算 CN AQI`);
+                }
+            }
             const categoryIndex = AirQuality.CategoryIndex(index, scale.categories);
 
             const primaryPollutant = AirQuality.PrimaryPollutant(particularAirQuality.pollutants, scale.categories);
@@ -1776,10 +1797,10 @@ export default class ColorfulClouds {
                 categoryIndex,
                 index: finiteOrUndefined(index),
                 isSignificant: categoryIndex >= scale.categories.significantIndex,
-                primaryPollutant: isNotAvailable ? "NOT_AVAILABLE" : primaryPollutant.pollutantType,
+                primaryPollutant: isNotAvailable ? "NOT_AVAILABLE" : primaryPollutant.pollutantType !== "NOT_AVAILABLE" ? primaryPollutant.pollutantType : (computedPrimaryPollutant ?? "NOT_AVAILABLE"),
                 scale: AirQuality.ToWeatherKitScale(scale.weatherKitScale),
             };
-            if (!(Number.isFinite(airQuality.index) && airQuality.index >= 0 && categoryIndex > 0)) airQuality.metadata = { ...airQuality.metadata, temporarilyUnavailable: true };
+            if (!(Number.isFinite(airQuality.index) && airQuality.index > 0 && categoryIndex > 0)) airQuality.metadata = { ...airQuality.metadata, temporarilyUnavailable: true };
             Console.info("✅ CurrentAirQuality");
             return airQuality;
         }
