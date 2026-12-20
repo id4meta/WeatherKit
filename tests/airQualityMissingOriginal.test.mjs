@@ -59,3 +59,36 @@ test("original empty shell temporarilyUnavailable cleared after injection (Yeche
     assert.equal(result.metadata.temporarilyUnavailable, false);
     assert.ok(result.pollutants.length > 0);
 });
+
+test("empty shell metadata not reused, injected metadata preferred", async () => {
+    const shell = { metadata: { providerName: "Apple", temporarilyUnavailable: true, shellOnly: true, expireTime: "2000-01-01T00:00:00Z" }, pollutants: [] };
+    const result = await run(shell);
+    assert.equal(result.metadata.shellOnly, undefined);
+    assert.notEqual(result.metadata.expireTime, "2000-01-01T00:00:00Z");
+    assert.notEqual(result.metadata.providerName, "Apple");
+    assert.match(result.metadata.attributionUrl, /apple\.com/);
+    assert.equal(result.metadata.temporarilyUnavailable, false);
+});
+
+test("InjectPollutants passes explicit useUsa by index provider", async () => {
+    for (const [provider, expected] of [["ColorfulCloudsCN", false], ["ColorfulCloudsUS", true]]) {
+        const calls = [];
+        const settings = structuredClone(Settings);
+        settings.AirQuality.Current.Index.Provider = provider;
+        const mock = {
+            CurrentAirQuality: async (...args) => {
+                calls.push(args);
+                return {
+                    metadata: { providerName: "彩云天气" },
+                    index: 50, categoryIndex: 1, scale: "HJ6332012",
+                    pollutants: [{ pollutantType: "PM2_5", amount: 35, unit: "µg/m³" }],
+                };
+            },
+        };
+        const shell = { metadata: { providerName: "Apple", temporarilyUnavailable: true }, pollutants: [], previousDayComparison: 1 };
+        mock.YesterdayAirQuality = async () => ({ metadata: { providerName: "彩云天气" }, categoryIndex: 1 });
+        await InjectAirQuality(shell, settings, {}, { colorfulClouds: mock, qWeather: {} });
+        assert.ok(calls.length >= 1);
+        assert.equal(calls[0][0], expected, `${provider} first CurrentAirQuality useUsa`);
+    }
+});

@@ -1684,11 +1684,18 @@ export async function InjectAirQuality(airQuality, Settings, Caches, enviroments
         delete injectedIndexSpread.primaryPollutant;
         delete injectedIndexSpread.isSignificant;
     }
+    // 原厂空壳 metadata（temporarilyUnavailable=true）不沿用：优先有效注入 metadata，
+    // 避免空壳的 expireTime/标记残留；providerName/attributionUrl 随后统一覆盖。
+    const originalUnavailable = airQuality?.metadata?.temporarilyUnavailable === true;
+    const validInjectedMetadata =
+        (injectedIndex?.metadata && injectedIndex.metadata.temporarilyUnavailable !== true ? injectedIndex.metadata : undefined)
+        ?? (injectedPollutants?.metadata && injectedPollutants.metadata.temporarilyUnavailable !== true ? injectedPollutants.metadata : undefined);
+    const baseMetadata = originalUnavailable ? (validInjectedMetadata ?? airQuality.metadata) : (airQuality?.metadata ?? injectedPollutants?.metadata);
     airQuality = {
         ...airQuality,
         ...injectedIndexSpread,
         metadata: {
-            ...(airQuality?.metadata ? airQuality.metadata : injectedPollutants?.metadata),
+            ...baseMetadata,
             providerName,
             // 不下发任何第三方图标或第三方官网归属链接：归属链接统一为苹果官方地址
             attributionUrl: APPLE_ATTRIBUTION_URL,
@@ -1721,7 +1728,9 @@ async function InjectPollutants(Settings, enviroments) {
         }
         case "ColorfulClouds":
         default: {
-            const currentAirQuality = await enviroments.colorfulClouds.CurrentAirQuality();
+            // 显式按指数供应商传 useUsa，避免 CN 配置下默认美标校验误判不可用
+            const useUsa = Settings?.AirQuality?.Current?.Index?.Provider === "ColorfulCloudsUS";
+            const currentAirQuality = await enviroments.colorfulClouds.CurrentAirQuality(useUsa);
             Console.info("✅ InjectPollutants");
             return currentAirQuality;
         }
