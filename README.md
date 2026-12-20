@@ -125,23 +125,7 @@ hostname = %APPEND% weatherkit.apple.com
 
 ## 已知局限
 
-1. **Cloudflare Workers 阶段暂不接管 `weather-map2.apple.com` 地图瓦片**：降水雷达与未来降水图层要求 `KTX1 + ASTC 8x8` GPU 压缩纹理，Workers 边缘环境不适合做实时栅格切片与 ASTC 编码，该能力留待后续迁移 VPS 后实现（见下节待办）。
+1. **Cloudflare Workers 阶段暂不接管 `weather-map2.apple.com` 地图瓦片**：降水雷达与未来降水图层要求 `KTX1 + ASTC 8x8` GPU 压缩纹理，Workers 边缘环境不适合做实时栅格切片与 ASTC 编码，该能力留待后续迁移 VPS 后实现。
 2. **地图与「重点」卡片斜纹无法消除**：预警覆盖区或缺少雷达底图区域在天气地图及「重点」右侧缩略图出现的斜纹属于客户端原生渲染/瓦片缺失表现，服务端注入无法去除。
 3. **不支持原生 APNs 后台气象推送**：本项目仅在客户端主动请求 WeatherKit 接口时进行实时数据注入，无法接入苹果官方 APNs 推送通道；系统级后台降雨提醒、极端天气弹窗仍完全依赖苹果原厂下发，无法由彩云数据主动触发。
 4. **部署安全与运行时依赖**：未启用 `PROXY_AUTH_SECRET` 时仅依赖路径前缀与 UA 校验，请勿公开部署域名；`caches.default`、`executionCtx.waitUntil` 与 `encodeBody: "manual"` 为 Cloudflare Workers 特性，迁移至 Node.js / Bun / VPS 需替换为内存/Redis 缓存与标准压缩；`wrangler.jsonc` 日志采样率为 `0.1` 以节省免费配额，排查时可临时调高。
-
-## 后续待办（VPS 阶段）：`weather-map2` 国内瓦片图层
-
-已验证协议规格（`weather-map2.apple.com/v1/mapOverlay/*`）：
-
-- 明文标准 Slippy Map 参数（`x/y/z/scale` + `frameTime` / `colorFormat=agr`），无路径签名（鉴权走 `Authorization` 头）。
-- 全部 5 类图层均为 `512×512` 标量数据图，响应头携带 `X-WeatherMap-Min-Value` / `X-WeatherMap-Max-Value`，由 iOS 客户端本地 Metal Shader 实时着色。
-- `precipitationRadarMap`（实时雷达）与 `precipitationForecastByFrameTime`（未来降水）：`image/ktx`，KTX1 容器 `512×512`，`glInternalFormat = 0x93b7`（`COMPRESSED_RGBA_ASTC_8x8_KHR`），单瓦片固定 `65,604 B`。
-- `wind`（风力）与 `airQuality`（空气质量）：`image/png`，`512×512` 16-bit 灰度图（`color_type=0`）。
-- `temperature`（温度）：`image/png`，`512×512` 8-bit 灰度图（`color_type=0`）。
-
-分阶段待办：
-
-- [ ] **Phase 1（开关与时间轴确认）**：核实国内坐标下 `frameTime` 时间轴清单的来源，确认仅接管 `weather-map2.apple.com`（替代原厂 `204`）即可驱动客户端渲染，无需额外客户端补丁。
-- [ ] **Phase 2（灰度 PNG 链路验证）**：在 VPS 侧先以 `temperature`（8-bit 灰度 PNG）或 `airQuality`（16-bit 灰度 PNG）打通重写、数值映射头（`X-WeatherMap-Min/Max-Value`）与客户端着色验证。
-- [ ] **Phase 3（核心降水雷达与未来降水）**：接入国内雷达栅格数据源，在 VPS 完成 Web Mercator `512×512` 切片，使用 `astcenc`（或轻量 ASTC 8×8 编码器）封装为标准 KTX1（`0x93b7`）并配合本地缓存返回。
