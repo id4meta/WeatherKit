@@ -181,3 +181,10 @@ test("仅概率触发：value=0/缺失/NaN 时 f32 全有限且有最小正值�
         for (const v of allDetailsF32(out)) assert.ok(Number.isFinite(v) && !Number.isNaN(v), `f32=${v}`);
     }
 });
+
+test("起止同一天省略结束时间重复日前缀", () => {
+    const tomorrow = aggregateHighlights([hour(27, 1, 80)], { nowSec: NOW });
+    assert.equal(tomorrow[0].summary, "预计 明天21:00 至 22:00 有降雨。");
+    const weekday = aggregateHighlights([hour(47, 1, 80)], { nowSec: NOW });
+    assert.match(weekday[0].summary, /^预计 周.17:00 至 18:00 有降雨。$/);
+});

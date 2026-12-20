@@ -8,10 +8,10 @@ const fixedModules = ["iRingo.WeatherKit.Rewrite.lpx", "iRingo.WeatherKit.Rewrit
 const rewriteTemplates = ["loon.rewrite.handlebars", "surge.rewrite.handlebars", "shadowrocket.rewrite.handlebars", "stash.rewrite.handlebars"];
 const qWeatherPageIdentifierPattern = "[^&#]*-[0-9]{9}";
 const qWeatherCoordinatePattern = String.raw`-?[0-9]+(?:\.[0-9]+)?,-?[0-9]+(?:\.[0-9]+)?`;
-const weatherAlertsPagePattern = String.raw`^https?:\/\/weatherkit\.apple\.com\/api\/v1\/weatherAlerts\?([^#]*&ids=${qWeatherPageIdentifierPattern}(?:&[^#]*)?)$`;
-const weatherAlertsCoordinatePattern = String.raw`^https?:\/\/weatherkit\.apple\.com\/api\/v1\/weatherAlerts\?([^#]*&ids=${qWeatherCoordinatePattern}(?:&[^#]*)?)$`;
-const weatherAlertsPageHandlerPattern = String.raw`^https?:\/\/weatherkit\.apple\.com\/api\/v1\/weatherAlerts\?[^#]*&ids=${qWeatherPageIdentifierPattern}(?:&|$)`;
-const weatherAlertsCoordinateHandlerPattern = String.raw`^https?:\/\/weatherkit\.apple\.com\/api\/v1\/weatherAlerts\?[^#]*&ids=${qWeatherCoordinatePattern}(?:&|$)`;
+const weatherAlertsPagePattern = String.raw`^https?:\/\/weatherkit\.apple\.com\/api\/v1\/weatherAlerts\?((?:[^#]*&)?ids=${qWeatherPageIdentifierPattern}(?:&[^#]*)?)$`;
+const weatherAlertsCoordinatePattern = String.raw`^https?:\/\/weatherkit\.apple\.com\/api\/v1\/weatherAlerts\?((?:[^#]*&)?ids=${qWeatherCoordinatePattern}(?:&[^#]*)?)$`;
+const weatherAlertsPageHandlerPattern = String.raw`^https?:\/\/weatherkit\.apple\.com\/api\/v1\/weatherAlerts\?(?:[^#]*&)?ids=${qWeatherPageIdentifierPattern}(?:&|$)`;
+const weatherAlertsCoordinateHandlerPattern = String.raw`^https?:\/\/weatherkit\.apple\.com\/api\/v1\/weatherAlerts\?(?:[^#]*&)?ids=${qWeatherCoordinatePattern}(?:&|$)`;
 const mergedWeatherAlertsIdentifierPattern = `(?:${qWeatherPageIdentifierPattern}|${qWeatherCoordinatePattern})`;
 const weatherAlertsRewriteComment = "# 🌤 WeatherKit.api.v1.weatherAlerts.response";
 const unsafeOpenEndedQuantifier = "{6" + ",}";
@@ -63,8 +63,8 @@ test("WeatherAlerts hooks accept QWeather location and API coordinate ids after 
     assert.match("https://weatherkit.apple.com/api/v1/weatherAlerts?timezone=Asia%2FShanghai&ids=32.115,118.814&country=CN", coordinateHandlerRegex);
     assert.doesNotMatch("https://weatherkit.apple.com/api/v1/weatherAlerts?lang=zh-CN&ids=32.115,118.814", pageRegex);
     for (const regex of [pageRegex, coordinateRegex]) {
-        assert.doesNotMatch("https://weatherkit.apple.com/api/v1/weatherAlerts?ids=jianye-101190110", regex);
-        assert.doesNotMatch("https://weatherkit.apple.com/api/v1/weatherAlerts?ids=32.115,118.814", regex);
+        assert.match("https://weatherkit.apple.com/api/v1/weatherAlerts?ids=jianye-101190110", pageRegex);
+        assert.match("https://weatherkit.apple.com/api/v1/weatherAlerts?ids=32.115,118.814", coordinateRegex);
         assert.doesNotMatch("https://weatherkit.apple.com/api/v1/weatherAlerts?lang=zh-CN&ids=jianye-10119011", regex);
         assert.doesNotMatch("https://weatherkit.apple.com/api/v1/weatherAlerts?lang=zh-CN&ids=jianye-1011901100", regex);
         assert.doesNotMatch("https://weatherkit.apple.com/api/v1/weatherAlerts?lang=zh-CN&ids=35889ee6-fa82-5f9f-8e49-fad78c4f383a", regex);

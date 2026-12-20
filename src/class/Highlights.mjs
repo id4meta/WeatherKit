@@ -219,15 +219,30 @@ const TYPE_TEXT = {
     7: { title: "附近有雨夹雪", verb: "雨夹雪" },
 };
 
-function formatHour(sec, timeZone, nowSec) {
-    const fmt = new Intl.DateTimeFormat("zh-CN", { timeZone, hour: "2-digit", hour12: false, weekday: "short", day: "numeric" });
-    const parts = Object.fromEntries(fmt.formatToParts(new Date(sec * 1000)).map(p => [p.type, p.value]));
-    const nowParts = Object.fromEntries(fmt.formatToParts(new Date(nowSec * 1000)).map(p => [p.type, p.value]));
+const hourFormatters = new Map();
+function hourFormatter(timeZone) {
+    let fmt = hourFormatters.get(timeZone);
+    if (!fmt) {
+        fmt = new Intl.DateTimeFormat("zh-CN", { timeZone, hour: "2-digit", hour12: false, weekday: "short", day: "numeric", month: "numeric", year: "numeric" });
+        hourFormatters.set(timeZone, fmt);
+    }
+    return fmt;
+}
+function hourParts(sec, timeZone) {
+    return Object.fromEntries(hourFormatter(timeZone).formatToParts(new Date(sec * 1000)).map(p => [p.type, p.value]));
+}
+const dayKey = parts => `${parts.year}-${parts.month}-${parts.day}`;
+function formatHour(sec, timeZone, nowSec, { omitDayPrefix = false } = {}) {
+    const parts = hourParts(sec, timeZone);
     const hh = `${String(parts.hour).padStart(2, "0")}:00`;
-    if (parts.day === nowParts.day) return hh;
-    const tomorrowParts = Object.fromEntries(fmt.formatToParts(new Date((nowSec + 86400) * 1000)).map(p => [p.type, p.value]));
-    if (parts.day === tomorrowParts.day) return `明天${hh}`;
+    if (omitDayPrefix) return hh;
+    if (dayKey(parts) === dayKey(hourParts(nowSec, timeZone))) return hh;
+    if (dayKey(parts) === dayKey(hourParts(nowSec + 86400, timeZone))) return `明天${hh}`;
     return `${parts.weekday}${hh}`;
+}
+function formatRange(start, end, timeZone, nowSec) {
+    const sameDay = dayKey(hourParts(start, timeZone)) === dayKey(hourParts(end, timeZone));
+    return `${formatHour(start, timeZone, nowSec)} 至 ${formatHour(end, timeZone, nowSec, { omitDayPrefix: sameDay })}`;
 }
 
 export function aggregateHighlights(hours, { nowSec = Math.floor(Date.now() / 1000), timeZone = "Asia/Shanghai" } = {}) {
@@ -266,8 +281,8 @@ export function aggregateHighlights(hours, { nowSec = Math.floor(Date.now() / 10
         const summary = probability >= 50
             ? ongoing
                 ? `预计${verb}持续至 ${formatHour(end, timeZone, nowSec)}。`
-                : `预计 ${formatHour(start, timeZone, nowSec)} 至 ${formatHour(end, timeZone, nowSec)} 有${verb}。`
-            : `${formatHour(start, timeZone, nowSec)} 至 ${formatHour(end, timeZone, nowSec)} 可能有${verb}。`;
+                : `预计 ${formatRange(start, end, timeZone, nowSec)} 有${verb}。`
+            : `${formatRange(start, end, timeZone, nowSec)} 可能有${verb}。`;
         const meanIntensity = safeF32(Math.max(0.01, Math.pow(meanRate, 0.35)), 0.01);
         const maxIntensity = safeF32(Math.max(meanIntensity, Math.pow(maxRate, 0.35)), meanIntensity);
         return {

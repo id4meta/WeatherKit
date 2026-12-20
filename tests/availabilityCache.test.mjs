@@ -229,12 +229,12 @@ test("Hono availability route caches merged response and skips second upstream f
 });
 
 test("real iOS two-segment availability path parses and keys without locale", () => {
-    const withCountry = new URL("https://weatherkit.apple.com/api/v1/availability/27.259/111.729?country=CN");
+    const withCountry = new URL("https://weatherkit.apple.com/api/v1/availability/39.904/116.407?country=CN");
     const parsed = parseWeatherKitURL(withCountry);
     assert.equal(parsed.version, "v1");
     assert.equal(parsed.language, undefined);
-    assert.equal(parsed.latitude, 27.259);
-    assert.equal(parsed.longitude, 111.729);
+    assert.equal(parsed.latitude, 39.904);
+    assert.equal(parsed.longitude, 116.407);
     assert.equal(parsed.country, "CN");
     assert.ok(availabilityCacheKey(withCountry, parsed), "two-segment path must produce a cache key");
 
@@ -254,15 +254,15 @@ test("real iOS two-segment availability path parses and keys without locale", ()
     assert.notEqual(availabilityCacheKey(noCountry, parsedNoCountry, "HK"), keyNoCountry);
 
     // 三段式旧格式仍工作，且与两段式语言段不同不串键。
-    const legacy = new URL("https://weatherkit.apple.com/api/v1/availability/zh-Hans-CN/27.259/111.729?country=CN");
+    const legacy = new URL("https://weatherkit.apple.com/api/v1/availability/zh-Hans-CN/39.904/116.407?country=CN");
     assert.ok(availabilityCacheKey(legacy, parseWeatherKitURL(legacy)));
     assert.notEqual(availabilityCacheKey(legacy, parseWeatherKitURL(legacy)), availabilityCacheKey(withCountry, parsed));
 
     // 非法坐标仍不写入参数、键为 null；weather 两段式不误匹配。
-    const invalid = new URL("https://weatherkit.apple.com/api/v1/availability/999/111.729?country=CN");
+    const invalid = new URL("https://weatherkit.apple.com/api/v1/availability/999/116.407?country=CN");
     assert.equal(parseWeatherKitURL(invalid).latitude, undefined);
     assert.equal(availabilityCacheKey(invalid, parseWeatherKitURL(invalid), "CN"), null);
-    assert.equal(parseWeatherKitURL(new URL("https://weatherkit.apple.com/api/v1/weather/27.259/111.729")).version, undefined);
+    assert.equal(parseWeatherKitURL(new URL("https://weatherkit.apple.com/api/v1/weather/39.904/116.407")).version, undefined);
 });
 
 test("availability cache key prefers resolvedCountry over explicit country=CN", () => {
@@ -304,7 +304,7 @@ test("Hono two-segment availability route hits L1 then L2 without refetching", a
     try {
         const init = { headers: { "User-Agent": "Weather/1.0", Authorization: "Bearer test" } };
         for (const url of [
-            "https://weatherkit.test/api/v1/availability/27.259/111.729?country=CN",
+            "https://weatherkit.test/api/v1/availability/39.904/116.407?country=CN",
             "https://weatherkit.test/api/v1/availability/23.130/113.264?",
         ]) {
             const before = fetchCalls;
