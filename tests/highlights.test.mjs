@@ -131,3 +131,53 @@ test("畸形字节抛错供调用方回退原厂", () => {
     const items = aggregateHighlights([hour(1, 1, 80)], { nowSec: NOW });
     assert.throws(() => injectHighlights(new Uint8Array([1, 2, 3]), items));
 });
+
+function allDetailsF32(bytes) {
+    const { details } = parseFirstItem(bytes);
+    const values = [];
+    for (const s of [3, 4]) {
+        const range = indirect(bytes, slot(bytes, details, s));
+        for (let i = 0; i < 3; i++) {
+            const p = slot(bytes, range, i);
+            if (p) values.push(f32At(bytes, p));
+        }
+    }
+    for (const s of [5, 6, 7, 8]) values.push(f32At(bytes, slot(bytes, details, s)));
+    return values;
+}
+
+test("真实结构：adapt 后 precipitationAmount 对象形状不产生 NaN 且 4 字节对齐", () => {
+    // 调用点在 adaptWK3PrecipitationAmount 之后，实际为 {expected,minimum,maximum}
+    const adapted = (offsetH, amount, chance) => ({
+        forecastStart: NOW + offsetH * 3600,
+        precipitationAmount: { expected: amount, minimum: amount, maximum: amount },
+        precipitationChance: chance, conditionCode: ["RAIN"], temperature: 10,
+    });
+    const items = aggregateHighlights([adapted(1, 2, 80), adapted(2, 4, 90)], { nowSec: NOW });
+    assert.equal(items[0].totalLiq, 6);
+    assert.equal(items[0].meanRate, 3);
+    assert.equal(items[0].maxRate, 4);
+    const out = injectHighlights(fixture(), items);
+    assert.equal(out.length % 4, 0);
+    const values = allDetailsF32(out);
+    assert.ok(values.length >= 7);
+    for (const v of values) assert.ok(Number.isFinite(v) && !Number.isNaN(v) && v >= 0, `f32=${v}`);
+});
+
+test("仅概率触发：value=0/缺失/NaN 时 f32 全有限且有最小正值下限", () => {
+    const cases = [
+        [hour(1, 0, 60), hour(2, 0, 70)],
+        [{ forecastStart: NOW + 3600, precipitationChance: 60, conditionCode: "RAIN", temperature: 10 }],
+        [hour(1, Number.NaN, 60), hour(2, { expected: Number.NaN }, 60)],
+        [hour(1, 0, 40, "SNOW", -2)], // 降雪空量：snow range 亦须有限
+    ];
+    for (const hours of cases) {
+        const items = aggregateHighlights(hours, { nowSec: NOW });
+        assert.equal(items.length, 1);
+        assert.ok(items[0].meanRate >= 0.05 && items[0].maxRate >= 0.05);
+        assert.ok(items[0].maxIntensity >= items[0].meanIntensity && items[0].meanIntensity > 0);
+        const out = injectHighlights(fixture(), items);
+        assert.equal(out.length % 4, 0, `len=${out.length}`);
+        for (const v of allDetailsF32(out)) assert.ok(Number.isFinite(v) && !Number.isNaN(v), `f32=${v}`);
+    }
+});

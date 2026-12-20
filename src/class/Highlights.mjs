@@ -9,6 +9,25 @@
 
 const alignUp = (n, a) => Math.ceil(n / a) * a;
 
+// f32 护栏：非有限/负值一律兜底，严禁 NaN/Infinity 落入二进制
+// （真机抓包 007848：10 个 f32 全 NaN 致客户端静默丢弃卡片）。
+export const safeF32 = (v, fallback = 0) =>
+    Number.isFinite(v) && v >= 0 ? v : (Number.isFinite(fallback) && fallback >= 0 ? fallback : 0);
+
+// 逐小时降水量提取：彩云转换后为 number，但调用点在
+// adaptWK3PrecipitationAmount 之后，实际形状为 {expected,minimum,maximum}
+// 对象——直接 Math.max(0, 对象) 得 NaN，即本次 NaN 根因。兼容两种形状。
+export function precipitationAmountOf(hour) {
+    const a = hour?.precipitationAmount;
+    if (typeof a === "number") return safeF32(a);
+    if (a && typeof a === "object") return safeF32(a.expected ?? a.value ?? a.maximum ?? a.minimum);
+    return 0;
+}
+const chanceOf = hour => {
+    const c = hour?.precipitationChance;
+    return Number.isFinite(c) ? Math.min(100, Math.max(0, c)) : 0;
+};
+
 class Arena {
     constructor(baseLength) {
         this.base = alignUp(baseLength, 8);
@@ -33,10 +52,11 @@ class Arena {
     u16(abs, v) { this.view().setUint16(this.rel(abs), v, true); }
     i32(abs, v) { this.view().setInt32(this.rel(abs), v, true); }
     u32(abs, v) { this.view().setUint32(this.rel(abs), v >>> 0, true); }
-    f32(abs, v) { this.view().setFloat32(this.rel(abs), v, true); }
+    f32(abs, v) { this.view().setFloat32(this.rel(abs), safeF32(v), true); }
     bytes(abs, data) { this.buf.set(data, this.rel(abs)); }
     finish(original) {
-        const out = new Uint8Array(this.base + this.len);
+        // 最终长度 4 字节向上对齐补零（抓包 92034 mod4=2 未对齐）。
+        const out = new Uint8Array(alignUp(this.base + this.len, 4));
         out.set(original);
         out.set(this.buf.subarray(0, this.len), this.base);
         return out;
@@ -95,24 +115,25 @@ function buildU8Vector(arena, values) {
 
 function buildAmountRange(arena, value) {
     if (value === null || value === undefined) return buildTable(arena, []);
+    const v = safeF32(value);
     return buildTable(arena, [
-        { type: "f32", value },
-        { type: "f32", value },
-        { type: "f32", value },
+        { type: "f32", value: v },
+        { type: "f32", value: v },
+        { type: "f32", value: v },
     ]);
 }
 
 function buildDetails(arena, item) {
     return buildTable(arena, [
         { type: "offset", build: a => buildU8Vector(a, [item.typeCode]) },
-        { type: "u8", value: item.probability },
+        { type: "u8", value: Math.round(chanceOf({ precipitationChance: item.probability })) },
         { type: "offset", build: a => buildU8Vector(a, [1]) },
         { type: "offset", build: a => buildAmountRange(a, item.totalLiq) },
         { type: "offset", build: a => buildAmountRange(a, item.totalSnow) },
-        { type: "f32", value: item.meanRate },
-        { type: "f32", value: item.maxRate },
-        { type: "f32", value: item.meanIntensity },
-        { type: "f32", value: item.maxIntensity },
+        { type: "f32", value: safeF32(item.meanRate, 0.05) },
+        { type: "f32", value: safeF32(item.maxRate, 0.05) },
+        { type: "f32", value: safeF32(item.meanIntensity, 0.01) },
+        { type: "f32", value: safeF32(item.maxIntensity, 0.01) },
     ]);
 }
 
@@ -189,7 +210,7 @@ function typeOf(hour) {
     const code = Array.isArray(hour.conditionCode) ? hour.conditionCode[0] : hour.conditionCode;
     if (SLEET_CODES.has(code)) return 7;
     if (SNOW_CODES.has(code)) return 3;
-    if (Number.isFinite(hour.temperature) && hour.temperature <= 0 && (hour.precipitationAmount ?? 0) > 0) return 3;
+    if (Number.isFinite(hour.temperature) && hour.temperature <= 0 && precipitationAmountOf(hour) > 0) return 3;
     return 2;
 }
 const TYPE_TEXT = {
@@ -214,7 +235,7 @@ export function aggregateHighlights(hours, { nowSec = Math.floor(Date.now() / 10
     const window = hours
         .filter(h => Number.isFinite(h?.forecastStart) && h.forecastStart + 3600 > nowSec && h.forecastStart < nowSec + 48 * 3600)
         .sort((a, b) => a.forecastStart - b.forecastStart);
-    const wet = h => (h.precipitationChance ?? 0) >= 30 || (h.precipitationAmount ?? 0) >= 0.08;
+    const wet = h => chanceOf(h) >= 30 || precipitationAmountOf(h) >= 0.08;
     const segments = [];
     let current = null;
     for (const hour of window) {
@@ -231,12 +252,15 @@ export function aggregateHighlights(hours, { nowSec = Math.floor(Date.now() / 10
         const start = segment[0].forecastStart;
         const end = segment[segment.length - 1].forecastStart + 3600;
         const hoursCount = Math.max(1, Math.round((end - start) / 3600));
-        const amounts = segment.map(h => Math.max(0, h.precipitationAmount ?? 0));
-        const totalLiq = amounts.reduce((a, b) => a + b, 0);
-        const maxRate = Math.max(...amounts, 0);
-        const meanRate = totalLiq / hoursCount;
-        const probability = Math.min(100, Math.max(...segment.map(h => h.precipitationChance ?? 0), 0));
-        const typeCode = typeOf(segment.find(h => (h.precipitationAmount ?? 0) > 0) ?? segment[0]);
+        const amounts = segment.map(precipitationAmountOf);
+        const rawTotal = amounts.reduce((a, b) => a + b, 0);
+        // 仅靠概率触发、降水量为 0/缺失时给最小正值下限 0.05mm/h，
+        // total/mean/max 保持一致，严禁 0 强度或 NaN。
+        const totalLiq = safeF32(rawTotal > 0 ? rawTotal : 0.05 * hoursCount, 0.05 * hoursCount);
+        const maxRate = Math.max(safeF32(Math.max(...amounts, 0)), 0.05);
+        const meanRate = Math.max(safeF32(totalLiq / hoursCount), 0.05);
+        const probability = Math.max(...segment.map(chanceOf), 0);
+        const typeCode = typeOf(segment.find(h => precipitationAmountOf(h) > 0) ?? segment[0]);
         const { title, verb } = TYPE_TEXT[typeCode];
         const ongoing = start <= nowSec;
         const summary = probability >= 50
@@ -244,13 +268,13 @@ export function aggregateHighlights(hours, { nowSec = Math.floor(Date.now() / 10
                 ? `预计${verb}持续至 ${formatHour(end, timeZone, nowSec)}。`
                 : `预计 ${formatHour(start, timeZone, nowSec)} 至 ${formatHour(end, timeZone, nowSec)} 有${verb}。`
             : `${formatHour(start, timeZone, nowSec)} 至 ${formatHour(end, timeZone, nowSec)} 可能有${verb}。`;
-        const meanIntensity = Math.max(0.01, Math.pow(Math.max(meanRate, 0.001), 0.35));
-        const maxIntensity = Math.max(meanIntensity, Math.pow(Math.max(maxRate, 0.001), 0.35));
+        const meanIntensity = safeF32(Math.max(0.01, Math.pow(meanRate, 0.35)), 0.01);
+        const maxIntensity = safeF32(Math.max(meanIntensity, Math.pow(maxRate, 0.35)), meanIntensity);
         return {
             start, end, title, summary, typeCode,
             probability: Math.round(probability),
             totalLiq,
-            totalSnow: typeCode === 2 ? null : totalLiq * 10,
+            totalSnow: typeCode === 2 ? null : safeF32(totalLiq * 10),
             meanRate, maxRate, meanIntensity, maxIntensity,
         };
     });
