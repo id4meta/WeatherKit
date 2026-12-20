@@ -5,7 +5,7 @@ globalThis.$environment = { "surge-version": "test" };
 globalThis.$persistentStore = { read: () => null, write: () => true };
 globalThis.$argument = {};
 
-const [{ default: ColorfulClouds }, { default: setENV, logLevelIsolationReady }, { default: database }, { Console }] = await Promise.all([
+const [{ default: ColorfulClouds }, { default: setENV, logLevelIsolationReady, runWithLogLevelContext }, { default: database }, { Console }] = await Promise.all([
     import("../src/class/ColorfulClouds.mjs"),
     import("../src/function/setENV.mjs"),
     import("../src/function/database.mjs"),
@@ -74,17 +74,28 @@ test("inflightWeathers joiner inherits bundle cacheMeta age instead of ageSec 0"
     }
 });
 
-test("Console.logLevel is isolated per request context", async () => {
+test("Console.logLevel is isolated per request context via run()", async () => {
     assert.equal(await logLevelIsolationReady, true, "AsyncLocalStorage isolation installed");
-    const run = async level => {
+    // 回归：Workers 的 AsyncLocalStorage.enterWith 未实现（生产每请求抛错），
+    // 源码不得再调用 enterWith（Node 的 run 内部实现会调它，无法用 stub 模拟）。
+    const { readFileSync } = await import("node:fs");
+    for (const file of ["../src/function/setENV.mjs", "../src/Hono.js"]) {
+        const source = readFileSync(new URL(file, import.meta.url), "utf8");
+        assert.ok(!/\.enterWith\s*\(/.test(source), `${file} must not call enterWith`);
+    }
+    const run = level => runWithLogLevelContext(async () => {
         setENV("iRingo", "WeatherKit", database, { LogLevel: level });
         await delay(level === "DEBUG" ? 30 : 5);
+        assert.equal(Console.logLevel, level);
+        await delay(level === "DEBUG" ? 5 : 30);
         return Console.logLevel;
-    };
+    });
     const [debug, warn] = await Promise.all([run("DEBUG"), run("WARN")]);
     assert.equal(debug, "DEBUG", "slow DEBUG request must not be overwritten by concurrent WARN");
     assert.equal(warn, "WARN");
     // 无覆盖请求恢复默认级别，不继承上一个请求的覆盖。
-    setENV("iRingo", "WeatherKit", database, {});
-    assert.notEqual(Console.logLevel, "DEBUG");
+    await runWithLogLevelContext(async () => {
+        setENV("iRingo", "WeatherKit", database, {});
+        assert.notEqual(Console.logLevel, "DEBUG");
+    });
 });

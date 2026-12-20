@@ -16,15 +16,19 @@ let cachedDefaultEnv = null;
 
 // Console.logLevel 请求级隔离：Console 是模块单例，全局赋值会被并发请求串改
 // （单次 LogLevel 覆盖污染同 isolate 其他请求）。Workers/Node 有
-// AsyncLocalStorage 时把 logLevel 改为按异步上下文存取：setENV 每请求
-// enterWith 新 store，后续 Console.logLevel 读写（含 Response.mjs 的赋值与
-// 各模块的级别判断）只作用于本请求链路。Surge 等无 node:async_hooks 的
-// 环境动态 import 失败后保持原全局行为；加载完成前的最初请求亦然。
-let logLevelFallback = Console.logLevel;
+// AsyncLocalStorage 时把 logLevel 改为按异步上下文存取：Worker 入口用
+// runWithLogLevelContext 以 storage.run({}, fn) 包裹整个请求处理链，后续
+// Console.logLevel 读写（含 Response.mjs 的赋值与各模块的级别判断）只作用于
+// 本请求链路。注意 Cloudflare Workers 官方不支持 enterWith()/disable()，
+// 只支持 run()/getStore()，切勿改回 enterWith。Surge 等无 node:async_hooks
+// 的环境动态 import 失败后保持原全局行为。
+let logLevelFallback;
 let logLevelStorage = null;
 const logLevelIsolationReady = import("node:async_hooks")
     .then(({ AsyncLocalStorage }) => {
         const storage = new AsyncLocalStorage();
+        // defineProperty 前捕获当前值，避免模块加载期间的写操作被覆盖。
+        logLevelFallback = Console.logLevel;
         Object.defineProperty(Console, "logLevel", {
             configurable: true,
             enumerable: true,
@@ -43,9 +47,12 @@ const logLevelIsolationReady = import("node:async_hooks")
     })
     .catch(() => false);
 export { logLevelIsolationReady };
-const enterRequestLogLevel = () => {
-    if (logLevelStorage) logLevelStorage.enterWith({});
-};
+// Worker 入口最外层包裹：有 AsyncLocalStorage 时以新 store 运行整个请求链，
+// 无则直通 fn（Surge 等环境保持原全局行为）。
+export async function runWithLogLevelContext(fn) {
+    await logLevelIsolationReady;
+    return logLevelStorage ? logLevelStorage.run({}, fn) : fn();
+}
 
 
 // 对象形式 $argument（单测/Surge）取全部键；字符串形式（路由传入 url.search.slice(1)）
@@ -147,7 +154,6 @@ const sanitizeCloudArgument = argument => {
 };
 
 export default function setENV(name, platforms, database, argumentOverride = undefined) {
-    enterRequestLogLevel();
     if (argumentOverride !== undefined) argumentOverride = sanitizeCloudArgument(argumentOverride);
     Console.info("☑️ Set Environment Variables");
     const platformsKey = Array.isArray(platforms) ? platforms.join(",") : String(platforms);

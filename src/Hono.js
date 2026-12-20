@@ -4,7 +4,7 @@ import { Request } from "./process/Request.mjs";
 import { resolveCountryForResponse } from "./function/resolveCountry.mjs";
 import database from "./function/database.mjs";
 import parseWeatherKitURL from "./function/parseWeatherKitURL.mjs";
-import setENV from "./function/setENV.mjs";
+import setENV, { runWithLogLevelContext } from "./function/setENV.mjs";
 import { resolveCredentials } from "./function/credentials.mjs";
 import { sanitizeErrorMessage } from "./function/sanitizeLog.mjs";
 import { checkAccess } from "./runtime/authMiddleware.mjs";
@@ -76,7 +76,7 @@ function fetchPassthroughWithHeaderTimeout(url, init, timeoutMs = 8000) {
 }
 /***************** Processing *****************/
 
-export default new Hono()
+const app = new Hono()
     .use("*", async (c, next) => {
         // Workers/Vercel 形态入口统一访问控制；根路径健康检查放行。
         const url = new URL(c.req.url);
@@ -246,3 +246,10 @@ export default new Hono()
         if (e?.__upstream === true) return c.text("Bad Gateway", 502);
         return c.text("Internal Server Error", 500);
     });
+
+// Worker 入口最外层包裹 logLevel 请求级隔离（storage.run，Workers 不支持 enterWith）。
+// request 为 Hono 测试辅助入口，同样包裹保持语义一致；无 scheduled 处理器。
+export default {
+    fetch: (request, env, ctx) => runWithLogLevelContext(() => app.fetch(request, env, ctx)),
+    request: (...args) => runWithLogLevelContext(() => app.request(...args)),
+};
