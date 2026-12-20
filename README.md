@@ -32,7 +32,7 @@
 6. **动态 TTL、起雨窗口收紧与 `Cache-Control` 纪律**（`src/class/ColorfulClouds.mjs`、`src/class/ForecastNextHour.mjs`、`src/process/Response.mjs`、`3bba702`、`fbbc994`、`034ffa9`、`68ec8d6`）
    - `realtime` 与 `minutely` 软/硬 TTL 统一 `45s / 120s`；客户端 `expireTime` 按降水状态动态分档：降水期 `120s`、晴天无雨 `300s`（扣减缓存 `ageSec`，下限 `30s`），同包双端对齐为较小值。
    - `START`/`START_STOP` 窗口内若未来 `120s` 内即将起雨，不提前翻雨，但将双端 `expireTime` 收紧至起雨点（下限 `now+30s`）。
-   - 注入成功响应统一 `Cache-Control: no-store`；回落 Apple 原厂数据时改为 `Cache-Control: private, max-age=60`、`X-WK-Fallback: apple-short-ttl`，并截断回落数据集 `metadata.expireTime`（`currentWeather` / `forecastNextHour` 上限 `now+90s`，其余 `now+180s`）。
+   - CN v3 正常响应 `Cache-Control: private, max-age=120`（对齐实况 `expireTime`）；回落 Apple 原厂数据时改为 `Cache-Control: private, max-age=60`，错误响应 `no-store`、`X-WK-Fallback: apple-short-ttl`，并截断回落数据集 `metadata.expireTime`（`currentWeather` / `forecastNextHour` 上限 `now+90s`，其余 `now+180s`）。
 7. **L1/L2 SWR、Singleflight 与防毒化加固**（`src/class/ColorfulClouds.mjs`、`src/function/availabilityCache.mjs`、`449d157`）
    - `realtime`/`minutely`/`hourly`/`daily` 走进程内 L1（上限 192、权重清扫）+ Edge L2 `caches.default`；`/api/v1/availability/` 独立走 L1（128 条）+ L2 SWR 缓存（软 `3600s` / 硬 `21600s`）。
    - 拒绝缓存核心数组为空、`realtime` 缺温度/天况、`minutely` 的 `server_time` 距今满 `85` 分钟的响应，并在 L1/L2 读回时淘汰。
@@ -40,6 +40,13 @@
    - `peekCachedNextHour` 在单拉实况时优先读 L1 并回退 L2，零回源构造临时逐分钟扶正状态。
 8. **可观测性配置**（`wrangler.jsonc`、`3ce4890`）
    - 当前开启全量日志采样（`observability.logs.enabled: true`、`head_sampling_rate: 1`、`persist: true`、`invocation_logs: true`），排查间歇性回落完成后可回调降低配额占用。
+
+9. **iOS 27「重点」降水摘要（WK3 `slot#15`）中文注入**（`src/class/Highlights.mjs`）
+   - 中国大陆区域在苹果原厂 `slot#15` 为空时，基于逐小时预报自动合成未来 48 小时内的中文降水重点摘要（最多 3 段，与 `forecastNextHour` 互斥展示）；原厂非空时透传，异常时 `try/catch` 回退原厂原始字节。
+10. **偏远县域 AQI 三级兜底（纯彩云源）**（`src/class/ColorfulClouds.mjs`、`src/process/Response.mjs`）
+    - 优先读取彩云 `/realtime` 的 `aqi.chn`，缺字段时使用同次响应的 `pm25` 现场换算国标 AQI，并在注入有效数据时清除苹果原厂空壳 `airQuality` 残留的 `temporarilyUnavailable: true` 标记；真正无人区或彩云无数据时保持留空（不填假 `0`）并将缓存缩短至 `max-age=60` 便于重试。
+11. **缓存与压缩策略**（`src/process/Response.mjs`、`src/class/HonoWorkerAdapter.mjs`）
+    - CN v3 正常响应设置 `Cache-Control: private, max-age=120`（回退态 `60`，错误 `no-store`）；非 CN 透传启用 Workers 原生 `gzip` 压缩并移除旧 `Content-Length`。
 
 ## 端点与环境变量
 
@@ -73,7 +80,7 @@
 | L1/L2 软 TTL | `45s` | `45s` | `600s` | `1200s` | `3600s` |
 | L1/L2 硬 TTL | `120s` | `120s` | `1800s` | `3600s` | `21600s` |
 | 客户端 `expireTime` | 降水 `120s` / 无雨 `300s`（扣 `ageSec`） | 降水 `120s` / 无雨 `300s`（扣 `ageSec`，`forecastEnd` 封顶） | `3600s`（扣 `ageSec`） | `3600s`（扣 `ageSec`） | N/A |
-| HTTP `Cache-Control` | 注入成功 `no-store`；回落 `private, max-age=60` | 同左 | 同左 | 同左 | `private, max-age` 按剩余软 TTL 动态计算（下限 `60s`） |
+| HTTP `Cache-Control` | CN v3 正常 `private, max-age=120`；回落 `private, max-age=60`；错误 `no-store` | 同左 | 同左 | 同左 | `private, max-age` 按剩余软 TTL 动态计算（下限 `60s`） |
 
 ## 部署与测试
 
@@ -253,6 +260,12 @@ hostname = weatherkit.apple.com
 | `src/runtime/authMiddleware.mjs` | 路径、UA、可选 `PROXY_AUTH_SECRET` 访问控制 |
 | `modules/` | Surge、Shadowrocket、Loon、Stash、Egern Rewrite 配置 |
 | `tests/` | `node --test` 单元测试 |
+
+## 已知局限 / 不支持的功能
+
+1. **不支持中国大陆降水雷达瓦片图（`weather-map2`）**：苹果天气地图瓦片接口采用服务端 HHMAC 路径签名校验，无法通过反代替换或重签第三方雷达图层，大陆区域降水雷达图仍无法显示。
+2. **地图与「重点」卡片斜纹无法消除**：部分地区（如预警覆盖区或无雷达底图区域）在天气地图及「重点」右侧缩略图出现的斜纹属于客户端原生渲染/瓦片缺失表现，服务端注入无法去除。
+3. **不支持 APNs 后台气象推送**：本项目仅在客户端主动拉取 WeatherKit 接口时做实时数据注入，无法接入苹果官方 APNs 推送链路；因此未来一小时降水提醒、预警弹窗等系统级后台推送仍仅依赖苹果原厂，无法由彩云数据主动触发。
 
 ## 已知限制
 
