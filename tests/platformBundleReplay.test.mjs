@@ -172,5 +172,5 @@ test("dev bundles process a naturally-JSON WK3 response and never negotiate Acce
     assert.equal(body.currentWeather.retainedField, 42);
     assert.deepEqual(body.unknown, original.unknown);
     assert.equal(output.headers.ETag, undefined);
-    assert.equal(output.headers["Cache-Control"], "private, max-age=180");
+    assert.equal(output.headers["Cache-Control"], "private, max-age=120");
 });

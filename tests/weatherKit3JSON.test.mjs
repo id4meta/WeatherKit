@@ -74,7 +74,7 @@ test("passive WK3 JSON reuses Caiyun once per product without entering the binar
     assert.equal(output.headers.ETag, undefined);
     assert.equal(output.headers.Digest, undefined);
     assert.equal(output.headers["content-length"], undefined);
-    assert.equal(output.headers["Cache-Control"], "private, max-age=180");
+    assert.equal(output.headers["Cache-Control"], "private, max-age=120");
     assert.equal(output.headers["X-Keep"], "yes");
 });
 

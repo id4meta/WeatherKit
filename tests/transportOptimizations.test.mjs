@@ -24,17 +24,17 @@ async function gunzip(bytes) {
     return new Uint8Array(await new globalThis.Response(stream).arrayBuffer());
 }
 
-test("domestic v3 success headers are private max-age=180, fallback stays 60", () => {
+test("domestic v3 success headers are private max-age=120, fallback stays 60", () => {
     const ok = { headers: { "Cache-Control": "no-store", ETag: "x", "Content-Length": "9" } };
     applyDomesticV3CacheHeaders(ok);
-    assert.equal(ok.headers["Cache-Control"], "private, max-age=180");
+    assert.equal(ok.headers["Cache-Control"], "private, max-age=120");
     assert.equal(ok.headers.ETag, undefined);
     const fallback = { headers: {} };
     applyAppleFallbackShortTtlHeaders(fallback, true);
     assert.equal(fallback.headers["Cache-Control"], "private, max-age=60");
 });
 
-test("non-200 v3 response is untouched (no 180 upgrade)", async () => {
+test("non-200 v3 response is untouched (no 120 upgrade)", async () => {
     const input = { status: 503, headers: { "Content-Type": "application/json", "Cache-Control": "no-store" }, body: "{}" };
     const output = await WeatherResponse({ method: "GET", headers: {}, url: "https://weatherkit.apple.com/api/v3/weather/zh-Hans/22.54/114.06?country=CN&dataSets=currentWeather" }, input);
     assert.equal(output.headers["Cache-Control"], "no-store");
