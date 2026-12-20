@@ -162,14 +162,14 @@ export default class WAQI {
         } catch (error) {
             Console.error(`Token: ${error}`);
         } finally {
-            //Console.debug(`token: ${token}`);
+            //Console.debug("token: ***");
             Console.info("✅ Token");
         }
         return token;
     }
 
     async AQI(stationId = Number(), token = this.token) {
-        Console.info("☑️ AQI", `stationId: ${stationId}`, `token: ${token}`);
+        Console.info("☑️ AQI", `stationId: ${stationId}`, "token: ***");
         const request = {
             url: `https://api.waqi.info/api/feed/@${stationId}/aqi.json`,
             headers: this.headers,

@@ -893,6 +893,9 @@ export default class ColorfulClouds {
     // 把共享 bundle 填充进本实例私有 #cache（切片对象与 L1 一样跨实例共享引用，只读使用）。
     #PopulateFromWeatherBundle(bundle) {
         if (!bundle) return;
+        // 合流 bundle 透传切片真实 cachedAt：按填充时刻折算 ageSec，
+        // 并发合流不再硬编码 0 放大 expireTime；缺失时回退 0（新鲜回源）。
+        const bundleAgeSec = cachedAt => (Number.isFinite(cachedAt) ? Math.max(0, Math.round((Date.now() - cachedAt) / 1000)) : 0);
         this.#state.weatherPrefetchFailed = Boolean(bundle.weatherFailed);
         if (bundle.hourlyCached) this.#state.cache.hourly = bundle.hourlyCached;
         if (bundle.dailyCached) this.#state.cache.daily = bundle.dailyCached;
@@ -901,11 +904,11 @@ export default class ColorfulClouds {
         if (slices.realtime) {
             this.#state.cache.realtime = slices.realtime;
             if (slices.alert) this.#state.cache.alert = slices.alert;
-            this.#state.cacheMeta.realtime = { source: "weather", ageSec: 0 };
+            this.#state.cacheMeta.realtime = { source: "weather", ageSec: bundleAgeSec(bundle.slicesMeta?.realtime?.cachedAt) };
         }
         if (slices.minutely) {
             this.#state.cache.minutely = slices.minutely;
-            this.#state.cacheMeta.minutely = { source: "weather", ageSec: 0 };
+            this.#state.cacheMeta.minutely = { source: "weather", ageSec: bundleAgeSec(bundle.slicesMeta?.minutely?.cachedAt) };
         }
         if (slices.hourly) this.#state.cache.hourly = slices.hourly;
         if (slices.daily) this.#state.cache.daily = slices.daily;
@@ -971,10 +974,15 @@ export default class ColorfulClouds {
             if (body?.status !== "ok") return { hourlyCached, dailyCached, body, weatherFailed: true };
             const writeTasks = [];
             const slices = {};
+            const slicesMeta = {};
             // 单调守卫：回源期间 L1 已有更新条目时保留更新条目作切片，不覆写 L1/L2。
-            const applySlice = (cacheKey, slice, softTtlSeconds, hardTtlSeconds, skipEdgeWrite = false) => {
+            const applySlice = (cacheKey, slice, softTtlSeconds, hardTtlSeconds, skipEdgeWrite = false, metaKind = "") => {
                 const existing = l1Cache.get(cacheKey);
-                if (existing && existing.cachedAt > startedAt) return existing.body;
+                if (existing && existing.cachedAt > startedAt) {
+                    if (metaKind) slicesMeta[metaKind] = { cachedAt: existing.cachedAt };
+                    return existing.body;
+                }
+                if (metaKind) slicesMeta[metaKind] = { cachedAt: startedAt };
                 l1Set(cacheKey, slice, softTtlSeconds * 1000, hardTtlSeconds * 1000, startedAt);
                 // 原缓存仍在软 TTL 内有效时跳过重复 L2 写放大（L1 已更新为新切片，
                 // L2 待软过期 SWR 自然刷新）。
@@ -991,13 +999,13 @@ export default class ColorfulClouds {
                         break;
                 }
                 const realtimeKey = this.#BuildCacheKey("realtime", "", 2);
-                slices.realtime = applySlice(realtimeKey, slices.realtime, CACHE_TTL.REALTIME_SOFT, CACHE_TTL.REALTIME_HARD);
+                slices.realtime = applySlice(realtimeKey, slices.realtime, CACHE_TTL.REALTIME_SOFT, CACHE_TTL.REALTIME_HARD, false, "realtime");
                 if (slices.realtime?.result?.alert?.status === "ok") slices.alert = slices.realtime.result.alert;
             }
             if (body?.result?.minutely?.status === "ok" && coreArrayOk(body, "minutely")) {
                 slices.minutely = { status: "ok", server_time: serverTime, location, result: { minutely: body.result.minutely } };
                 const minutelyKey = this.#BuildCacheKey("minutely", "", 2);
-                slices.minutely = applySlice(minutelyKey, slices.minutely, CACHE_TTL.MINUTELY_SOFT, CACHE_TTL.MINUTELY_HARD);
+                slices.minutely = applySlice(minutelyKey, slices.minutely, CACHE_TTL.MINUTELY_SOFT, CACHE_TTL.MINUTELY_HARD, false, "minutely");
             }
             if (body?.result?.hourly?.status === "ok" && coreArrayOk(body, "hourly")) {
                 slices.hourly = { status: "ok", server_time: serverTime, location, result: { hourly: body.result.hourly } };
@@ -1011,7 +1019,7 @@ export default class ColorfulClouds {
             }
             if (typeof this.waitUntil !== "function") await Promise.all(writeTasks);
             Console.info("✅ prefetchWeather");
-            return { hourlyCached, dailyCached, body, slices };
+            return { hourlyCached, dailyCached, body, slices, slicesMeta };
         } catch (error) {
             Console.error(`prefetchWeather: ${sanitizeErrorMessage(error)}`);
             return { hourlyCached, dailyCached, weatherFailed: weatherAttempted };

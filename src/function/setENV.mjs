@@ -14,6 +14,40 @@ import getStorage from "@nsnanocat/util/getStorage.mjs";
 // Settings 每次深拷贝、Configs 深冻结按引用返回、全新的 Caches: {}，避免跨请求共享可变状态。
 let cachedDefaultEnv = null;
 
+// Console.logLevel 请求级隔离：Console 是模块单例，全局赋值会被并发请求串改
+// （单次 LogLevel 覆盖污染同 isolate 其他请求）。Workers/Node 有
+// AsyncLocalStorage 时把 logLevel 改为按异步上下文存取：setENV 每请求
+// enterWith 新 store，后续 Console.logLevel 读写（含 Response.mjs 的赋值与
+// 各模块的级别判断）只作用于本请求链路。Surge 等无 node:async_hooks 的
+// 环境动态 import 失败后保持原全局行为；加载完成前的最初请求亦然。
+let logLevelFallback = Console.logLevel;
+let logLevelStorage = null;
+const logLevelIsolationReady = import("node:async_hooks")
+    .then(({ AsyncLocalStorage }) => {
+        const storage = new AsyncLocalStorage();
+        Object.defineProperty(Console, "logLevel", {
+            configurable: true,
+            enumerable: true,
+            get() {
+                const store = storage.getStore();
+                return store && "logLevel" in store ? store.logLevel : logLevelFallback;
+            },
+            set(value) {
+                const store = storage.getStore();
+                if (store) store.logLevel = value;
+                else logLevelFallback = value;
+            },
+        });
+        logLevelStorage = storage;
+        return true;
+    })
+    .catch(() => false);
+export { logLevelIsolationReady };
+const enterRequestLogLevel = () => {
+    if (logLevelStorage) logLevelStorage.enterWith({});
+};
+
+
 // 对象形式 $argument（单测/Surge）取全部键；字符串形式（路由传入 url.search.slice(1)）
 // 与 HonoWorkerAdapter.buildArgument 同口径，仅将大写字母开头的键视为插件 Settings 覆盖（如 LogLevel、DataSets），
 // 忽略苹果 WeatherKit 原生小写查询参数（timezone、dataSets、country 等），确保生产快速路径命中。
@@ -113,6 +147,7 @@ const sanitizeCloudArgument = argument => {
 };
 
 export default function setENV(name, platforms, database, argumentOverride = undefined) {
+    enterRequestLogLevel();
     if (argumentOverride !== undefined) argumentOverride = sanitizeCloudArgument(argumentOverride);
     Console.info("☑️ Set Environment Variables");
     const platformsKey = Array.isArray(platforms) ? platforms.join(",") : String(platforms);
