@@ -83,6 +83,26 @@ const historicalAirL1Set = (key, text, expiresAt) => {
 };
 const isCacheableHistoricalAir = body => body?.code === "200" && Array.isArray(body.airHourly) && body.airHourly.length > 0;
 
+// 当前空气质量跨请求缓存：L1 64 槽 LRU + Edge Cache L2，TTL 300 秒；
+// L1 存 JSON 字符串返回时解析副本。失败结果不写入任一层。
+const MAX_AIR_CURRENT_L1 = 64;
+const AIR_CURRENT_TTL_MS = 300 * 1000;
+const airCurrentL1 = new Map();
+const airCurrentInflight = new Map();
+const airCurrentL1Get = key => {
+    const entry = airCurrentL1.get(key);
+    if (!entry) return undefined;
+    if (Date.now() >= entry.expiresAt) { airCurrentL1.delete(key); return undefined; }
+    airCurrentL1.delete(key); airCurrentL1.set(key, entry);
+    return entry.text;
+};
+const airCurrentL1Set = (key, text, expiresAt) => {
+    if (airCurrentL1.has(key)) airCurrentL1.delete(key);
+    airCurrentL1.set(key, { text, expiresAt });
+    while (airCurrentL1.size > MAX_AIR_CURRENT_L1) airCurrentL1.delete(airCurrentL1.keys().next().value);
+};
+const isCacheableAirCurrent = body => Boolean(body) && body.error === undefined && Array.isArray(body.pollutants);
+
 // 城市网格缓存：模块级 L1 与 Edge Cache L2 双层，30 天新鲜度；
 // 无持久存储的云端环境靠这两层避免每次回源。
 const LOCATIONS_GRID_TTL_MS = 30 * 24 * 60 * 60 * 1000;
@@ -127,6 +147,10 @@ export default class QWeather {
         alertPageL1.clear();
     }
 
+    static clearAirCurrentL1Cache() {
+        airCurrentL1.clear();
+    }
+
     static clearHistoricalAirCache() {
         // 只清 L1 条目：在途任务由其 finally 自行移除，清掉会失去 singleflight 去重。
         historicalAirL1.clear();
@@ -143,7 +167,7 @@ export default class QWeather {
         Console.log(`🟧 ${this.Name} v${this.Version}`);
         // Host 白名单：非法 Host 回退官方域名，防止凭据外泄至第三方域名。
         this.endpoint = `https://${sanitizeQWeatherHost(host)}`;
-        this.headers = { "X-QW-Api-Key": token };
+        this.headers = typeof token === "string" && token.split(".").length === 3 ? { Authorization: `Bearer ${token}` } : { "X-QW-Api-Key": token };
         this.waitUntil = typeof waitUntil === "function" ? waitUntil : undefined;
         this.version = parameters.version;
         this.language =
@@ -1096,45 +1120,79 @@ export default class QWeather {
 
     async #AirQualityCurrent() {
         Console.info("☑️ AirQualityCurrent");
-
         if (this.#cache.airQualityCurrent?.metadata?.tag && !this.#cache.airQualityCurrent?.error) {
             Console.info("✅ AirQualityCurrent", "Using cache");
             return this.#cache.airQualityCurrent;
         }
-        // 实例级 singleflight：并发调用合并为一次回源；失败不写实例缓存，
-        // 任务落定后移除标记，下一次调用可重试。
-        if (this.#airQualityCurrentInflight) return this.#airQualityCurrentInflight;
-        const task = this.#AirQualityCurrentOnce();
-        this.#airQualityCurrentInflight = task;
+        const lat = Number(this.latitude), lon = Number(this.longitude);
+        const cacheKey = `https://cache.internal/qweather/air-current/${encodeURIComponent(this.endpoint)}/${Number.isFinite(lat) ? lat.toFixed(2) : this.latitude},${Number.isFinite(lon) ? lon.toFixed(2) : this.longitude}`;
+        const l1Text = airCurrentL1Get(cacheKey);
+        if (l1Text !== undefined) {
+            Console.info("✅ AirQualityCurrent", "Using L1 cache");
+            const body = JSON.parse(l1Text);
+            this.#cache.airQualityCurrent = body;
+            return cloneCacheValue(body);
+        }
+        const inflight = airCurrentInflight.get(cacheKey);
+        if (inflight) {
+            const text = await inflight;
+            return text === undefined ? {} : JSON.parse(text);
+        }
+        const task = this.#AirQualityCurrentOnce(cacheKey);
+        airCurrentInflight.set(cacheKey, task);
         try {
-            return await task;
+            const text = await task;
+            return text === undefined ? {} : JSON.parse(text);
         } finally {
-            if (this.#airQualityCurrentInflight === task) this.#airQualityCurrentInflight = null;
+            if (airCurrentInflight.get(cacheKey) === task) airCurrentInflight.delete(cacheKey);
         }
     }
 
-    async #AirQualityCurrentOnce() {
+    async #AirQualityCurrentOnce(cacheKey) {
+        const cache = globalThis.caches?.default;
+        if (cache) {
+            try {
+                const cached = await cache.match(new Request(cacheKey, { method: "GET" }));
+                if (cached) {
+                    const parsed = await cached.json();
+                    const expiresAt = Number(parsed?.cachedAt) + AIR_CURRENT_TTL_MS;
+                    if (isCacheableAirCurrent(parsed?.body) && Number.isFinite(expiresAt) && Date.now() < expiresAt) {
+                        const text = JSON.stringify(parsed.body);
+                        airCurrentL1Set(cacheKey, text, expiresAt);
+                        Console.info("✅ AirQualityCurrent", "Using L2 cache");
+                        return text;
+                    }
+                }
+            } catch {}
+        }
         const request = {
             url: `${this.endpoint}/airquality/v1/current/${this.latitude}/${this.longitude}`,
             headers: this.headers,
         };
         try {
             const body = await QWeather.#FetchWithTimeout(request, 3500).then(response => JSON.parse(response?.body ?? "{}"));
-            switch (body?.error) {
-                case undefined: {
-                    this.#cache.airQualityCurrent = body;
-                    return body;
-                }
-                default:
-                    throw Error(JSON.stringify(body?.error, null, 2));
+            if (body?.error !== undefined) throw Error(JSON.stringify(body?.error, null, 2));
+            if (!Array.isArray(body?.pollutants)) throw Error("pollutants is not an array");
+            const cachedAt = Date.now();
+            const text = JSON.stringify(body);
+            airCurrentL1Set(cacheKey, text, cachedAt + AIR_CURRENT_TTL_MS);
+            this.#cache.airQualityCurrent = body;
+            if (cache) {
+                const putTask = async () => {
+                    try {
+                        await cache.put(new Request(cacheKey, { method: "GET" }), new Response(JSON.stringify({ cachedAt, body }), { headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "public, max-age=300" } }));
+                    } catch {}
+                };
+                if (typeof this.waitUntil === "function") { try { this.waitUntil(Promise.resolve().then(putTask)); } catch { await putTask(); } }
+                else await putTask();
             }
+            return text;
         } catch (error) {
             Console.error(`AirQualityCurrent: ${sanitizeErrorMessage(error)}`);
         } finally {
-            //Console.debug(`airQuality: ${JSON.stringify(airQuality, null, 2)}`);
             Console.info("✅ AirQualityCurrent");
         }
-        return {};
+        return undefined;
     }
 
     async Minutely() {
