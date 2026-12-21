@@ -1274,6 +1274,7 @@ function logCurrentSyncDiag({ dataSets, country, parameters, enviroments, cwBefo
 
 
 const APPLE_ATTRIBUTION_URL = "https://developer.apple.com/weatherkit/data-source-attribution/";
+const APPLE_INTERNAL_ATTRIBUTION_URL = "https://developer.apple.com/weatherkit/data-source-attribution-internal/";
 const THIRD_PARTY_ATTRIBUTION_PATTERN = /qweather\.com|caiyunapp\.com/i;
 const NO_RAIN_CONDITIONS = new Set(["CLEAR", "MOSTLY_CLEAR", "PARTLY_CLOUDY", "MOSTLY_CLOUDY", "CLOUDY", "OVERCAST", "HAZE", "FOGGY", "WINDY", "BREEZY", "SMOKY", "BLOWING_DUST", "DUST", "HOT", "FRIGID"]);
 const PRECIP_SUMMARY_CONDITIONS = new Set([
@@ -1371,7 +1372,18 @@ function sanitizeResponseMetadata(body, patch) {
     let changed = false;
     for (const key of new Set([...Object.keys(body), ...(patch ? Object.keys(patch) : [])])) {
         const effective = patch?.[key] ?? body?.[key];
-        if (sanitizeResponseObject(effective)) {
+        let itemChanged = sanitizeResponseObject(effective);
+        if (key === "airQuality" && effective?.metadata && typeof effective.metadata === "object" && effective.metadata.temporarilyUnavailable !== true) {
+            if (effective.metadata.attributionUrl !== APPLE_INTERNAL_ATTRIBUTION_URL) {
+                effective.metadata.attributionUrl = APPLE_INTERNAL_ATTRIBUTION_URL;
+                itemChanged = true;
+            }
+            if ("attributionURL" in effective.metadata) {
+                if (effective.metadata.attributionURL !== undefined) itemChanged = true;
+                delete effective.metadata.attributionURL;
+            }
+        }
+        if (itemChanged) {
             changed = true;
             if (patch && effective !== patch[key]) patch[key] = effective;
         }
@@ -1697,8 +1709,8 @@ export async function InjectAirQuality(airQuality, Settings, Caches, enviroments
         metadata: {
             ...baseMetadata,
             providerName,
-            // 不下发任何第三方图标或第三方官网归属链接：归属链接统一为苹果官方地址
-            attributionUrl: APPLE_ATTRIBUTION_URL,
+            // 不下发任何第三方图标或第三方官网归属链接：归属链接使用苹果内部归属地址（避免渲染下划线跳转）
+            attributionUrl: APPLE_INTERNAL_ATTRIBUTION_URL,
         },
         pollutants: AirQuality.ConvertPollutants({ ...airQuality, metadata: { ...baseMetadata, providerName } }, injectedPollutants, needInjectIndex, injectedIndex, Settings) ?? [],
         previousDayComparison: injectedComparison?.previousDayComparison ?? AirQuality.Config.CompareCategoryIndexes.UNKNOWN,
