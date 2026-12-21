@@ -34,12 +34,16 @@ async function withFetch(handler, fn) {
     try { return await fn(); } finally { globalThis.fetch = of; globalThis.caches = oc; }
 }
 
-test("cn-mee normal: two-decimal path, nmhc filtered, primary recalculated at AQI<=50", async () => {
+test("cn-mee only: two-decimal path, nmhc filtered, EPA_NowCast calculated from pollutants", async () => {
     const urls = [];
     await withFetch(async url => { urls.push(String(url)); return new Response(JSON.stringify(cnMeeBody)); }, async () => {
         const result = await new QWeather(params, "k").CurrentAirQuality(true);
         assert.match(urls[0], /\/airquality\/v1\/current\/39\.90\/116\.41$/);
-        assert.equal(result.index, 42);
+        // cn-mee 42 的污染物（PM2.5 30μg/m3）按美标 WAQI_InstantCast_US 算得 90
+        assert.equal(result.index, 90);
+        assert.equal(result.scale, "EPA_NowCast");
+        assert.equal(result.categoryIndex, 2);
+        assert.equal(result.isSignificant, false);
         assert.equal(result.primaryPollutant, "PM2_5");
         assert.ok(result.pollutants.every(p => p.pollutantType && p.units));
         assert.ok(!result.pollutants.some(p => p.pollutantType === undefined));
@@ -96,7 +100,7 @@ test("empty pollutants not cached, next request refetches", async () => {
         assert.equal(bad.metadata.temporarilyUnavailable, true);
         const good = await new QWeather(params, "k").CurrentAirQuality(true);
         assert.equal(calls, 2);
-        assert.equal(good.index, 42);
+        assert.equal(good.index, 90);
     });
 });
 
@@ -123,6 +127,67 @@ test("ForceCNPrimaryPollutants false: InjectPollutants and InjectIndex share one
         const shell = { metadata: { providerName: "Apple", temporarilyUnavailable: true }, pollutants: [], previousDayComparison: 1 };
         const result = await InjectAirQuality(shell, settings, {}, { qWeather: new QWeather(params, "k"), colorfulClouds: { CurrentAirQuality: async () => { throw new Error("no"); } } });
         assert.equal(calls, 1);
-        assert.equal(result.index, 42);
+        assert.equal(result.index, 90);
+        assert.equal(result.scale, "EPA_NowCast");
+    });
+});
+
+test("us-epa preferred over cn-mee when both returned", async () => {
+    const body = { metadata: { tag: "t" }, indexes: [
+        { code: "cn-mee", aqi: 42, level: "1", primaryPollutant: null },
+        { code: "us-epa", aqi: 59, level: "2", primaryPollutant: { code: "pm25" } },
+    ], pollutants: cnMeeBody.pollutants };
+    await withFetch(async () => new Response(JSON.stringify(body)), async () => {
+        const result = await new QWeather(params, "k").CurrentAirQuality(true);
+        assert.equal(result.index, 59);
+        assert.equal(result.scale, "EPA_NowCast");
+        assert.equal(result.categoryIndex, 2);
+        assert.equal(result.isSignificant, false);
+        assert.equal(result.primaryPollutant, "PM2_5");
+    });
+});
+
+test("us-epa AQI 194 isSignificant true (categoryIndex 4 >= 3)", async () => {
+    const body = { metadata: { tag: "t" }, indexes: [
+        { code: "us-epa-nc", aqi: 194, level: "4", primaryPollutant: { code: "pm25" } },
+        { code: "cn-mee", aqi: 150, level: "3", primaryPollutant: { code: "pm25" } },
+    ], pollutants: cnMeeBody.pollutants };
+    await withFetch(async () => new Response(JSON.stringify(body)), async () => {
+        const result = await new QWeather(params, "k").CurrentAirQuality(true);
+        assert.equal(result.index, 194);
+        assert.equal(result.scale, "EPA_NowCast");
+        assert.equal(result.categoryIndex, 4);
+        assert.equal(result.isSignificant, true);
+    });
+});
+
+test("cn-mee only high pollutants: EPA AQI >=101 isSignificant true", async () => {
+    const body = { metadata: { tag: "t" }, indexes: [{ code: "cn-mee", aqi: 120, level: "3", primaryPollutant: { code: "pm25" } }],
+        pollutants: [{ code: "pm25", concentration: { value: 80, unit: "μg/m3" }, subIndexes: [{ code: "cn-mee", aqi: 120 }] }] };
+    await withFetch(async () => new Response(JSON.stringify(body)), async () => {
+        const result = await new QWeather(params, "k").CurrentAirQuality(true);
+        assert.equal(result.scale, "EPA_NowCast");
+        assert.ok(result.index >= 101, `index ${result.index}`);
+        assert.equal(result.isSignificant, true);
+    });
+});
+
+test("EPA current + ColorfulCloudsCN yesterday: comparison uses useUsa=true", async () => {
+    const body = { metadata: { tag: "t" }, indexes: [{ code: "us-epa", aqi: 59, level: "2", primaryPollutant: { code: "pm25" } }], pollutants: cnMeeBody.pollutants };
+    await withFetch(async () => new Response(JSON.stringify(body)), async () => {
+        let yesterdayUseUsa;
+        const colorfulClouds = {
+            CurrentAirQuality: async () => { throw new Error("no current fallback"); },
+            YesterdayAirQuality: async useUsa => {
+                yesterdayUseUsa = useUsa;
+                return { metadata: { providerName: "彩云天气" }, categoryIndex: 1, index: 40, scale: "EPA_NowCast", pollutants: [] };
+            },
+        };
+        const shell = { metadata: { providerName: "Apple", temporarilyUnavailable: true }, pollutants: [], scale: "HJ6332012", previousDayComparison: "UNKNOWN" };
+        const result = await InjectAirQuality(shell, Settings, {}, { qWeather: new QWeather(params, "k"), colorfulClouds });
+        assert.equal(yesterdayUseUsa, true);
+        assert.equal(result.scale, "EPA_NowCast");
+        assert.equal(result.index, 59);
+        assert.equal(result.previousDayComparison, "WORSE");
     });
 });

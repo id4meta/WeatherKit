@@ -48,10 +48,11 @@ test("unit variants normalized: pollutants produced, CO mg/m³ converted to μg/
     });
 });
 
-test("AQI<=50 primaryPollutant empty: recalculated from pollutant sub-indexes", async () => {
+test("cn-mee only: EPA_NowCast primaryPollutant recalculated from pollutants", async () => {
     await withFetch(async () => new Response(JSON.stringify(variantBody)), async () => {
         const result = await new QWeather(params, "k").CurrentAirQuality(true);
-        assert.equal(result.index, 42);
+        assert.equal(result.scale, "EPA_NowCast");
+        assert.ok(result.index > 50);
         assert.equal(result.primaryPollutant, "PM2_5");
     });
 });

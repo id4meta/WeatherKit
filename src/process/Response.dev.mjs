@@ -1806,7 +1806,12 @@ async function InjectComparison(airQuality, currentIndexProvider, Settings, Cach
                 Console.info("✅ isHJ6332012", result);
                 return result;
             }
-            case "QWeather":
+            case "QWeather": {
+                // 和风当前 AQI 已切 EPA_NowCast；scale 在场时以 scale 为准，避免昨日 CN 口径混比。
+                const result = currentScale ? AirQuality.ScaleMatches(currentScale, AirQuality.Config.Scales.HJ6332012.weatherKitScale.name) : true;
+                Console.info("✅ isHJ6332012", result);
+                return result;
+            }
             case "ColorfulCloudsCN": {
                 Console.info("✅ isHJ6332012", true);
                 return true;
@@ -1826,10 +1831,15 @@ async function InjectComparison(airQuality, currentIndexProvider, Settings, Cach
      * EPA 454/B-18-007
      * [Technical Assistance Document for the Reporting of Daily Air Quality – the Air Quality Index (AQI)]{@link https://www.airnow.gov/sites/default/files/2020-05/aqi-technical-assistance-document-sept2018.pdf}
      */
-    const isEPA454_B18007 = currentIndexProvider => {
+    const isEPA454_B18007 = (currentIndexProvider, currentScale) => {
         Console.info("☑️ isEPA454_B18007", `currentIndexProvider: ${currentIndexProvider}`);
 
         switch (currentIndexProvider) {
+            case "QWeather": {
+                const result = AirQuality.ScaleMatches(currentScale, AirQuality.Config.Scales.EPA_NowCast.weatherKitScale.name);
+                Console.info("✅ isEPA454_B18007", result);
+                return result;
+            }
             case "WAQI":
             case "ColorfulCloudsUS": {
                 Console.info("✅ isEPA454_B18007", true);
@@ -1984,19 +1994,22 @@ async function InjectComparison(airQuality, currentIndexProvider, Settings, Cach
             return { metadata: { temporarilyUnavailable: true }, previousDayComparison: UNKNOWN };
         }
         case "QWeather": {
-            const comparisonAirQuality = await qweatherComparison(isHJ6332012(currentIndexProvider, airQuality?.scale, Settings) ? airQuality?.categoryIndex : undefined);
+            const isEPA = isEPA454_B18007(currentIndexProvider, airQuality?.scale);
+            const pollutantsToAirQuality = isEPA ? yesterday => AirQuality.Pollutants2AQI(yesterday, Settings, { algorithm: "WAQI_InstantCast_US" }) : undefined;
+            const comparisonAirQuality = await qweatherComparison(isHJ6332012(currentIndexProvider, airQuality?.scale, Settings) || isEPA ? airQuality?.categoryIndex : undefined, pollutantsToAirQuality);
             Console.info("✅ InjectComparison");
             return comparisonAirQuality;
         }
         case "ColorfulCloudsCN": {
-            // Use injected AQI or ColorfulClouds AQI depends on data source
-            const comparisonAirQuality = await colorfulCloudsComparison(false, isHJ6332012(currentIndexProvider, airQuality?.scale, Settings) ? airQuality?.categoryIndex : undefined);
+            // 当前为 EPA_NowCast 时昨日改走彩云美标（useUsa=true），不与 CN 昨日混比。
+            const isEPA = isEPA454_B18007(currentIndexProvider, airQuality?.scale);
+            const comparisonAirQuality = await colorfulCloudsComparison(isEPA, isHJ6332012(currentIndexProvider, airQuality?.scale, Settings) || isEPA ? airQuality?.categoryIndex : undefined);
             Console.info("✅ InjectComparison");
             return comparisonAirQuality;
         }
         case "ColorfulCloudsUS":
         default: {
-            const comparisonAirQuality = await colorfulCloudsComparison(true, isEPA454_B18007(currentIndexProvider) ? airQuality?.categoryIndex : undefined);
+            const comparisonAirQuality = await colorfulCloudsComparison(true, isEPA454_B18007(currentIndexProvider, airQuality?.scale) ? airQuality?.categoryIndex : undefined);
             Console.info("✅ InjectComparison");
             return comparisonAirQuality;
         }

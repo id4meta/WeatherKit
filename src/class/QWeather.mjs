@@ -1859,9 +1859,12 @@ export default class QWeather {
         const findSupportedIndex = indexes => {
             Console.info("☑️ findSupportedIndex");
 
-            const supportedCodes = ["cn-mee", "cn-mee-1h", "eu-eea", "us-epa", "us-epa-nc"];
-            for (const index of Array.isArray(indexes) ? indexes : []) {
-                if (supportedCodes.includes(index?.code)) {
+            // 国内当前 AQI 切美标口径：优先和风 us-epa/us-epa-nc，
+            // 无美标指数时由调用方用污染物按 WAQI_InstantCast_US 计算 EPA_NowCast。
+            const supportedCodes = ["us-epa", "us-epa-nc", "cn-mee", "cn-mee-1h", "eu-eea"];
+            for (const code of supportedCodes) {
+                const index = (Array.isArray(indexes) ? indexes : []).find(item => item?.code === code);
+                if (index) {
                     Console.info("✅ indexCodeToScale", `index.code: ${index.code}`);
                     return index;
                 }
@@ -1920,6 +1923,31 @@ export default class QWeather {
             pollutants: this.#CreatePollutants(airQualityCurrent.pollutants, supportedIndex?.code),
             previousDayComparison: AirQuality.Config.CompareCategoryIndexes.UNKNOWN,
         };
+
+        // 无 us-epa/us-epa-nc（国内常见只有 cn-mee）：用同一份污染物算美标 EPA_NowCast，
+        // isSignificant 阈值 categoryIndex>=3（AQI>=101），供客户端超标置顶横幅。
+        if (supportedIndex?.code !== "us-epa" && supportedIndex?.code !== "us-epa-nc" && particularAirQuality.pollutants.length > 0) {
+            const calculated = AirQuality.Pollutants2AQI(particularAirQuality, undefined, { algorithm: "WAQI_InstantCast_US", forcePrimaryPollutant });
+            if (Number.isFinite(calculated?.index) && calculated.index >= 0 && calculated.categoryIndex > 0) {
+                const epaScale = AirQuality.Config.Scales.EPA_NowCast;
+                const level1Upper = epaScale.categories.ranges.find(range => range.categoryIndex === 1)?.indexes?.[1] ?? 50;
+                const calculatedIndexes = new Map((calculated.pollutants ?? []).map(pollutant => [pollutant.pollutantType, pollutant.index]));
+                const airQuality = {
+                    ...particularAirQuality,
+                    // 保留原始浓度/μg/m³ 单位，仅把污染物子指数换成美标值，避免 CN 子指数混入口径。
+                    pollutants: particularAirQuality.pollutants.map(pollutant => ({ ...pollutant, index: calculatedIndexes.get(pollutant.pollutantType) ?? pollutant.index })),
+                    categoryIndex: calculated.categoryIndex,
+                    index: calculated.index,
+                    isSignificant: calculated.categoryIndex >= epaScale.categories.significantIndex,
+                    primaryPollutant: !forcePrimaryPollutant && calculated.index <= level1Upper ? "NOT_AVAILABLE" : calculated.primaryPollutant,
+                    scale: AirQuality.ToWeatherKitScale(epaScale.weatherKitScale),
+                };
+                if (Number.isFinite(airCurrentExpiresAt)) airQuality.metadata.expireTime = Math.min(airQuality.metadata.expireTime, Math.trunc(airCurrentExpiresAt / 1000));
+                Console.info("✅ CurrentAirQuality", "EPA_NowCast calculated from pollutants");
+                return airQuality;
+            }
+            Console.warn("CurrentAirQuality", "EPA_NowCast calculation failed, keep original index path");
+        }
 
         if (!supportedIndex?.code || !scale?.categories) {
             Console.error("AirQuality", "No supported index found", `airQualityCurrent.indexes[].code = ${JSON.stringify(Array.isArray(airQualityCurrent.indexes) ? airQualityCurrent.indexes.map(index => index?.code) : [])}`);
