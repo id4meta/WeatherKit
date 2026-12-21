@@ -4,7 +4,7 @@ export default {
             // 只有插件会修改的产品允许被配置关闭；其余 Apple 数据集必须始终透传。
             DataSets: ["airQuality", "currentWeather", "forecastDaily", "forecastHourly", "forecastNextHour", "weatherAlerts"],
             Weather: { Replace: ["CN"], Provider: "ColorfulClouds" },
-            WeatherAlerts: { Provider: "QWeatherWeb" },
+            WeatherAlerts: { Provider: "QWeather" },
             NextHour: { Provider: "ColorfulClouds" },
             AirQuality: {
                 Current: { Pollutants: { Provider: "ColorfulClouds", Units: { Replace: ["HJ6332012"], Mode: "Force_ugm3" } }, Index: { Replace: ["HJ6332012"], Provider: "ColorfulCloudsCN", ForceCNPrimaryPollutants: true } },
