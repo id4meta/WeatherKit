@@ -1274,7 +1274,8 @@ function logCurrentSyncDiag({ dataSets, country, parameters, enviroments, cwBefo
 
 
 const APPLE_ATTRIBUTION_URL = "https://developer.apple.com/weatherkit/data-source-attribution/";
-const APPLE_INTERNAL_ATTRIBUTION_URL = "";
+const PROJECT_ATTRIBUTION_NAME = "id4meta/WeatherKit";
+const PROJECT_ATTRIBUTION_URL = "https://github.com/id4meta/WeatherKit";
 const THIRD_PARTY_ATTRIBUTION_PATTERN = /qweather\.com|caiyunapp\.com/i;
 const NO_RAIN_CONDITIONS = new Set(["CLEAR", "MOSTLY_CLEAR", "PARTLY_CLOUDY", "MOSTLY_CLOUDY", "CLOUDY", "OVERCAST", "HAZE", "FOGGY", "WINDY", "BREEZY", "SMOKY", "BLOWING_DUST", "DUST", "HOT", "FRIGID"]);
 const PRECIP_SUMMARY_CONDITIONS = new Set([
@@ -1374,8 +1375,12 @@ function sanitizeResponseMetadata(body, patch) {
         const effective = patch?.[key] ?? body?.[key];
         let itemChanged = sanitizeResponseObject(effective);
         if (key === "airQuality" && effective?.metadata && typeof effective.metadata === "object" && effective.metadata.temporarilyUnavailable !== true) {
-            if (effective.metadata.attributionUrl !== APPLE_INTERNAL_ATTRIBUTION_URL) {
-                effective.metadata.attributionUrl = APPLE_INTERNAL_ATTRIBUTION_URL;
+            if (effective.metadata.providerName === "和风天气") {
+                effective.metadata.providerName = PROJECT_ATTRIBUTION_NAME;
+                itemChanged = true;
+            }
+            if (effective.metadata.attributionUrl !== PROJECT_ATTRIBUTION_URL) {
+                effective.metadata.attributionUrl = PROJECT_ATTRIBUTION_URL;
                 itemChanged = true;
             }
             if ("attributionURL" in effective.metadata) {
@@ -1708,9 +1713,9 @@ export async function InjectAirQuality(airQuality, Settings, Caches, enviroments
         ...injectedIndexSpread,
         metadata: {
             ...baseMetadata,
-            providerName,
-            // 不下发任何第三方图标或第三方官网归属链接：归属链接使用苹果内部归属地址（避免渲染下划线跳转）
-            attributionUrl: APPLE_INTERNAL_ATTRIBUTION_URL,
+            providerName: PROJECT_ATTRIBUTION_NAME,
+            // 不下发任何第三方图标或第三方官网归属链接：归属名称与链接统一指向本项目 GitHub 仓库
+            attributionUrl: PROJECT_ATTRIBUTION_URL,
         },
         pollutants: AirQuality.ConvertPollutants({ ...airQuality, metadata: { ...baseMetadata, providerName } }, injectedPollutants, needInjectIndex, injectedIndex, Settings) ?? [],
         previousDayComparison: injectedComparison?.previousDayComparison ?? AirQuality.Config.CompareCategoryIndexes.UNKNOWN,
