@@ -1274,7 +1274,7 @@ function logCurrentSyncDiag({ dataSets, country, parameters, enviroments, cwBefo
 
 
 const APPLE_ATTRIBUTION_URL = "https://developer.apple.com/weatherkit/data-source-attribution/";
-const APPLE_INTERNAL_ATTRIBUTION_URL = "https://developer.apple.com/weatherkit/data-source-attribution-internal/";
+const APPLE_INTERNAL_ATTRIBUTION_URL = "about:blank";
 const THIRD_PARTY_ATTRIBUTION_PATTERN = /qweather\.com|caiyunapp\.com/i;
 const NO_RAIN_CONDITIONS = new Set(["CLEAR", "MOSTLY_CLEAR", "PARTLY_CLOUDY", "MOSTLY_CLOUDY", "CLOUDY", "OVERCAST", "HAZE", "FOGGY", "WINDY", "BREEZY", "SMOKY", "BLOWING_DUST", "DUST", "HOT", "FRIGID"]);
 const PRECIP_SUMMARY_CONDITIONS = new Set([
