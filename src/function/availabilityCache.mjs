@@ -1,3 +1,5 @@
+import { isWorkersRuntime, matchCacheWithTimeout, putCacheWithTimeout, readCachedTextWithTimeout } from "./runtimeGuards.mjs";
+
 // /api/v1/availability/ Workers 侧缓存：L1 isolate 内存 + L2 caches.default。
 // 能力列表只随语言、国家与粗网格位置变化，不含用户数据；仅缓存合并后的
 // 200 JSON 数组体，命中时重建响应头（不透传上游 set-cookie 等鉴权相关头），
@@ -120,18 +122,17 @@ const hitResponse = (entry, nowMs = Date.now()) => {
 
 async function writeL2(cache, key, entry) {
     if (!cache) return;
-    try {
-        await cache.put(
-            l2Request(key),
-            new Response(entry.body, {
-                headers: {
-                    "Content-Type": entry.contentType,
-                    "Cache-Control": `public, max-age=${AVAILABILITY_CACHE_TTL.HARD_SECONDS}`,
-                    "X-Cached-At": String(entry.cachedAt),
-                },
-            }),
-        );
-    } catch {}
+    await putCacheWithTimeout(
+        cache,
+        l2Request(key),
+        new Response(entry.body, {
+            headers: {
+                "Content-Type": entry.contentType,
+                "Cache-Control": `public, max-age=${AVAILABILITY_CACHE_TTL.HARD_SECONDS}`,
+                "X-Cached-At": String(entry.cachedAt),
+            },
+        }),
+    );
 }
 
 // 严格解析 L2 年龄头：无效一律 NaN（调用方按软过期处理）；未来时钟钳制，
@@ -170,23 +171,27 @@ export async function getAvailabilityWithCache({ key, fetcher, waitUntil, now = 
         return entry;
     };
     const fetchAndStore = () => {
-        const inflight = inflightFetches.get(key);
-        if (inflight) return inflight.then(result => ({ ...result, joined: true }));
+        if (!isWorkersRuntime()) {
+            const inflight = inflightFetches.get(key);
+            if (inflight) return inflight.then(result => ({ ...result, joined: true }));
+        }
         const task = (async () => {
             const startedAt = now();
             const response = await fetcher();
             const entry = await storeIfCacheable(response, startedAt);
             return { response, entry, joined: false };
         })();
-        inflightFetches.set(key, task);
-        task.then(
-            () => {
-                if (inflightFetches.get(key) === task) inflightFetches.delete(key);
-            },
-            () => {
-                if (inflightFetches.get(key) === task) inflightFetches.delete(key);
-            },
-        );
+        if (!isWorkersRuntime()) {
+            inflightFetches.set(key, task);
+            task.then(
+                () => {
+                    if (inflightFetches.get(key) === task) inflightFetches.delete(key);
+                },
+                () => {
+                    if (inflightFetches.get(key) === task) inflightFetches.delete(key);
+                },
+            );
+        }
         return task;
     };
 
@@ -219,9 +224,10 @@ export async function getAvailabilityWithCache({ key, fetcher, waitUntil, now = 
 
     if (cache) {
         try {
-            const cached = await cache.match(l2Request(key));
+            const cached = await matchCacheWithTimeout(cache, l2Request(key));
             if (cached) {
-                const body = await cached.text();
+                const body = await readCachedTextWithTimeout(cached);
+                if (typeof body !== "string") throw new Error("cache read timeout");
                 const cachedAt = parseCachedAt(cached.headers?.get?.("X-Cached-At"), nowMs);
                 // 年龄头缺失/无效按软过期处理并回拨时间，触发 SWR 而非永久新鲜。
                 const age = Number.isFinite(cachedAt) ? Math.max(0, nowMs - cachedAt) : SOFT_TTL_MS;

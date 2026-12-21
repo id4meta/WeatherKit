@@ -384,6 +384,7 @@ test("QWeather Alert API is standardized by QWeather class", async () => {
             ["en-US", "en"],
             ["de", "de"],
         ]) {
+            QWeather.clearWeatherAlertCache();
             const qWeather = new QWeather({ country: "CN", language, latitude: "32.115", longitude: "118.814" }, "test-token");
             extracted = await qWeather.WeatherAlert();
 
@@ -455,6 +456,7 @@ test("QWeather event codes map to CAP phenomena", async () => {
                 body.alerts[0].eventType.code = code;
                 return new Response(JSON.stringify(body), { headers: { "Content-Type": "application/json" } });
             };
+            QWeather.clearWeatherAlertCache();
             const alerts = await new QWeather({ country: "CN", language: "zh-CN", latitude: "32.115", longitude: "118.814" }, "test-token").WeatherAlert();
             assert.equal(alerts.alerts[0].phenomenon, expected, code);
         }
@@ -531,6 +533,7 @@ test("all documented QWeather event codes map to CAP categories", async () => {
     };
 
     try {
+        QWeather.clearWeatherAlertCache();
         const alerts = await new QWeather({ country: "CN", language: "en-US", latitude: "32.115", longitude: "118.814" }, "test-token").WeatherAlert();
         assert.equal(alerts.alerts.length, documentedCodes.length);
         for (const [index, alert] of alerts.alerts.entries()) {

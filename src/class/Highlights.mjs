@@ -219,12 +219,24 @@ const TYPE_TEXT = {
     7: { title: "附近有雨夹雪", verb: "雨夹雪" },
 };
 
+const MAX_HOUR_FORMATTERS = 16;
 const hourFormatters = new Map();
 function hourFormatter(timeZone) {
-    let fmt = hourFormatters.get(timeZone);
+    const requestedZone = typeof timeZone === "string" && timeZone.trim() ? timeZone.trim() : "Asia/Shanghai";
+    let fmt = hourFormatters.get(requestedZone);
     if (!fmt) {
-        fmt = new Intl.DateTimeFormat("zh-CN", { timeZone, hour: "2-digit", hour12: false, weekday: "short", day: "numeric", month: "numeric", year: "numeric" });
-        hourFormatters.set(timeZone, fmt);
+        try {
+            fmt = new Intl.DateTimeFormat("zh-CN", { timeZone: requestedZone, hour: "2-digit", hourCycle: "h23", weekday: "short", day: "numeric", month: "numeric", year: "numeric" });
+        } catch {
+            fmt = new Intl.DateTimeFormat("zh-CN", { timeZone: "Asia/Shanghai", hour: "2-digit", hourCycle: "h23", weekday: "short", day: "numeric", month: "numeric", year: "numeric" });
+        }
+        hourFormatters.set(requestedZone, fmt);
+        if (hourFormatters.size > MAX_HOUR_FORMATTERS) {
+            hourFormatters.delete(hourFormatters.keys().next().value);
+        }
+    } else {
+        hourFormatters.delete(requestedZone);
+        hourFormatters.set(requestedZone, fmt);
     }
     return fmt;
 }

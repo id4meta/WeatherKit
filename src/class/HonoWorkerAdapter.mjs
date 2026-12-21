@@ -1,3 +1,5 @@
+import { sanitizeErrorMessage } from "../function/sanitizeLog.mjs";
+
 /**
  * Hono 路由上下文类型。
  * Hono route context type.
@@ -154,7 +156,7 @@ export default class HonoWorkerAdapter {
                 break;
             default:
                 bodyBytes = await req.arrayBuffer().catch(error => {
-                    console.info(error);
+                    console.warn("buildRequest body read error:", sanitizeErrorMessage(error));
                     return undefined;
                 });
                 if (!bodyBytes?.byteLength) bodyBytes = undefined;

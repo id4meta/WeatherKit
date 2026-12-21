@@ -154,7 +154,8 @@ const app = new Hono()
                             responseModulePromise = import("./process/Response.mjs");
                             responseModulePromise.catch(() => {});
                             const { Settings } = wkContext?.env ?? setENV("iRingo", "WeatherKit", database, $request?._argument);
-                            const token = resolveCredentials(Settings, $request?._runtimeEnv).caiyunToken;
+                            const credentials = resolveCredentials(Settings, $request?._runtimeEnv);
+                            const token = credentials.caiyunToken;
                             // 预热前按 Settings.DataSets 过滤请求数据集，并按各产品实际注入条件分流：
                             // 实况/逐日/逐小时需 Weather.Provider 为彩云且 Weather.Replace 含 CN，
                             // 逐分钟需 NextHour.Provider 为彩云，空气质量需污染物或指数供应商为彩云。
@@ -174,16 +175,38 @@ const app = new Hono()
                                 comparisonProvider === "ColorfulCloudsCN" ||
                                 comparisonProvider === "ColorfulCloudsUS";
                             const needYesterdayAQ = ds.has("airQuality") && usesColorfulCloudsComparison;
+                            const needQWeatherAQ =
+                                ds.has("airQuality") &&
+                                (Settings?.AirQuality?.Current?.Pollutants?.Provider === "QWeather" || Settings?.AirQuality?.Current?.Index?.Provider === "QWeather");
                             // 网格表仅昨日对比走和风时需要，提前并发预热消除冷态串行等待；
-                            // 不阻塞响应，失败静默（正式路径仍会按需加载并降级）。
+                            // 和风实时 AQI 在需要时同步预取并与 Apple 上游/彩云并发重叠。
                             const comparisonProviderName = Settings?.AirQuality?.Comparison?.Yesterday?.IndexProvider;
                             const pollutantsProviderName = Settings?.AirQuality?.Comparison?.Yesterday?.PollutantsProvider;
                             const needLocationsGrid = ds.has("airQuality") && (comparisonProviderName === "QWeather" || (comparisonProviderName === "Calculate" && (!pollutantsProviderName || pollutantsProviderName === "QWeather")));
-                            if (needLocationsGrid) {
-                                const gridWarm = import("./class/QWeather.mjs")
-                                    .then(({ default: QWeather }) => QWeather.GetLocationsGrid(undefined, () => {}, waitUntil))
+                            if (needQWeatherAQ || needLocationsGrid) {
+                                const qweatherWarm = import("./class/QWeather.mjs")
+                                    .then(({ default: QWeather }) => {
+                                        const tasks = [];
+                                        let qw;
+                                        if (needQWeatherAQ) {
+                                            qw = new QWeather(params, credentials.qweatherToken, credentials.qweatherHost, waitUntil);
+                                            $request._prefetchedQWeather = qw;
+                                            tasks.push(qw.prefetchAirQualityCurrent(Settings?.AirQuality?.Current?.Index?.ForceCNPrimaryPollutants ?? true));
+                                        }
+                                        if (needLocationsGrid) {
+                                            tasks.push(
+                                                QWeather.GetLocationsGrid(undefined, () => {}, waitUntil).then(grid => {
+                                                    if (qw && grid) {
+                                                        const locInfo = QWeather.GetLocationInfo(grid, params.latitude, params.longitude);
+                                                        if (locInfo?.id) return qw.YesterdayAirQuality(locInfo).catch(() => {});
+                                                    }
+                                                }).catch(() => {}),
+                                            );
+                                        }
+                                        return Promise.all(tasks);
+                                    })
                                     .catch(() => {});
-                                if (waitUntil) waitUntil(gridWarm);
+                                if (waitUntil) waitUntil(qweatherWarm);
                             }
                             if (needWeather || needRealtime || needMinutely || needYesterdayAQ) {
                                 const { default: ColorfulClouds } = await import("./class/ColorfulClouds.mjs");

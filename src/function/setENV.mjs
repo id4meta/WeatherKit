@@ -22,13 +22,58 @@ let cachedDefaultEnv = null;
 // 本请求链路。注意 Cloudflare Workers 官方不支持 enterWith()/disable()，
 // 只支持 run()/getStore()，切勿改回 enterWith。Surge 等无 node:async_hooks
 // 的环境动态 import 失败后保持原全局行为。
+const LOG_LEVEL_RANK = {
+    OFF: 0,
+    ERROR: 1,
+    WARN: 2,
+    INFO: 3,
+    DEBUG: 4,
+    ALL: 5,
+};
+const LOG_LEVEL_BY_NUMBER = ["OFF", "ERROR", "WARN", "INFO", "DEBUG", "ALL"];
+const normalizeLogLevel = value => {
+    if (typeof value === "number" && Number.isInteger(value) && value >= 0 && value < LOG_LEVEL_BY_NUMBER.length) {
+        return LOG_LEVEL_BY_NUMBER[value];
+    }
+    if (typeof value !== "string") return "WARN";
+    const upper = value.trim().toUpperCase();
+    if (upper === "WARNING") return "WARN";
+    return Object.hasOwn(LOG_LEVEL_RANK, upper) ? upper : "WARN";
+};
+const logLevelRank = value => LOG_LEVEL_RANK[normalizeLogLevel(value)] ?? LOG_LEVEL_RANK.WARN;
+
 let logLevelFallback;
 let logLevelStorage = null;
+const wrapConsoleLevels = () => {
+    const originalDebug = Console.debug.bind(Console);
+    const originalInfo = Console.info.bind(Console);
+    const originalWarn = Console.warn.bind(Console);
+    const originalError = Console.error.bind(Console);
+    const originalLog = Console.log.bind(Console);
+    Console.debug = (...args) => {
+        if (logLevelRank(Console.logLevel) >= LOG_LEVEL_RANK.DEBUG) return originalDebug(...args);
+    };
+    Console.info = (...args) => {
+        if (logLevelRank(Console.logLevel) >= LOG_LEVEL_RANK.INFO) return originalInfo(...args);
+    };
+    Console.warn = (...args) => {
+        if (logLevelRank(Console.logLevel) >= LOG_LEVEL_RANK.WARN) return originalWarn(...args);
+    };
+    Console.error = (...args) => {
+        if (logLevelRank(Console.logLevel) >= LOG_LEVEL_RANK.ERROR) return originalError(...args);
+    };
+    // 保留构造函数版本 banner 的 Console.log 输出（仅 OFF 静默），避免破坏单测 spy。
+    Console.log = (...args) => {
+        if (logLevelRank(Console.logLevel) >= LOG_LEVEL_RANK.ERROR) return originalLog(...args);
+    };
+};
 const logLevelIsolationReady = import("node:async_hooks")
     .then(({ AsyncLocalStorage }) => {
         const storage = new AsyncLocalStorage();
-        // defineProperty 前捕获当前值，避免模块加载期间的写操作被覆盖。
-        logLevelFallback = Console.logLevel;
+        // defineProperty 前捕获当前值，并解锁 @nsnanocat/util 原生私有 #level=3(INFO)，
+        // 让真正的分级过滤由请求级 AsyncLocalStorage 控制。
+        logLevelFallback = normalizeLogLevel(Console.logLevel);
+        Console.logLevel = "ALL";
         Object.defineProperty(Console, "logLevel", {
             configurable: true,
             enumerable: true,
@@ -37,11 +82,13 @@ const logLevelIsolationReady = import("node:async_hooks")
                 return store && "logLevel" in store ? store.logLevel : logLevelFallback;
             },
             set(value) {
+                const normalized = normalizeLogLevel(value);
                 const store = storage.getStore();
-                if (store) store.logLevel = value;
-                else logLevelFallback = value;
+                if (store) store.logLevel = normalized;
+                else logLevelFallback = normalized;
             },
         });
+        wrapConsoleLevels();
         logLevelStorage = storage;
         return true;
     })

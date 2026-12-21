@@ -5,6 +5,7 @@ import ForecastNextHour from "./ForecastNextHour.mjs";
 import Weather from "./Weather.mjs";
 import { sanitizeQWeatherHost } from "../function/credentials.mjs";
 import { sanitizeErrorMessage } from "../function/sanitizeLog.mjs";
+import { fetchWithTimeoutCompat, isWorkersRuntime, matchCacheWithTimeout, putCacheWithTimeout, readCachedJsonWithTimeout } from "../function/runtimeGuards.mjs";
 
 const TEXT_ENCODER = new TextEncoder();
 // 有限数守卫：和风字段缺失/空串/"-" 时 parse 产出 NaN，不得覆盖苹果原厂字段。
@@ -24,10 +25,18 @@ const clampFiniteInt = (value, min, max) => {
 };
 const cloneCacheValue = value => {
     try {
-        return typeof structuredClone === "function" ? structuredClone(value) : JSON.parse(JSON.stringify(value));
+        return JSON.parse(JSON.stringify(value));
     } catch {
         return value;
     }
+};
+const cloneAirQualityResult = result => {
+    if (!result || typeof result !== "object") return result;
+    return {
+        ...result,
+        metadata: result.metadata && typeof result.metadata === "object" ? { ...result.metadata } : result.metadata,
+        pollutants: Array.isArray(result.pollutants) ? result.pollutants.map(item => (item && typeof item === "object" ? { ...item } : item)) : result.pollutants,
+    };
 };
 
 // 预警页 L1 热缓存（模块级共享，轻量 LRU）：非空结果 180 秒、空结果 60 秒负缓存，
@@ -61,8 +70,10 @@ const alertPageL1Set = (key, value, ttlMs) => {
 // 解析为副本，调用方改写不污染缓存。失败结果不写入任一层。
 const MAX_HISTORICAL_AIR_L1 = 64;
 const HISTORICAL_AIR_TTL_MS = 6 * 60 * 60 * 1000;
+const HISTORICAL_AIR_BREAKER_TTL_MS = 10 * 60 * 1000;
 const historicalAirL1 = new Map();
 const historicalAirInflight = new Map();
+const historicalAirBreaker = new Map();
 const historicalAirL1Get = key => {
     const entry = historicalAirL1.get(key);
     if (!entry) return undefined;
@@ -83,25 +94,54 @@ const historicalAirL1Set = (key, text, expiresAt) => {
 };
 const isCacheableHistoricalAir = body => body?.code === "200" && Array.isArray(body.airHourly) && body.airHourly.length > 0;
 
-// 当前空气质量跨请求缓存：L1 64 槽 LRU + Edge Cache L2，TTL 300 秒；
+// 当前空气质量跨请求缓存：L1 64 槽 LRU + Edge Cache L2，软 600 秒 / 硬 1800 秒 + SWR；
 // L1 存 JSON 字符串返回时解析副本。失败结果不写入任一层。
 const MAX_AIR_CURRENT_L1 = 64;
-const AIR_CURRENT_TTL_MS = 300 * 1000;
+const AIR_CURRENT_SOFT_TTL_MS = 600 * 1000;
+const AIR_CURRENT_HARD_TTL_MS = 1800 * 1000;
 const airCurrentL1 = new Map();
 const airCurrentInflight = new Map();
+const airCurrentSwrInflight = new Set();
 const airCurrentL1Get = key => {
     const entry = airCurrentL1.get(key);
     if (!entry) return undefined;
-    if (Date.now() >= entry.expiresAt) { airCurrentL1.delete(key); return undefined; }
+    if (Date.now() >= entry.hardExpiresAt) { airCurrentL1.delete(key); return undefined; }
     airCurrentL1.delete(key); airCurrentL1.set(key, entry);
     return entry;
 };
-const airCurrentL1Set = (key, text, expiresAt) => {
+const airCurrentL1Set = (key, text, cachedAt) => {
     if (airCurrentL1.has(key)) airCurrentL1.delete(key);
-    airCurrentL1.set(key, { text, expiresAt });
+    airCurrentL1.set(key, {
+        text,
+        cachedAt,
+        softExpiresAt: cachedAt + AIR_CURRENT_SOFT_TTL_MS,
+        hardExpiresAt: cachedAt + AIR_CURRENT_HARD_TTL_MS,
+    });
     while (airCurrentL1.size > MAX_AIR_CURRENT_L1) airCurrentL1.delete(airCurrentL1.keys().next().value);
 };
 const isCacheableAirCurrent = body => Boolean(body) && body.error === undefined && Array.isArray(body.pollutants) && body.pollutants.length > 0 && Array.isArray(body.indexes) && body.indexes.length > 0;
+// 预警 API L1+L2 缓存：非空 180 秒，空结果 60 秒负缓存；失败结果不写入任一层。
+const MAX_WEATHER_ALERT_L1 = 32;
+const WEATHER_ALERT_TTL_MS = 180 * 1000;
+const WEATHER_ALERT_EMPTY_TTL_MS = 60 * 1000;
+const weatherAlertL1 = new Map();
+const weatherAlertInflight = new Map();
+const weatherAlertL1Get = key => {
+    const entry = weatherAlertL1.get(key);
+    if (!entry) return undefined;
+    if (Date.now() >= entry.expiresAt) {
+        weatherAlertL1.delete(key);
+        return undefined;
+    }
+    weatherAlertL1.delete(key);
+    weatherAlertL1.set(key, entry);
+    return cloneCacheValue(entry.value);
+};
+const weatherAlertL1Set = (key, value, ttlMs) => {
+    if (weatherAlertL1.has(key)) weatherAlertL1.delete(key);
+    weatherAlertL1.set(key, { value: cloneCacheValue(value), expiresAt: Date.now() + ttlMs });
+    while (weatherAlertL1.size > MAX_WEATHER_ALERT_L1) weatherAlertL1.delete(weatherAlertL1.keys().next().value);
+};
 // 429/403 风控熔断：模块级 L1 标记（按 endpoint 账号级），TTL 10 分钟内直接返回空、
 // 不发上游请求，避免超额/欠费时持续触发和风风控；5xx 与超时不熔断、不缓存。
 const AIR_CURRENT_BREAKER_TTL_MS = 10 * 60 * 1000;
@@ -130,7 +170,8 @@ const writeLocationsGridL2 = (entry, waitUntil) => {
     const task = Promise.resolve()
         .then(async () => {
             try {
-                await cache.put(
+                await putCacheWithTimeout(
+                    cache,
                     new Request(LOCATIONS_GRID_CACHE_KEY, { method: "GET" }),
                     new Response(JSON.stringify(entry), {
                         headers: {
@@ -161,6 +202,11 @@ export default class QWeather {
     static clearHistoricalAirCache() {
         // 只清 L1 条目：在途任务由其 finally 自行移除，清掉会失去 singleflight 去重。
         historicalAirL1.clear();
+        historicalAirBreaker.clear();
+    }
+
+    static clearWeatherAlertCache() {
+        weatherAlertL1.clear();
     }
 
     static clearLocationsGridCache() {
@@ -423,6 +469,7 @@ export default class QWeather {
     };
 
     static async GetLocationsGrid(qweatherCache, setCache, waitUntil) {
+        if (isWorkersRuntime()) return QWeather.#GetLocationsGridOnce(qweatherCache, setCache, waitUntil);
         // Singleflight：冷启动并发只下载解析一次网格，后到者加入同一任务。
         if (locationsGridInflight) return locationsGridInflight;
         const task = QWeather.#GetLocationsGridOnce(qweatherCache, setCache, waitUntil);
@@ -448,9 +495,9 @@ export default class QWeather {
         const cache = globalThis.caches?.default;
         if (cache) {
             try {
-                const cached = await cache.match(new Request(LOCATIONS_GRID_CACHE_KEY, { method: "GET" }));
+                const cached = await matchCacheWithTimeout(cache, new Request(LOCATIONS_GRID_CACHE_KEY, { method: "GET" }));
                 if (cached) {
-                    const parsed = await cached.json();
+                    const parsed = await readCachedJsonWithTimeout(cached);
                     if (isValidLocationsGridData(parsed?.data) && parsed.lastUpdated && parsed.lastUpdated + LOCATIONS_GRID_TTL_MS > Date.now()) {
                         Console.info("✅ GetLocationsGrid", "Cache found!");
                         locationsGridL1 = parsed;
@@ -469,7 +516,7 @@ export default class QWeather {
                     headers: locationsGrid?.etag ? { "If-None-Match": locationsGrid.etag } : undefined,
                     url: "https://raw.githubusercontent.com/NSRingo/QWeather-Location-Grid/refs/heads/main/data/qweather-china-city-list-grid.json",
                 },
-                3500,
+                2500,
             );
         } catch (error) {
             // 超时/断网时有有效旧网格直接降级，不让昨日对比整段失败。
@@ -732,26 +779,7 @@ export default class QWeather {
     }
 
     static #FetchWithTimeout(request, timeoutMs = 4000) {
-        const controller = typeof AbortController === "function" ? new AbortController() : null;
-        let timeoutId;
-        const timeoutPromise = new Promise((_, reject) => {
-            timeoutId = setTimeout(() => {
-                try {
-                    controller?.abort();
-                } catch {}
-                reject(new Error("Upstream fetch timed out"));
-            }, timeoutMs);
-        });
-        const reqWithSignal = controller && request && typeof request === "object" ? { ...request, signal: controller.signal } : request;
-        let fetchPromise;
-        try {
-            fetchPromise = fetch(reqWithSignal);
-        } catch (error) {
-            clearTimeout(timeoutId);
-            throw error;
-        }
-        fetchPromise.catch(() => {});
-        return Promise.race([fetchPromise, timeoutPromise]).finally(() => clearTimeout(timeoutId));
+        return fetchWithTimeoutCompat(request, timeoutMs, fetch);
     }
 
     /**
@@ -783,6 +811,7 @@ export default class QWeather {
             Console.info("✅ QWeather.FetchWeatherAlertPage", "Using L1 cache");
             return l1Hit;
         }
+        if (isWorkersRuntime()) return QWeather.#FetchWeatherAlertPageOnce(cleanId, language, sourceUrl, sourceHeaders, cacheKey, waitUntil);
         // Singleflight：同键已有在途抓页则加入，不重复查 L2 与回源；
         // L2 命中、负缓存与 waitUntil 写缓存语义保留在 Once 内不变。
         const inflight = alertPageInflight.get(cacheKey);
@@ -800,9 +829,9 @@ export default class QWeather {
         const cache = globalThis.caches?.default;
         if (cache) {
             try {
-                const cached = await cache.match(new Request(cacheKey, { method: "GET" }));
+                const cached = await matchCacheWithTimeout(cache, new Request(cacheKey, { method: "GET" }));
                 if (cached) {
-                    const parsed = await cached.json();
+                    const parsed = await readCachedJsonWithTimeout(cached);
                     if (Array.isArray(parsed?.alerts)) {
                         // 按 L2 实际年龄回填 L1 剩余 TTL，防陈旧窗口翻倍；
                         // cachedAt 缺失/无效按已耗尽处理（剩余 0 不回填、仍返回本次命中）。
@@ -888,7 +917,7 @@ export default class QWeather {
                                 "X-Cached-At": String(Date.now()),
                             },
                         });
-                        await cache.put(new Request(cacheKey, { method: "GET" }), cacheResp);
+                        await putCacheWithTimeout(cache, new Request(cacheKey, { method: "GET" }), cacheResp);
                     } catch {}
                 };
                 // 有 waitUntil 时延迟序列化到微任务，移出响应主链路；否则同步等待写完。
@@ -946,30 +975,100 @@ export default class QWeather {
             areaName: "",
             source: "国家预警信息发布中心",
         };
-        const request = {
-            url: `${this.endpoint}/weatheralert/v1/current/${this.latitude}/${this.longitude}?lang=${this.language}`,
-            headers: {
-                ...this.headers,
-                Accept: "application/json",
-            },
-        };
-        let weatherAlerts = failedWeatherAlerts;
-        try {
-            const response = await QWeather.#FetchWithTimeout(request, 3500);
-            const status = Number(response?.statusCode ?? response?.status);
-            if (response?.ok === false || (Number.isFinite(status) && (status < 200 || status >= 300))) {
-                Console.warn("WeatherAlert", `upstreamStatus: ${status}`);
-                return failedWeatherAlerts;
+        const lat = Number(this.latitude), lon = Number(this.longitude);
+        const latKey = Number.isFinite(lat) ? lat.toFixed(2) : this.latitude;
+        const lonKey = Number.isFinite(lon) ? lon.toFixed(2) : this.longitude;
+        const cacheKey = `https://cache.internal/qweather/weather-alert/${encodeURIComponent(this.endpoint)}/${latKey},${lonKey}?lang=${encodeURIComponent(this.language)}`;
+        const l1Hit = weatherAlertL1Get(cacheKey);
+        if (l1Hit) {
+            Console.info("✅ WeatherAlert", "Using L1 cache");
+            return { ...failedWeatherAlerts, ...l1Hit };
+        }
+        const fetchAlert = async () => {
+            const cache = globalThis.caches?.default;
+            if (cache) {
+                try {
+                    const cached = await matchCacheWithTimeout(cache, new Request(cacheKey, { method: "GET" }));
+                    if (cached) {
+                        const parsed = await readCachedJsonWithTimeout(cached);
+                        if (Array.isArray(parsed?.alerts)) {
+                            const ttlMs = parsed.alerts.length > 0 ? WEATHER_ALERT_TTL_MS : WEATHER_ALERT_EMPTY_TTL_MS;
+                            const cachedAt = Number(parsed?.cachedAt);
+                            const remainingMs = Number.isFinite(cachedAt) && cachedAt > 0 ? ttlMs - Math.max(0, Date.now() - cachedAt) : 0;
+                            delete parsed.cachedAt;
+                            if (remainingMs > 0) weatherAlertL1Set(cacheKey, parsed, remainingMs);
+                            Console.info("✅ WeatherAlert", "Using L2 cache");
+                            return parsed;
+                        }
+                    }
+                } catch {}
             }
-            const body = JSON.parse(response?.body ?? "{}");
-            if (!body?.metadata || !Array.isArray(body?.alerts)) throw Error(JSON.stringify(body?.error ?? body?.code ?? body));
-            weatherAlerts = { ...failedWeatherAlerts, ...this.#CreateWeatherAlerts(body) };
-        } catch (error) {
-            Console.error(`WeatherAlert: ${sanitizeErrorMessage(error)}`);
+            const request = {
+                url: `${this.endpoint}/weatheralert/v1/current/${this.latitude}/${this.longitude}?lang=${this.language}`,
+                headers: {
+                    ...this.headers,
+                    Accept: "application/json",
+                },
+            };
+            try {
+                const response = await QWeather.#FetchWithTimeout(request, 3500);
+                const status = Number(response?.statusCode ?? response?.status);
+                if (response?.ok === false || (Number.isFinite(status) && (status < 200 || status >= 300))) {
+                    Console.warn("WeatherAlert", `upstreamStatus: ${status}`);
+                    return undefined;
+                }
+                const body = JSON.parse(response?.body ?? "{}");
+                if (!body?.metadata || !Array.isArray(body?.alerts)) throw Error(JSON.stringify(body?.error ?? body?.code ?? body));
+                const normalized = this.#CreateWeatherAlerts(body);
+                const ttlMs = normalized.alerts.length > 0 ? WEATHER_ALERT_TTL_MS : WEATHER_ALERT_EMPTY_TTL_MS;
+                weatherAlertL1Set(cacheKey, normalized, ttlMs);
+                if (cache) {
+                    const putTask = async () => {
+                        const cachedAt = Date.now();
+                        await putCacheWithTimeout(
+                            cache,
+                            new Request(cacheKey, { method: "GET" }),
+                            new Response(JSON.stringify({ ...normalized, cachedAt }), {
+                                headers: {
+                                    "Content-Type": "application/json; charset=utf-8",
+                                    "Cache-Control": `public, max-age=${ttlMs / 1000}`,
+                                    "X-Cached-At": String(cachedAt),
+                                },
+                            }),
+                        );
+                    };
+                    if (typeof this.waitUntil === "function") { try { this.waitUntil(Promise.resolve().then(putTask)); } catch { await putTask(); } }
+                    else await putTask();
+                }
+                return normalized;
+            } catch (error) {
+                Console.error(`WeatherAlert: ${sanitizeErrorMessage(error)}`);
+                return undefined;
+            }
+        };
+        try {
+            let normalized;
+            if (isWorkersRuntime()) {
+                normalized = await fetchAlert();
+            } else {
+                const inflight = weatherAlertInflight.get(cacheKey);
+                if (inflight) {
+                    normalized = cloneCacheValue(await inflight);
+                } else {
+                    const task = fetchAlert();
+                    weatherAlertInflight.set(cacheKey, task);
+                    try {
+                        normalized = await task;
+                    } finally {
+                        if (weatherAlertInflight.get(cacheKey) === task) weatherAlertInflight.delete(cacheKey);
+                    }
+                }
+            }
+            if (normalized) return { ...failedWeatherAlerts, ...normalized };
         } finally {
             Console.info("✅ WeatherAlert");
         }
-        return weatherAlerts;
+        return failedWeatherAlerts;
     }
 
     /**
@@ -1130,14 +1229,43 @@ export default class QWeather {
         return airQuality;
     }
 
+    #TriggerAirCurrentSwr(cacheKey) {
+        if (typeof this.waitUntil !== "function" || airCurrentSwrInflight.has(cacheKey)) return;
+        airCurrentSwrInflight.add(cacheKey);
+        try {
+            this.waitUntil(
+                this.#FetchAndStoreAirCurrent(cacheKey)
+                    .catch(() => {})
+                    .finally(() => airCurrentSwrInflight.delete(cacheKey)),
+            );
+        } catch {
+            airCurrentSwrInflight.delete(cacheKey);
+        }
+    }
+
     async #AirQualityCurrent() {
         Console.info("☑️ AirQualityCurrent");
         const lat = Number(this.latitude), lon = Number(this.longitude);
         const cacheKey = `https://cache.internal/qweather/air-current/${encodeURIComponent(this.endpoint)}/${Number.isFinite(lat) ? lat.toFixed(2) : this.latitude},${Number.isFinite(lon) ? lon.toFixed(2) : this.longitude}`;
         const l1Entry = airCurrentL1Get(cacheKey);
         if (l1Entry !== undefined) {
-            Console.info("✅ AirQualityCurrent", "Using L1 cache");
-            return { body: JSON.parse(l1Entry.text), expiresAt: l1Entry.expiresAt };
+            const nowMs = Date.now();
+            if (nowMs < l1Entry.softExpiresAt) {
+                Console.info("✅ AirQualityCurrent", "Using L1 cache");
+                return { body: JSON.parse(l1Entry.text), expiresAt: l1Entry.softExpiresAt };
+            }
+            if (typeof this.waitUntil === "function") {
+                Console.info("✅ AirQualityCurrent", "Using L1 SWR cache");
+                this.#TriggerAirCurrentSwr(cacheKey);
+                return { body: JSON.parse(l1Entry.text), expiresAt: Math.max(nowMs + 60_000, l1Entry.softExpiresAt) };
+            }
+            const refreshed = await this.#FetchAndStoreAirCurrent(cacheKey);
+            if (refreshed !== undefined) return { body: JSON.parse(refreshed.text), expiresAt: refreshed.softExpiresAt };
+            return { body: JSON.parse(l1Entry.text), expiresAt: Math.max(nowMs + 60_000, l1Entry.softExpiresAt) };
+        }
+        if (isWorkersRuntime()) {
+            const result = await this.#AirQualityCurrentOnce(cacheKey);
+            return result === undefined ? { body: {} } : { body: JSON.parse(result.text), expiresAt: result.expiresAt };
         }
         const inflight = airCurrentInflight.get(cacheKey);
         if (inflight) {
@@ -1163,19 +1291,44 @@ export default class QWeather {
         const cache = globalThis.caches?.default;
         if (cache) {
             try {
-                const cached = await cache.match(new Request(cacheKey, { method: "GET" }));
+                const cached = await matchCacheWithTimeout(cache, new Request(cacheKey, { method: "GET" }));
                 if (cached) {
-                    const parsed = await cached.json();
-                    const expiresAt = Number(parsed?.cachedAt) + AIR_CURRENT_TTL_MS;
-                    if (isCacheableAirCurrent(parsed?.body) && Number.isFinite(expiresAt) && Date.now() < expiresAt) {
+                    const parsed = await readCachedJsonWithTimeout(cached);
+                    const headerCachedAt = Number(cached.headers?.get?.("X-Cached-At"));
+                    const cachedAt = Number.isFinite(headerCachedAt) && headerCachedAt > 0 ? headerCachedAt : Number(parsed?.cachedAt);
+                    const nowMs = Date.now();
+                    const softExpiresAt = cachedAt + AIR_CURRENT_SOFT_TTL_MS;
+                    const hardExpiresAt = cachedAt + AIR_CURRENT_HARD_TTL_MS;
+                    if (isCacheableAirCurrent(parsed?.body) && Number.isFinite(cachedAt) && cachedAt > 0 && nowMs < hardExpiresAt) {
                         const text = JSON.stringify(parsed.body);
-                        airCurrentL1Set(cacheKey, text, expiresAt);
-                        Console.info("✅ AirQualityCurrent", "Using L2 cache");
-                        return { text, expiresAt };
+                        airCurrentL1Set(cacheKey, text, cachedAt);
+                        if (nowMs < softExpiresAt) {
+                            Console.info("✅ AirQualityCurrent", "Using L2 cache");
+                            return { text, expiresAt: softExpiresAt };
+                        }
+                        if (typeof this.waitUntil === "function") {
+                            Console.info("✅ AirQualityCurrent", "Using L2 SWR cache");
+                            this.#TriggerAirCurrentSwr(cacheKey);
+                            return { text, expiresAt: Math.max(nowMs + 60_000, softExpiresAt) };
+                        }
+                        const refreshed = await this.#FetchAndStoreAirCurrent(cacheKey);
+                        if (refreshed !== undefined) return { text: refreshed.text, expiresAt: refreshed.softExpiresAt };
+                        return { text, expiresAt: Math.max(nowMs + 60_000, softExpiresAt) };
                     }
                 }
             } catch {}
         }
+        const fetched = await this.#FetchAndStoreAirCurrent(cacheKey);
+        return fetched === undefined ? undefined : { text: fetched.text, expiresAt: fetched.softExpiresAt };
+    }
+
+    async #FetchAndStoreAirCurrent(cacheKey) {
+        const breakerUntil = airCurrentBreaker.get(this.breakerKey);
+        if (breakerUntil && Date.now() < breakerUntil) {
+            Console.warn("AirQualityCurrent", "Circuit breaker open (429/403), skipping upstream");
+            return undefined;
+        }
+        const cache = globalThis.caches?.default;
         const lat = Number(this.latitude), lon = Number(this.longitude);
         const request = {
             url: `${this.endpoint}/airquality/v1/current/${Number.isFinite(lat) ? lat.toFixed(2) : this.latitude}/${Number.isFinite(lon) ? lon.toFixed(2) : this.longitude}`,
@@ -1204,17 +1357,25 @@ export default class QWeather {
             if (!isCacheableAirCurrent(body)) throw Error("pollutants/indexes empty or invalid, not cached");
             const cachedAt = Date.now();
             const text = JSON.stringify(body);
-            airCurrentL1Set(cacheKey, text, cachedAt + AIR_CURRENT_TTL_MS);
+            airCurrentL1Set(cacheKey, text, cachedAt);
             if (cache) {
                 const putTask = async () => {
-                    try {
-                        await cache.put(new Request(cacheKey, { method: "GET" }), new Response(JSON.stringify({ cachedAt, body }), { headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "public, max-age=300" } }));
-                    } catch {}
+                    await putCacheWithTimeout(
+                        cache,
+                        new Request(cacheKey, { method: "GET" }),
+                        new Response(JSON.stringify({ cachedAt, body }), {
+                            headers: {
+                                "Content-Type": "application/json; charset=utf-8",
+                                "Cache-Control": `public, max-age=${AIR_CURRENT_HARD_TTL_MS / 1000}`,
+                                "X-Cached-At": String(cachedAt),
+                            },
+                        }),
+                    );
                 };
                 if (typeof this.waitUntil === "function") { try { this.waitUntil(Promise.resolve().then(putTask)); } catch { await putTask(); } }
                 else await putTask();
             }
-            return { text, expiresAt: cachedAt + AIR_CURRENT_TTL_MS };
+            return { text, cachedAt, softExpiresAt: cachedAt + AIR_CURRENT_SOFT_TTL_MS };
         } catch (error) {
             Console.error(`AirQualityCurrent: ${sanitizeErrorMessage(error)}`);
         } finally {
@@ -1558,6 +1719,10 @@ export default class QWeather {
             Console.info("✅ HistoricalAir", "Using L1 cache");
             return JSON.parse(l1Text);
         }
+        if (isWorkersRuntime()) {
+            const text = await this.#HistoricalAirOnce(locationID, date, cacheKey);
+            return text === undefined ? {} : JSON.parse(text);
+        }
         // Singleflight：同 (locationID, date) 并发合并为一次任务；任务只回传
         // JSON 字符串，各调用方解析为独立副本，失败时各得空对象且不缓存。
         const inflight = historicalAirInflight.get(cacheKey);
@@ -1576,12 +1741,17 @@ export default class QWeather {
     }
 
     async #HistoricalAirOnce(locationID, date, cacheKey) {
+        const breakerUntil = historicalAirBreaker.get(this.breakerKey);
+        if (breakerUntil && Date.now() < breakerUntil) {
+            Console.warn("HistoricalAir", "Circuit breaker open (429/403), skipping upstream");
+            return undefined;
+        }
         const cache = globalThis.caches?.default;
         if (cache) {
             try {
-                const cached = await cache.match(new Request(cacheKey, { method: "GET" }));
+                const cached = await matchCacheWithTimeout(cache, new Request(cacheKey, { method: "GET" }));
                 if (cached) {
-                    const parsed = await cached.json();
+                    const parsed = await readCachedJsonWithTimeout(cached);
                     const expiresAt = Number(parsed?.cachedAt) + HISTORICAL_AIR_TTL_MS;
                     if (isCacheableHistoricalAir(parsed?.body) && Number.isFinite(expiresAt) && Date.now() < expiresAt) {
                         const text = JSON.stringify(parsed.body);
@@ -1597,7 +1767,18 @@ export default class QWeather {
             headers: this.headers,
         };
         try {
-            const body = await QWeather.#FetchWithTimeout(request, 3500).then(response => JSON.parse(response?.body ?? "{}"));
+            const response = await QWeather.#FetchWithTimeout(request, 3500);
+            const status = Number(response?.statusCode ?? response?.status);
+            if (status === 403 || status === 429) {
+                historicalAirBreaker.set(this.breakerKey, Date.now() + HISTORICAL_AIR_BREAKER_TTL_MS);
+                Console.warn("HistoricalAir", `Upstream ${status}, circuit breaker open for 10 minutes`);
+                return undefined;
+            }
+            if (response?.ok === false || (Number.isFinite(status) && (status < 200 || status >= 300))) {
+                Console.warn("HistoricalAir", `Upstream ${status}, not cached`);
+                return undefined;
+            }
+            const body = JSON.parse(response?.body ?? "{}");
             switch (body?.code) {
                 case "200": {
                     // 无逐小时数据的 200 不缓存，避免把暂时缺数毒化 6 小时。
@@ -1607,17 +1788,16 @@ export default class QWeather {
                     historicalAirL1Set(cacheKey, text, cachedAt + HISTORICAL_AIR_TTL_MS);
                     if (cache) {
                         const putTask = async () => {
-                            try {
-                                await cache.put(
-                                    new Request(cacheKey, { method: "GET" }),
-                                    new Response(JSON.stringify({ cachedAt, body }), {
-                                        headers: {
-                                            "Content-Type": "application/json; charset=utf-8",
-                                            "Cache-Control": `public, max-age=${HISTORICAL_AIR_TTL_MS / 1000}`,
-                                        },
-                                    }),
-                                );
-                            } catch {}
+                            await putCacheWithTimeout(
+                                cache,
+                                new Request(cacheKey, { method: "GET" }),
+                                new Response(JSON.stringify({ cachedAt, body }), {
+                                    headers: {
+                                        "Content-Type": "application/json; charset=utf-8",
+                                        "Cache-Control": `public, max-age=${HISTORICAL_AIR_TTL_MS / 1000}`,
+                                    },
+                                }),
+                            );
                         };
                         if (typeof this.waitUntil === "function") {
                             try {
@@ -1629,13 +1809,16 @@ export default class QWeather {
                     }
                     return text;
                 }
+                case "403":
+                case "429":
+                    historicalAirBreaker.set(this.breakerKey, Date.now() + HISTORICAL_AIR_BREAKER_TTL_MS);
+                    Console.warn("HistoricalAir", `Upstream code ${body.code}, circuit breaker open for 10 minutes`);
+                    return undefined;
                 case "204":
                 case "400":
                 case "401":
                 case "402":
-                case "403":
                 case "404":
-                case "429":
                 case "500":
                 case undefined:
                     throw Error(body?.code);
@@ -1840,11 +2023,15 @@ export default class QWeather {
 
     #currentAirQualityCache = new Map();
 
+    prefetchAirQualityCurrent(forcePrimaryPollutant = true) {
+        return this.CurrentAirQuality(forcePrimaryPollutant).catch(() => undefined);
+    }
+
     async CurrentAirQuality(forcePrimaryPollutant = true) {
         const key = Boolean(forcePrimaryPollutant);
         if (!this.#currentAirQualityCache.has(key)) this.#currentAirQualityCache.set(key, this.#CurrentAirQualityOnce(forcePrimaryPollutant));
         const result = await this.#currentAirQualityCache.get(key);
-        return JSON.parse(JSON.stringify(result));
+        return cloneAirQualityResult(result);
     }
 
     async #CurrentAirQualityOnce(forcePrimaryPollutant = true) {

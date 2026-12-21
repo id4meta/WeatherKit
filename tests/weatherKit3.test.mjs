@@ -183,7 +183,7 @@ test("formal response handles v3 with the same business rules as dev", async t =
     const output = (await response(fixture, Response)).body;
     const aq = WK3.Weather.getRootAsWeather(new ByteBuffer(output)).airQuality();
     assert.equal(aq.index(), 175);
-    assert.match(aq.metadata().providerName(), /Replacement/);
+    assert.match(aq.metadata().providerName(), /AeroMetric/);
 });
 
 test("dev v3 requests reuse the macOS country fix and retain requested dataSets", async t => {

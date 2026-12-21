@@ -3,7 +3,10 @@ import { beforeEach, test } from "node:test";
 import QWeather from "../src/class/QWeather.mjs";
 import WeatherAlerts from "../src/class/WeatherAlerts.mjs";
 
-beforeEach(() => QWeather.clearAlertPageL1Cache());
+beforeEach(() => {
+    QWeather.clearAlertPageL1Cache();
+    QWeather.clearWeatherAlertCache();
+});
 
 const pageHtml = (headline, { className = "", issue = "2026-08-12T17:50:00+08:00", extra = "", issueLabel = "发布日期" } = {}) => `
     <h1 class="c-submenu__location">某市</h1>

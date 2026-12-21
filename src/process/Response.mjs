@@ -263,7 +263,7 @@ export async function Response($request, $response) {
                                     const enviroments = {
                                         colorfulClouds: prefetchedColorfulCloudsView($request, providerParameters, Settings),
                                         get qWeather() {
-                                            return (this._qWeather ??= new QWeather(providerParameters, credentials.qweatherToken, credentials.qweatherHost, $request?._waitUntil));
+                                            return (this._qWeather ??= prefetchedQWeatherView($request, providerParameters, Settings));
                                         },
                                         waqiParameters: parameters,
                                         country: parameters.country,
@@ -419,7 +419,7 @@ export async function Response($request, $response) {
                                     const enviroments = {
                                         colorfulClouds: prefetchedColorfulCloudsView($request, providerParameters, Settings),
                                         get qWeather() {
-                                            return (this._qWeather ??= new QWeather(providerParameters, credentials.qweatherToken, credentials.qweatherHost, $request?._waitUntil));
+                                            return (this._qWeather ??= prefetchedQWeatherView($request, providerParameters, Settings));
                                         },
                                         waqiParameters: parameters,
                                         country: parameters.country,
@@ -583,7 +583,7 @@ export async function Response($request, $response) {
                                     const enviroments = {
                                         colorfulClouds: prefetchedColorfulCloudsView($request, providerParameters, Settings),
                                         get qWeather() {
-                                            return (this._qWeather ??= new QWeather(providerParameters, credentials.qweatherToken, credentials.qweatherHost, $request?._waitUntil));
+                                            return (this._qWeather ??= prefetchedQWeatherView($request, providerParameters, Settings));
                                         },
                                         waqiParameters: parameters,
                                         country: parameters.country,
@@ -792,6 +792,16 @@ function prefetchedColorfulCloudsView($request, providerParameters, Settings) {
     }
     const credentials = resolveCredentials(Settings, $request?._runtimeEnv);
     return new ColorfulClouds(providerParameters, credentials.caiyunToken, $request?._waitUntil);
+}
+
+function prefetchedQWeatherView($request, providerParameters, Settings) {
+    const prefetched = $request?._prefetchedQWeather;
+    if (prefetched) {
+        if (providerParameters.weatherKitLanguage) prefetched.weatherKitLanguage = providerParameters.weatherKitLanguage;
+        return prefetched;
+    }
+    const credentials = resolveCredentials(Settings, $request?._runtimeEnv);
+    return new QWeather(providerParameters, credentials.qweatherToken, credentials.qweatherHost, $request?._waitUntil);
 }
 
 // weatherAlerts 两层浅拷贝替代 structuredClone：注入只改写顶层字段、
@@ -1653,12 +1663,28 @@ export async function InjectAirQuality(airQuality, Settings, Caches, enviroments
         injectedIndex = await InjectIndex(injectedPollutants, Settings, enviroments);
     }
 
-    // Step4. 计算昨日对比是否需要重算；若未知则注入昨日对比结果
+    if (enviroments?.__injectBudget?.expired) return originalAirQuality;
+
+    // Step4. 计算昨日对比是否需要重算；若未知则注入昨日对比结果（独立 800ms 超时，避免慢对比拖垮实时 AQI）
+    const COMPARISON_TIMEOUT_MS = 800;
     const weatherKitComparison = airQuality?.previousDayComparison ?? AirQuality.Config.CompareCategoryIndexes.UNKNOWN;
     const previousDayComparison = needInjectIndex && Settings?.AirQuality?.Comparison?.ReplaceWhenCurrentChange ? AirQuality.Config.CompareCategoryIndexes.UNKNOWN : weatherKitComparison;
     const needInjectComparison = previousDayComparison === AirQuality.Config.CompareCategoryIndexes.UNKNOWN;
     const currentIndexProvider = needInjectIndex ? Settings?.AirQuality?.Current?.Index?.Provider : "WeatherKit";
-    const injectedComparison = needInjectComparison ? await InjectComparison(injectedIndex, currentIndexProvider, Settings, Caches, enviroments) : { ...injectedIndex, previousDayComparison: weatherKitComparison };
+    const runComparisonWithTimeout = () => {
+        let timeoutId;
+        const timeoutPromise = new Promise(resolve => {
+            timeoutId = setTimeout(() => {
+                Console.warn("InjectAirQuality", `InjectComparison timed out after ${COMPARISON_TIMEOUT_MS}ms, keeping Apple comparison`);
+                resolve({ ...injectedIndex, previousDayComparison: weatherKitComparison });
+            }, COMPARISON_TIMEOUT_MS);
+        });
+        const task = InjectComparison(injectedIndex, currentIndexProvider, Settings, Caches, enviroments);
+        task.catch(() => {});
+        return Promise.race([task, timeoutPromise]).finally(() => clearTimeout(timeoutId));
+    };
+    const injectedComparison = needInjectComparison ? await runComparisonWithTimeout() : { ...injectedIndex, previousDayComparison: weatherKitComparison };
+    if (enviroments?.__injectBudget?.expired) return originalAirQuality;
 
     // 静默回落防线：污染物、指数、昨日对比均未实际注入成功（且无单位修复）时
     // 原样返回入参引用，调用方据引用相等判定未替换并走回落短 TTL/截断，
@@ -1707,7 +1733,17 @@ export async function InjectAirQuality(airQuality, Settings, Caches, enviroments
     const validInjectedMetadata =
         (injectedIndex?.metadata && injectedIndex.metadata.temporarilyUnavailable !== true ? injectedIndex.metadata : undefined)
         ?? (injectedPollutants?.metadata && injectedPollutants.metadata.temporarilyUnavailable !== true ? injectedPollutants.metadata : undefined);
-    const baseMetadata = originalUnavailable ? (validInjectedMetadata ?? airQuality.metadata) : (airQuality?.metadata ?? injectedPollutants?.metadata);
+    const injectedFreshness = validInjectedMetadata
+        ? {
+            expireTime: validInjectedMetadata.expireTime,
+            readTime: validInjectedMetadata.readTime,
+            reportedTime: validInjectedMetadata.reportedTime,
+            ...(airQuality?.metadata?.sourceType === undefined ? { sourceType: validInjectedMetadata.sourceType } : {}),
+        }
+        : undefined;
+    const baseMetadata = originalUnavailable
+        ? (validInjectedMetadata ?? airQuality.metadata)
+        : (injectedFreshness ? mergeDefinedFields(airQuality?.metadata, injectedFreshness) : (airQuality?.metadata ?? injectedPollutants?.metadata));
     airQuality = {
         ...airQuality,
         ...injectedIndexSpread,

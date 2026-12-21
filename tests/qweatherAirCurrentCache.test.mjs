@@ -19,7 +19,7 @@ test("auth header: API key default, JWT bearer", () => {
     assert.deepEqual(new QWeather(params, "aaa.bbb.ccc").headers, { Authorization: "Bearer aaa.bbb.ccc" });
 });
 
-test("cache hit across instances, L2 written max-age=300", async () => {
+test("cache hit across instances, L2 written max-age=1800", async () => {
     const of = globalThis.fetch, oc = globalThis.caches; const mc = mockCache();
     globalThis.caches = { default: mc }; let calls = 0;
     globalThis.fetch = async () => { calls++; return new Response(JSON.stringify(okBody)); };
@@ -27,8 +27,29 @@ test("cache hit across instances, L2 written max-age=300", async () => {
         const a = await new QWeather(params, "k").CurrentAirQuality();
         const b = await new QWeather(params, "k").CurrentAirQuality();
         assert.equal(calls, 1); assert.equal(mc.putCalls.length, 1);
-        assert.ok(mc.putCalls[0].cc.includes("max-age=300"));
+        assert.ok(mc.putCalls[0].cc.includes("max-age=1800"));
         assert.ok(mc.putCalls[0].url.startsWith("https://cache.internal/qweather/air-current/"));
+    } finally { globalThis.fetch = of; globalThis.caches = oc; }
+});
+
+test("soft/hard SWR serves stale within 1800s and refreshes via waitUntil", async () => {
+    const of = globalThis.fetch, oc = globalThis.caches; const mc = mockCache();
+    const staleBody = { metadata: { tag: "stale" }, indexes: [{ code: "cn-mee", aqi: 41 }], pollutants: [{ code: "pm25", concentration: { value: 20 } }] };
+    const freshBody = { metadata: { tag: "fresh" }, indexes: [{ code: "cn-mee", aqi: 88 }], pollutants: [{ code: "pm25", concentration: { value: 55 } }] };
+    const staleCachedAt = Date.now() - 900 * 1000;
+    const key = "https://cache.internal/qweather/air-current/https%3A%2F%2Fdevapi.qweather.com/39.90,116.41";
+    mc.store.set(key, { text: JSON.stringify({ cachedAt: staleCachedAt, body: staleBody }) });
+    globalThis.caches = { default: mc };
+    let calls = 0;
+    const background = [];
+    globalThis.fetch = async () => { calls++; return new Response(JSON.stringify(freshBody)); };
+    try {
+        const first = await new QWeather(params, "k", "devapi.qweather.com", p => background.push(p)).CurrentAirQuality();
+        assert.equal(first.index, 41);
+        await Promise.all(background);
+        assert.equal(calls, 1);
+        const second = await new QWeather(params, "k").CurrentAirQuality();
+        assert.equal(second.index, 88);
     } finally { globalThis.fetch = of; globalThis.caches = oc; }
 });
 

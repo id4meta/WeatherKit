@@ -130,7 +130,7 @@ test("release bundle processes WK3 with the same business rules as dev", { skip:
     const output = await replay(releaseBundle, "release-v3");
     const aq = WK3.Weather.getRootAsWeather(new ByteBuffer(output.body)).airQuality();
     assert.equal(aq.index(), 87);
-    assert.match(aq.metadata().providerName(), /彩云天气/);
+    assert.match(aq.metadata().providerName(), /AeroMetric/);
 });
 
 test("release bundle keeps the WK2 path byte-identical without injections", { skip: !bundlesExist && "dist bundles not built" }, async () => {

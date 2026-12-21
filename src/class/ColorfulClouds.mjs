@@ -4,6 +4,7 @@ import AirQuality from "./AirQuality.mjs";
 import ForecastNextHour from "./ForecastNextHour.mjs";
 import Weather from "./Weather.mjs";
 import { formatCoordBucket, sanitizeErrorMessage } from "../function/sanitizeLog.mjs";
+import { fetchWithTimeoutCompat, isWorkersRuntime, matchCacheWithTimeout, putCacheWithTimeout, readCachedJsonWithTimeout } from "../function/runtimeGuards.mjs";
 
 const PRECIPITATION_SKYCON_SET = new Set(["LIGHT_RAIN", "MODERATE_RAIN", "HEAVY_RAIN", "STORM_RAIN", "LIGHT_SNOW", "MODERATE_SNOW", "HEAVY_SNOW", "STORM_SNOW"]);
 
@@ -85,7 +86,10 @@ const parseCachedAt = headerVal => {
 // begin 解析：null/undefined/空串/非有限一律 undefined，避免 Number("") 强转 0。
 // 长周期逐小时 begin 归一到东八区当日零点：与预热 dailyStart 键一致，
 // 独立逐小时请求不再按当前小时分片缓存；合并按 forecastStart 对齐跳过更早源项。
-const normalizeHourlyBegin = begin => Math.floor((begin + 8 * 3600) / 86400) * 86400 - 8 * 3600;
+const normalizeHourlyBegin = begin => {
+    const dayStart = Math.floor((begin + 8 * 3600) / 86400) * 86400 - 8 * 3600;
+    return begin - dayStart >= 21 * 3600 ? dayStart + 86400 : dayStart;
+};
 const parseBegin = begin => {
     if (begin === undefined || begin === null || begin === "") return undefined;
     const n = Number(begin);
@@ -334,26 +338,7 @@ export default class ColorfulClouds {
     }
 
     #FetchWithTimeout(request, timeoutMs = FETCH_TIMEOUT_MS.LIGHT) {
-        const controller = typeof AbortController === "function" ? new AbortController() : null;
-        let timeoutId;
-        const timeoutPromise = new Promise((_, reject) => {
-            timeoutId = setTimeout(() => {
-                try {
-                    controller?.abort();
-                } catch {}
-                reject(new Error("Upstream fetch timed out"));
-            }, timeoutMs);
-        });
-        const reqWithSignal = controller && request && typeof request === "object" ? { ...request, signal: controller.signal } : request;
-        let fetchPromise;
-        try {
-            fetchPromise = fetch(reqWithSignal);
-        } catch (error) {
-            clearTimeout(timeoutId);
-            throw error;
-        }
-        fetchPromise.catch(() => {});
-        return Promise.race([fetchPromise, timeoutPromise]).finally(() => clearTimeout(timeoutId));
+        return fetchWithTimeoutCompat(request, timeoutMs, fetch);
     }
 
     #WriteEdgeCache(cacheKey, ttlSeconds, body, { defer = true, cachedAt } = {}) {
@@ -368,7 +353,7 @@ export default class ColorfulClouds {
                         "X-Cached-At": String(Number.isFinite(cachedAt) ? cachedAt : Date.now()),
                     },
                 });
-                await cache.put(new Request(cacheKey, { method: "GET" }), cacheResp);
+                await putCacheWithTimeout(cache, new Request(cacheKey, { method: "GET" }), cacheResp);
             } catch {}
         };
         if (defer && typeof this.waitUntil === "function") {
@@ -414,20 +399,22 @@ export default class ColorfulClouds {
         // L1/L2 命中、SWR 与 waitUntil 写缓存语义全部保留在 Once 内不变。
         // shared=false（聚合预取已失败、缩短预算的请求）：可加入已有正常任务，
         // 但不把缩短预算的 fetcher 写入共享表传染并发正常请求。
-        const inflight = inflightFetches.get(cacheKey);
-        if (inflight) {
-            const body = await inflight;
-            if (metaKind) {
-                // 合流等待的可能是 L2 SWR 旧快照：按 L1 条目真实 cachedAt
-                // 记录年龄，避免 ageSec 0 放大 expireTime；无条目（回源结果
-                // 不可缓存）时回退 0，此时本就是刚回源的新鲜结果。
-                const cachedAt = l1Cache.get(cacheKey)?.cachedAt;
-                const ageSec = Number.isFinite(cachedAt) ? Math.max(0, Math.round((Date.now() - cachedAt) / 1000)) : 0;
-                this.#state.cacheMeta[metaKind] = { source: "singleflight", ageSec };
+        if (!isWorkersRuntime()) {
+            const inflight = inflightFetches.get(cacheKey);
+            if (inflight) {
+                const body = await inflight;
+                if (metaKind) {
+                    // 合流等待的可能是 L2 SWR 旧快照：按 L1 条目真实 cachedAt
+                    // 记录年龄，避免 ageSec 0 放大 expireTime；无条目（回源结果
+                    // 不可缓存）时回退 0，此时本就是刚回源的新鲜结果。
+                    const cachedAt = l1Cache.get(cacheKey)?.cachedAt;
+                    const ageSec = Number.isFinite(cachedAt) ? Math.max(0, Math.round((Date.now() - cachedAt) / 1000)) : 0;
+                    this.#state.cacheMeta[metaKind] = { source: "singleflight", ageSec };
+                }
+                return body;
             }
-            return body;
         }
-        if (!shared) return this.#FetchJsonWithEdgeCacheOnce(cacheKey, hardTtlSeconds, fetcher, subfield, softTtlSeconds, metaKind, skipL2Check);
+        if (!shared || isWorkersRuntime()) return this.#FetchJsonWithEdgeCacheOnce(cacheKey, hardTtlSeconds, fetcher, subfield, softTtlSeconds, metaKind, skipL2Check);
         const task = this.#FetchJsonWithEdgeCacheOnce(cacheKey, hardTtlSeconds, fetcher, subfield, softTtlSeconds, metaKind, skipL2Check);
         inflightFetches.set(cacheKey, task);
         try {
@@ -468,9 +455,9 @@ export default class ColorfulClouds {
         if (!skipL2Check && cache && cacheKey && hardTtlSeconds > 0) {
             const cacheReq = new Request(cacheKey, { method: "GET" });
             try {
-                const cached = await cache.match(cacheReq);
+                const cached = await matchCacheWithTimeout(cache, cacheReq);
                 if (cached) {
-                    const parsed = await cached.json();
+                    const parsed = await readCachedJsonWithTimeout(cached);
                     if (isCacheable(parsed)) {
                         const cachedAt = parseCachedAt(cached.headers?.get?.("X-Cached-At"));
                         // 年龄头缺失或无效时按软过期处理并回拨 L1 时间，触发 SWR 而非永久新鲜。
@@ -530,9 +517,9 @@ export default class ColorfulClouds {
         const cache = globalThis.caches?.default;
         if (cache) {
             try {
-                const cached = await cache.match(new Request(cacheKey, { method: "GET" }));
+                const cached = await matchCacheWithTimeout(cache, new Request(cacheKey, { method: "GET" }));
                 if (cached) {
-                    const parsed = await cached.json();
+                    const parsed = await readCachedJsonWithTimeout(cached);
                     if (isCacheableBody(parsed, subfield)) {
                         const cachedAt = parseCachedAt(cached.headers?.get?.("X-Cached-At"));
                         const age = Number.isFinite(cachedAt) ? Math.max(0, Date.now() - cachedAt) : softTtlMs;
@@ -791,9 +778,9 @@ export default class ColorfulClouds {
         const cache = globalThis.caches?.default;
         if (cache) {
             try {
-                const hit = await cache.match(new Request(cacheKey, { method: "GET" }));
+                const hit = await matchCacheWithTimeout(cache, new Request(cacheKey, { method: "GET" }));
                 if (hit) {
-                    const parsed = await hit.json();
+                    const parsed = await readCachedJsonWithTimeout(hit);
                     if (isCacheableBody(parsed, kind)) {
                         const cachedAt = parseCachedAt(hit.headers?.get?.("X-Cached-At"));
                         // 年龄头缺失或无效时按软过期处理并回拨 L1 时间，触发 SWR 而非永久新鲜。
@@ -830,8 +817,8 @@ export default class ColorfulClouds {
             // 短查询目标小时必须被 [firstTs, lastTs] 严格覆盖，晚一小时不算命中。
             return hasValidBegin && Array.isArray(series.air_quality?.aqi) && firstTs <= beginNum && lastTs >= beginNum + (steps - 1) * 3600;
         }
-        // 长周期保留首小时容差（合并时苹果首小时兜底），尾部至少覆盖 200 小时。
-        return (!hasValidBegin || (firstTs <= beginNum + 3600 && lastTs >= beginNum + (Math.min(steps, 200) - 1) * 3600)) && Array.isArray(series.skycon) && series.skycon.length >= 200;
+        // 长周期保留 3 小时首段容差（覆盖苹果 forecastStart 提前 2 小时请求），尾部至少覆盖 200 小时。
+        return (!hasValidBegin || (firstTs <= beginNum + 3 * 3600 && lastTs >= beginNum + (Math.min(steps, 200) - 1) * 3600)) && Array.isArray(series.skycon) && series.skycon.length >= 200;
     }
 
     #DailyCacheHit(dailysteps, begin) {
@@ -861,14 +848,16 @@ export default class ColorfulClouds {
             `${beginHour !== undefined ? `steps=273&dsteps=11&begin=${beginHour}` : "steps=273&dsteps=11"}&h=${needHourly ? 1 : 0}&d=${needDaily ? 1 : 0}`,
             2,
         );
-        let shared = inflightWeathers.get(weatherKey);
+        let shared = isWorkersRuntime() ? undefined : inflightWeathers.get(weatherKey);
         if (!shared) {
             shared = this.#PrefetchWeatherOnce({ begin, beginHour, hasBegin, needHourly, needDaily, needRealtime, needMinutely });
-            inflightWeathers.set(weatherKey, shared);
-            const cleanup = () => {
-                if (inflightWeathers.get(weatherKey) === shared) inflightWeathers.delete(weatherKey);
-            };
-            shared.then(cleanup, cleanup);
+            if (!isWorkersRuntime()) {
+                inflightWeathers.set(weatherKey, shared);
+                const cleanup = () => {
+                    if (inflightWeathers.get(weatherKey) === shared) inflightWeathers.delete(weatherKey);
+                };
+                shared.then(cleanup, cleanup);
+            }
         }
         this.#state.inflight.weather = (async () => {
             try {
@@ -1087,9 +1076,9 @@ export default class ColorfulClouds {
             const cache = globalThis.caches?.default;
             if (!cache) return undefined;
             try {
-                const cached = await cache.match(new Request(cacheKey, { method: "GET" }));
+                const cached = await matchCacheWithTimeout(cache, new Request(cacheKey, { method: "GET" }));
                 if (!cached) return undefined;
-                const parsed = await cached.json();
+                const parsed = await readCachedJsonWithTimeout(cached);
                 if (!isCacheableBody(parsed, "minutely")) return undefined;
                 const cachedAt = parseCachedAt(cached.headers?.get?.("X-Cached-At"));
                 // 年龄头缺失/无效按软过期处理（与 #TryCacheFast 同口径），触发 SWR 而非永久新鲜。
