@@ -1833,7 +1833,16 @@ export default class QWeather {
         return pollutants;
     }
 
+    #currentAirQualityCache = new Map();
+
     async CurrentAirQuality(forcePrimaryPollutant = true) {
+        const key = Boolean(forcePrimaryPollutant);
+        if (!this.#currentAirQualityCache.has(key)) this.#currentAirQualityCache.set(key, this.#CurrentAirQualityOnce(forcePrimaryPollutant));
+        const result = await this.#currentAirQualityCache.get(key);
+        return JSON.parse(JSON.stringify(result));
+    }
+
+    async #CurrentAirQualityOnce(forcePrimaryPollutant = true) {
         // 判断可用性：当前数据源不支持这个国家/地区
         if (!this.#Config.Availability.AirQuality.includes(this.country)) {
             Console.warn("CurrentAirQuality", `Unsupported country: ${this.country}`);

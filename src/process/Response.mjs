@@ -1878,7 +1878,7 @@ async function InjectComparison(airQuality, currentIndexProvider, Settings, Cach
             }
         }
 
-        Console.error("colorfulCloudsComparison", `无法从彩云天气获取${yesterdayAirQuality.metadata.temporarilyUnavailable ? "昨日" : "今日"}的空气质量数据`);
+        Console.warn("colorfulCloudsComparison", `无法从彩云天气获取${yesterdayAirQuality.metadata.temporarilyUnavailable ? "昨日" : "今日"}的空气质量数据`);
         return {
             ...yesterdayAirQuality,
             metadata: getMetadata(true),

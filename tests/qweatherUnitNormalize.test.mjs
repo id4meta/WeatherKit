@@ -70,3 +70,24 @@ test("ColorfulClouds YesterdayAirQuality aqi.chn=0 does not return categoryIndex
         assert.equal(result.metadata.temporarilyUnavailable, true);
     });
 });
+
+test("same instance CurrentAirQuality(true) twice runs CreatePollutants once", async () => {
+    let fetches = 0;
+    await withFetch(async () => { fetches++; return new Response(JSON.stringify(variantBody)); }, async () => {
+        const qw = new QWeather(params, "k");
+        const lines = [];
+        const orig = console.info;
+        console.info = (...a) => lines.push(a.join(" "));
+        try {
+            const first = await qw.CurrentAirQuality(true);
+            first.pollutants.length = 0; // 下游就地修改不污染缓存
+            QWeather.clearAirCurrentL1Cache(); // 清跨请求缓存，排除 L1 掩盖重复解析
+            const second = await qw.CurrentAirQuality(true);
+            assert.equal(second.pollutants.length, 6);
+            assert.equal(second.primaryPollutant, "PM2_5");
+        } finally { console.info = orig; }
+        assert.equal(fetches, 1);
+        const creates = lines.filter(l => l.includes("☑️ CreatePollutants") && !l.includes("V7")).length;
+        if (creates > 0) assert.equal(creates, 1);
+    });
+});
