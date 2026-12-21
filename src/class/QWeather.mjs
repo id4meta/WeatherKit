@@ -102,6 +102,10 @@ const airCurrentL1Set = (key, text, expiresAt) => {
     while (airCurrentL1.size > MAX_AIR_CURRENT_L1) airCurrentL1.delete(airCurrentL1.keys().next().value);
 };
 const isCacheableAirCurrent = body => Boolean(body) && body.error === undefined && Array.isArray(body.pollutants);
+// 429/403 风控熔断：模块级 L1 标记（按 endpoint 账号级），TTL 10 分钟内直接返回空、
+// 不发上游请求，避免超额/欠费时持续触发和风风控；5xx 与超时不熔断、不缓存。
+const AIR_CURRENT_BREAKER_TTL_MS = 10 * 60 * 1000;
+const airCurrentBreaker = new Map();
 
 // 城市网格缓存：模块级 L1 与 Edge Cache L2 双层，30 天新鲜度；
 // 无持久存储的云端环境靠这两层避免每次回源。
@@ -149,6 +153,7 @@ export default class QWeather {
 
     static clearAirCurrentL1Cache() {
         airCurrentL1.clear();
+        airCurrentBreaker.clear();
     }
 
     static clearHistoricalAirCache() {
@@ -1149,6 +1154,11 @@ export default class QWeather {
     }
 
     async #AirQualityCurrentOnce(cacheKey) {
+        const breakerUntil = airCurrentBreaker.get(this.endpoint);
+        if (breakerUntil && Date.now() < breakerUntil) {
+            Console.warn("AirQualityCurrent", "Circuit breaker open (429/403), skipping upstream");
+            return undefined;
+        }
         const cache = globalThis.caches?.default;
         if (cache) {
             try {
@@ -1165,12 +1175,20 @@ export default class QWeather {
                 }
             } catch {}
         }
+        const lat = Number(this.latitude), lon = Number(this.longitude);
         const request = {
-            url: `${this.endpoint}/airquality/v1/current/${this.latitude}/${this.longitude}`,
+            url: `${this.endpoint}/airquality/v1/current/${Number.isFinite(lat) ? lat.toFixed(2) : this.latitude}/${Number.isFinite(lon) ? lon.toFixed(2) : this.longitude}`,
             headers: this.headers,
         };
         try {
-            const body = await QWeather.#FetchWithTimeout(request, 3500).then(response => JSON.parse(response?.body ?? "{}"));
+            const response = await QWeather.#FetchWithTimeout(request, 3500);
+            const body = JSON.parse(response?.body ?? "{}");
+            const status = Number(response?.statusCode ?? response?.status ?? body?.error?.status);
+            if (status === 429 || status === 403) {
+                airCurrentBreaker.set(this.endpoint, Date.now() + AIR_CURRENT_BREAKER_TTL_MS);
+                Console.warn("AirQualityCurrent", `Upstream ${status}, circuit breaker open for 10 minutes`);
+                return undefined;
+            }
             if (body?.error !== undefined) throw Error(JSON.stringify(body?.error, null, 2));
             if (!Array.isArray(body?.pollutants)) throw Error("pollutants is not an array");
             const cachedAt = Date.now();
@@ -1748,7 +1766,9 @@ export default class QWeather {
                     default:
                         return { pollutantType, amount: value, units: this.#Config.Units[unit], index: scaleCode ? (indexObj?.aqi ?? -1) : undefined };
                 }
-            });
+            })
+            // 过滤 nmhc 等未映射污染物，防止 undefined 进入 FlatBuffer 编码
+            .filter(p => p.pollutantType && p.units);
 
         Console.info("✅ CreatePollutants");
         return pollutants;

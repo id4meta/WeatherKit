@@ -1723,6 +1723,12 @@ async function InjectPollutants(Settings, enviroments) {
     switch (Settings?.AirQuality?.Current?.Pollutants?.Provider) {
         case "QWeather": {
             const currentAirQuality = await enviroments.qWeather.CurrentAirQuality();
+            // 和风不可用（空结果/熔断/temporarilyUnavailable）时回落彩云三级兜底
+            if (!currentAirQuality || Object.keys(currentAirQuality).length === 0 || currentAirQuality.metadata?.temporarilyUnavailable === true) {
+                const fallback = await enviroments.colorfulClouds.CurrentAirQuality(false);
+                Console.info("✅ InjectPollutants", "QWeather unavailable, fell back to ColorfulClouds");
+                return fallback;
+            }
             Console.info("✅ InjectPollutants");
             return currentAirQuality;
         }
@@ -1750,6 +1756,11 @@ async function InjectIndex(airQuality, Settings, enviroments) {
     switch (Settings?.AirQuality?.Current?.Index?.Provider) {
         case "QWeather": {
             const currentAirQuality = await enviroments.qWeather.CurrentAirQuality(Settings.AirQuality.Current.Index.ForceCNPrimaryPollutants);
+            if (!currentAirQuality || Object.keys(currentAirQuality).length === 0 || currentAirQuality.metadata?.temporarilyUnavailable === true) {
+                const fallback = await enviroments.colorfulClouds.CurrentAirQuality(false, Settings.AirQuality.Current.Index.ForceCNPrimaryPollutants);
+                Console.info("✅ InjectIndex", "QWeather unavailable, fell back to ColorfulClouds");
+                return fallback;
+            }
             Console.info("✅ InjectIndex");
             return currentAirQuality;
         }

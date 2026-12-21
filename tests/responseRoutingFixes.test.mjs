@@ -140,7 +140,7 @@ test("P0-5 v2 injectors preserve Apple data on provider throw or temporarilyUnav
 // P0-5(1): qweatherComparison 在 IndexProvider=QWeather（未传 pollutantsToAirQuality）时不抛 TypeError，
 // 且 CurrentAirQuality 不再错位收到 locationInfo。
 test("P0-5 qweatherComparison without pollutantsToAirQuality computes comparison", async t => {
-    globalThis.$argument.AirQuality = { Comparison: { Yesterday: { IndexProvider: "QWeather" } } };
+    globalThis.$argument.AirQuality = { Current: { Pollutants: { Provider: "ColorfulClouds" }, Index: { Provider: "ColorfulCloudsCN" } }, Comparison: { Yesterday: { IndexProvider: "QWeather" } } };
     const pollutants = [{ pollutantType: "PM2_5", amount: 35, units: "MICROGRAMS_PER_CUBIC_METER" }];
     let aqCalls = 0;
     t.mock.method(ColorfulClouds.prototype, "CurrentAirQuality", async () => {

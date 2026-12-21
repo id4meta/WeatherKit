@@ -7,7 +7,7 @@ export default {
             WeatherAlerts: { Provider: "QWeather" },
             NextHour: { Provider: "ColorfulClouds" },
             AirQuality: {
-                Current: { Pollutants: { Provider: "ColorfulClouds", Units: { Replace: ["HJ6332012"], Mode: "Force_ugm3" } }, Index: { Replace: ["HJ6332012"], Provider: "ColorfulCloudsCN", ForceCNPrimaryPollutants: true } },
+                Current: { Pollutants: { Provider: "QWeather", Units: { Replace: ["HJ6332012"], Mode: "Force_ugm3" } }, Index: { Replace: ["HJ6332012"], Provider: "QWeather", ForceCNPrimaryPollutants: true } },
                 Comparison: { ReplaceWhenCurrentChange: false, Yesterday: { PollutantsProvider: "QWeather", IndexProvider: "ColorfulCloudsCN" } },
                 Calculate: { Algorithm: "WAQI_InstantCast_CN", AllowOverRange: true },
             },
