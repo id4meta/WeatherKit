@@ -66,7 +66,7 @@ test("empty shell metadata not reused, injected metadata preferred", async () =>
     assert.equal(result.metadata.shellOnly, undefined);
     assert.notEqual(result.metadata.expireTime, "2000-01-01T00:00:00Z");
     assert.notEqual(result.metadata.providerName, "Apple");
-    assert.match(result.metadata.attributionUrl, /apple\.com/);
+    assert.equal(result.metadata.attributionUrl, "https://github.com/id4meta/WeatherKit");
     assert.equal(result.metadata.temporarilyUnavailable, false);
 });
 
