@@ -1713,6 +1713,8 @@ export async function InjectAirQuality(airQuality, Settings, Caches, enviroments
     // 原厂空壳（temporarilyUnavailable=true、污染物为空，偏远县域常见）注入成功后
     // 必须清除不可用标记，否则调用方据此拒绝 patch、整包走回落短 TTL（叶城实测）。
     else if ((needPollutants || indexInjected) && hasUsableIndex) airQuality.metadata.temporarilyUnavailable = false;
+    // 方案 A：国内 HJ6332012 有效时 isSignificant 固定 true（原厂紧凑横幅）。
+    if (hasUsableIndex && airQuality.metadata.temporarilyUnavailable !== true && AirQuality.ScaleMatches(airQuality.scale, AirQuality.Config.Scales.HJ6332012.weatherKitScale.name)) airQuality.isSignificant = true;
     if (Console.logLevel === "DEBUG" || Console.logLevel === "ALL") Console.debug(`airQuality: ${JSON.stringify(airQuality, null, 2)}`);
     return airQuality;
 }
@@ -1807,10 +1809,8 @@ async function InjectComparison(airQuality, currentIndexProvider, Settings, Cach
                 return result;
             }
             case "QWeather": {
-                // 和风当前 AQI 已切 EPA_NowCast；scale 在场时以 scale 为准，避免昨日 CN 口径混比。
-                const result = currentScale ? AirQuality.ScaleMatches(currentScale, AirQuality.Config.Scales.HJ6332012.weatherKitScale.name) : true;
-                Console.info("✅ isHJ6332012", result);
-                return result;
+                Console.info("✅ isHJ6332012", true);
+                return true;
             }
             case "ColorfulCloudsCN": {
                 Console.info("✅ isHJ6332012", true);
@@ -1835,11 +1835,6 @@ async function InjectComparison(airQuality, currentIndexProvider, Settings, Cach
         Console.info("☑️ isEPA454_B18007", `currentIndexProvider: ${currentIndexProvider}`);
 
         switch (currentIndexProvider) {
-            case "QWeather": {
-                const result = AirQuality.ScaleMatches(currentScale, AirQuality.Config.Scales.EPA_NowCast.weatherKitScale.name);
-                Console.info("✅ isEPA454_B18007", result);
-                return result;
-            }
             case "WAQI":
             case "ColorfulCloudsUS": {
                 Console.info("✅ isEPA454_B18007", true);
@@ -1994,16 +1989,12 @@ async function InjectComparison(airQuality, currentIndexProvider, Settings, Cach
             return { metadata: { temporarilyUnavailable: true }, previousDayComparison: UNKNOWN };
         }
         case "QWeather": {
-            const isEPA = isEPA454_B18007(currentIndexProvider, airQuality?.scale);
-            const pollutantsToAirQuality = isEPA ? yesterday => AirQuality.Pollutants2AQI(yesterday, Settings, { algorithm: "WAQI_InstantCast_US" }) : undefined;
-            const comparisonAirQuality = await qweatherComparison(isHJ6332012(currentIndexProvider, airQuality?.scale, Settings) || isEPA ? airQuality?.categoryIndex : undefined, pollutantsToAirQuality);
+            const comparisonAirQuality = await qweatherComparison(isHJ6332012(currentIndexProvider, airQuality?.scale, Settings) ? airQuality?.categoryIndex : undefined);
             Console.info("✅ InjectComparison");
             return comparisonAirQuality;
         }
         case "ColorfulCloudsCN": {
-            // 当前为 EPA_NowCast 时昨日改走彩云美标（useUsa=true），不与 CN 昨日混比。
-            const isEPA = isEPA454_B18007(currentIndexProvider, airQuality?.scale);
-            const comparisonAirQuality = await colorfulCloudsComparison(isEPA, isHJ6332012(currentIndexProvider, airQuality?.scale, Settings) || isEPA ? airQuality?.categoryIndex : undefined);
+            const comparisonAirQuality = await colorfulCloudsComparison(false, isHJ6332012(currentIndexProvider, airQuality?.scale, Settings) ? airQuality?.categoryIndex : undefined);
             Console.info("✅ InjectComparison");
             return comparisonAirQuality;
         }

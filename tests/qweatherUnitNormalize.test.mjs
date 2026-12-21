@@ -48,11 +48,12 @@ test("unit variants normalized: pollutants produced, CO mg/m³ converted to μg/
     });
 });
 
-test("cn-mee only: EPA_NowCast primaryPollutant recalculated from pollutants", async () => {
+test("cn-mee only: HJ6332012 primaryPollutant recalculated, isSignificant true", async () => {
     await withFetch(async () => new Response(JSON.stringify(variantBody)), async () => {
         const result = await new QWeather(params, "k").CurrentAirQuality(true);
-        assert.equal(result.scale, "EPA_NowCast");
-        assert.ok(result.index > 50);
+        assert.equal(result.scale, "HJ6332012");
+        assert.equal(result.index, 42);
+        assert.equal(result.isSignificant, true);
         assert.equal(result.primaryPollutant, "PM2_5");
     });
 });
