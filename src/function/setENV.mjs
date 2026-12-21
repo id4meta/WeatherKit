@@ -98,7 +98,7 @@ export { logLevelIsolationReady };
 // 无则直通 fn（Surge 等环境保持原全局行为）。
 export async function runWithLogLevelContext(fn) {
     await logLevelIsolationReady;
-    return logLevelStorage ? logLevelStorage.run({}, fn) : fn();
+    return logLevelStorage ? logLevelStorage.run({ logLevel: "WARN" }, fn) : fn();
 }
 
 
