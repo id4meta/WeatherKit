@@ -539,7 +539,7 @@ export default class ColorfulClouds {
         return null;
     }
 
-    async #RealTime({ skipWeatherWait = false } = {}) {
+    async #RealTime({ skipWeatherWait = false, skipL2Check = false } = {}) {
         Console.info("☑️ RealTime");
 
         if (this.#state.cache.realtime?.result?.realtime?.status === "ok") {
@@ -550,7 +550,7 @@ export default class ColorfulClouds {
             url: `${this.endpoint}/realtime?lang=${this.language}&unit=metric:v2&alert=true`,
             headers: this.headers,
         };
-        const fastRealtime = (l1GetFresh(this.#BuildCacheKey("realtime", "", 2)) || globalThis.caches?.default) ? await this.#TryCacheFast(
+        const fastRealtime = (l1GetFresh(this.#BuildCacheKey("realtime", "", 2)) || (!skipL2Check && globalThis.caches?.default)) ? await this.#TryCacheFast(
             "realtime",
             this.#BuildCacheKey("realtime", "", 2),
             CACHE_TTL.REALTIME_SOFT,
@@ -626,7 +626,7 @@ export default class ColorfulClouds {
         return this.#state.inflight.realtime;
     }
 
-    async #FetchMinutely({ skipWeatherWait = false } = {}) {
+    async #FetchMinutely({ skipWeatherWait = false, skipL2Check = false } = {}) {
         Console.info("☑️ FetchMinutely");
 
         if (isCacheableBody(this.#state.cache.minutely, "minutely")) {
@@ -637,7 +637,7 @@ export default class ColorfulClouds {
             url: `${this.endpoint}/minutely?unit=metric:v2&lang=${this.language}`,
             headers: this.headers,
         };
-        const fastMinutely = (l1GetFresh(this.#BuildCacheKey("minutely", "", 2)) || globalThis.caches?.default) ? await this.#TryCacheFast(
+        const fastMinutely = (l1GetFresh(this.#BuildCacheKey("minutely", "", 2)) || (!skipL2Check && globalThis.caches?.default)) ? await this.#TryCacheFast(
             "minutely",
             this.#BuildCacheKey("minutely", "", 2),
             CACHE_TTL.MINUTELY_SOFT,
@@ -864,8 +864,8 @@ export default class ColorfulClouds {
                 const bundle = await shared;
                 this.#PopulateFromWeatherBundle(bundle);
                 if (bundle?.semiWarm) {
-                    if (needRealtime) this.#RealTime({ skipWeatherWait: true }).catch(() => {});
-                    if (needMinutely) this.#FetchMinutely({ skipWeatherWait: true }).catch(() => {});
+                    if (needRealtime) this.#RealTime({ skipWeatherWait: true, skipL2Check: !bundle.realtimeHit }).catch(() => {});
+                    if (needMinutely) this.#FetchMinutely({ skipWeatherWait: true, skipL2Check: !bundle.minutelyHit }).catch(() => {});
                 }
                 return bundle?.body;
             } catch (error) {
@@ -910,16 +910,26 @@ export default class ColorfulClouds {
         try {
             let hourlyFresh = false;
             let dailyFresh = false;
+            let realtimeHit = false;
+            let minutelyHit = false;
             {
                 // realtime/minutely 快查与 hourly/daily 同批并行：冷 isolate 暖 L2 时
                 // 四路 L2 读取重叠，不再等聚合包后串行多付一个 L2 RTT；快查只暖 L1，
                 // 后续 RealTime/FetchMinutely 快查直接命中 L1（半热路径亦然）。
                 const checks = [];
                 if (needRealtime) {
-                    checks.push(this.#PrefetchKindCheck("realtime", this.#BuildCacheKey("realtime", "", 2), CACHE_TTL.REALTIME_SOFT * 1000, CACHE_TTL.REALTIME_HARD * 1000, () => this.#FetchWithTimeout({ url: `${this.endpoint}/realtime?lang=${this.language}&unit=metric:v2&alert=true`, headers: this.headers }, FETCH_TIMEOUT_MS.LIGHT).then(response => JSON.parse(response?.body ?? "{}"))));
+                    checks.push(
+                        this.#PrefetchKindCheck("realtime", this.#BuildCacheKey("realtime", "", 2), CACHE_TTL.REALTIME_SOFT * 1000, CACHE_TTL.REALTIME_HARD * 1000, () => this.#FetchWithTimeout({ url: `${this.endpoint}/realtime?lang=${this.language}&unit=metric:v2&alert=true`, headers: this.headers }, FETCH_TIMEOUT_MS.LIGHT).then(response => JSON.parse(response?.body ?? "{}"))).then(hit => {
+                            realtimeHit = Boolean(hit);
+                        }),
+                    );
                 }
                 if (needMinutely) {
-                    checks.push(this.#PrefetchKindCheck("minutely", this.#BuildCacheKey("minutely", "", 2), CACHE_TTL.MINUTELY_SOFT * 1000, CACHE_TTL.MINUTELY_HARD * 1000, () => this.#FetchWithTimeout({ url: `${this.endpoint}/minutely?unit=metric:v2&lang=${this.language}`, headers: this.headers }, FETCH_TIMEOUT_MS.LIGHT).then(response => JSON.parse(response?.body ?? "{}"))));
+                    checks.push(
+                        this.#PrefetchKindCheck("minutely", this.#BuildCacheKey("minutely", "", 2), CACHE_TTL.MINUTELY_SOFT * 1000, CACHE_TTL.MINUTELY_HARD * 1000, () => this.#FetchWithTimeout({ url: `${this.endpoint}/minutely?unit=metric:v2&lang=${this.language}`, headers: this.headers }, FETCH_TIMEOUT_MS.LIGHT).then(response => JSON.parse(response?.body ?? "{}"))).then(hit => {
+                            minutelyHit = Boolean(hit);
+                        }),
+                    );
                 }
                 if (needHourly) {
                     checks.push(
@@ -951,7 +961,7 @@ export default class ColorfulClouds {
             const needDailyFetch = needDaily && !dailyCached;
             if (!needHourlyFetch && !needDailyFetch) {
                 Console.info("✅ prefetchWeather", "semi-warm hit, skip /weather");
-                return { hourlyCached, dailyCached, semiWarm: true };
+                return { hourlyCached, dailyCached, semiWarm: true, realtimeHit, minutelyHit };
             }
             const request = {
                 url: `${this.endpoint}/weather?dailysteps=11&hourlysteps=273&unit=metric:v2&lang=${this.language}&alert=true${hasBegin ? `&begin=${begin}` : ""}`,

@@ -1679,8 +1679,10 @@ export async function InjectAirQuality(airQuality, Settings, Caches, enviroments
                 resolve({ ...injectedIndex, previousDayComparison: weatherKitComparison });
             }, COMPARISON_TIMEOUT_MS);
         });
-        const task = InjectComparison(injectedIndex, currentIndexProvider, Settings, Caches, enviroments);
-        task.catch(() => {});
+        const task = InjectComparison(injectedIndex, currentIndexProvider, Settings, Caches, enviroments).catch(error => {
+            Console.warn("InjectAirQuality", `InjectComparison failed, keeping Apple comparison: ${error?.name ?? "Error"}`);
+            return { ...injectedIndex, previousDayComparison: weatherKitComparison };
+        });
         return Promise.race([task, timeoutPromise]).finally(() => clearTimeout(timeoutId));
     };
     const injectedComparison = needInjectComparison ? await runComparisonWithTimeout() : { ...injectedIndex, previousDayComparison: weatherKitComparison };

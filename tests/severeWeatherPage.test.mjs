@@ -1018,6 +1018,7 @@ test("the request scripts force QWeatherWeb for page identifiers regardless of t
                 WeatherAlerts: { Provider: provider },
             };
             for (const handler of [processRequest, processRequestDev]) {
+                QWeather.clearWeatherAlertCache();
                 const { $response } = await handler({
                     method: "GET",
                     url: "https://weatherkit.apple.com/api/v1/weatherAlerts?lang=zh-CN&ids=jianye-101190110",
@@ -1077,6 +1078,7 @@ test("the request scripts route coordinate identifiers through QWeather Alert AP
                 WeatherAlerts: { Provider: provider },
             };
             for (const handler of [processRequest, processRequestDev]) {
+                QWeather.clearWeatherAlertCache();
                 const { $response } = await handler({
                     method: "GET",
                     url: "https://weatherkit.apple.com/api/v1/weatherAlerts?lang=zh-CN&ids=32.115,118.814",
