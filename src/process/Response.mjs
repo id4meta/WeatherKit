@@ -704,27 +704,6 @@ export async function Response($request, $response) {
                                     });
                                     sanitizeResponseMetadata(body, patch);
                                     applyWkSourceHeader($response, enviroments);
-                                    // [TEMP EXP] 下沉 AQI 控制变量实验：仅命中拉萨(29.65, 91.17) ±0.35°
-                                    if (Math.abs(Number(parameters.latitude) - 29.65) < 0.35 && Math.abs(Number(parameters.longitude) - 91.17) < 0.35) {
-                                        const baseAQ = patch.airQuality ?? body.airQuality;
-                                        if (baseAQ?.metadata) {
-                                            const expMeta = { ...baseAQ.metadata, providerName: "BreezoMeter", sourceType: "MODELED", temporarilyUnavailable: false };
-                                            delete expMeta.language;
-                                            delete expMeta.providerLogo;
-                                            patch.airQuality = {
-                                                ...baseAQ,
-                                                metadata: expMeta,
-                                                scale: "EPA_NowCast.2609",
-                                                index: 44,
-                                                categoryIndex: 1,
-                                                isSignificant: false,
-                                                primaryPollutant: "PM2_5",
-                                                pollutants: baseAQ.pollutants?.length ? baseAQ.pollutants : [{ pollutantType: "PM2_5", amount: 11, units: "MICROGRAMS_PER_CUBIC_METER" }],
-                                                previousDayComparison: AirQuality.Config.CompareCategoryIndexes.SAME,
-                                            };
-                                            $response.headers["X-WK-AQ-Exp"] = "epa-isomorphic";
-                                        }
-                                    }
                                     if (fallbackDataSets.length > 0) {
                                         // 截断回落数据集 expireTime 并纳入 patch 重编码；解码失败
                                         // 的数据集 body 无对象可截断，只靠短 TTL 头降级。
