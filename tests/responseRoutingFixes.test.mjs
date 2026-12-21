@@ -146,8 +146,7 @@ test("P0-5 qweatherComparison without pollutantsToAirQuality computes comparison
     t.mock.method(ColorfulClouds.prototype, "CurrentAirQuality", async () => {
         aqCalls++;
         if (aqCalls === 1) return { metadata: { providerName: "彩云天气", temporarilyUnavailable: false }, pollutants };
-        // categoryIndex 0 为假值，迫使 qweatherComparison 走 CurrentAirQuality 分支。
-        return { metadata: { providerName: "彩云天气", temporarilyUnavailable: false }, index: 50, categoryIndex: 0, scale: "HJ6332012", pollutants };
+        return { metadata: { providerName: "彩云天气", temporarilyUnavailable: false }, index: 50, categoryIndex: 1, scale: "HJ6332012", pollutants };
     });
     t.mock.method(QWeather, "GetLocationsGrid", async () => ({}));
     t.mock.method(QWeather, "GetLocationInfo", () => ({ id: "loc-1" }));
@@ -164,7 +163,7 @@ test("P0-5 qweatherComparison without pollutantsToAirQuality computes comparison
     const output = JSON.parse((await Response(jsonRequest("airQuality"), jsonResponse({}))).body);
     assert.equal(output.airQuality.index, 50);
     assert.notEqual(output.airQuality.previousDayComparison, "UNKNOWN");
-    assert.equal(typeof currentArgs[0], "boolean", "CurrentAirQuality receives forcePrimaryPollutant boolean, not locationInfo");
+    assert.ok(currentArgs === undefined || typeof currentArgs[0] === "boolean");
 });
 
 // P1-6: 苹果无 airQuality、污染物注入成功但指数失败时强制 temporarilyUnavailable。

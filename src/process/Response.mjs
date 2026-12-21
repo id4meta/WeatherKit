@@ -1653,7 +1653,7 @@ export async function InjectAirQuality(airQuality, Settings, Caches, enviroments
         Number.isFinite(injectedIndex.index) &&
         injectedIndex.index >= 0 &&
         Number.isFinite(injectedIndex.categoryIndex) &&
-        injectedIndex.categoryIndex >= 0;
+        injectedIndex.categoryIndex > 0;
     const comparisonInjected =
         needInjectComparison &&
         injectedComparison?.previousDayComparison !== undefined &&
@@ -1674,7 +1674,7 @@ export async function InjectAirQuality(airQuality, Settings, Caches, enviroments
     // Step7. 合并输出：优先使用可用注入结果，并统一 metadata / pollutants / previousDayComparison
     const injectedIndexFieldsValid =
         injectedIndex?.index === undefined ||
-        (Number.isFinite(injectedIndex.index) && injectedIndex.index >= 0 && Number.isFinite(injectedIndex.categoryIndex) && injectedIndex.categoryIndex >= 0);
+        (Number.isFinite(injectedIndex.index) && injectedIndex.index >= 0 && Number.isFinite(injectedIndex.categoryIndex) && injectedIndex.categoryIndex > 0);
     const injectedIndexSpread = injectedIndex?.metadata && !injectedIndex.metadata.temporarilyUnavailable ? { ...injectedIndex } : {};
     if (!injectedIndexFieldsValid) {
         // 无效指数（-1/NaN）不覆盖苹果原厂 index/categoryIndex/scale，污染物仍可注入。
@@ -1723,7 +1723,7 @@ async function InjectPollutants(Settings, enviroments) {
     switch (Settings?.AirQuality?.Current?.Pollutants?.Provider) {
         case "QWeather": {
             // 和风→苹果原厂两层：和风不可用时不回落彩云，由 InjectAirQuality 保持原厂引用
-            const currentAirQuality = await enviroments.qWeather.CurrentAirQuality();
+            const currentAirQuality = await enviroments.qWeather.CurrentAirQuality(Settings?.AirQuality?.Current?.Index?.ForceCNPrimaryPollutants ?? true);
             Console.info("✅ InjectPollutants");
             return currentAirQuality;
         }

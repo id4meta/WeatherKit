@@ -94,18 +94,20 @@ const airCurrentL1Get = key => {
     if (!entry) return undefined;
     if (Date.now() >= entry.expiresAt) { airCurrentL1.delete(key); return undefined; }
     airCurrentL1.delete(key); airCurrentL1.set(key, entry);
-    return entry.text;
+    return entry;
 };
 const airCurrentL1Set = (key, text, expiresAt) => {
     if (airCurrentL1.has(key)) airCurrentL1.delete(key);
     airCurrentL1.set(key, { text, expiresAt });
     while (airCurrentL1.size > MAX_AIR_CURRENT_L1) airCurrentL1.delete(airCurrentL1.keys().next().value);
 };
-const isCacheableAirCurrent = body => Boolean(body) && body.error === undefined && Array.isArray(body.pollutants);
+const isCacheableAirCurrent = body => Boolean(body) && body.error === undefined && Array.isArray(body.pollutants) && body.pollutants.length > 0 && Array.isArray(body.indexes) && body.indexes.length > 0;
 // 429/403 风控熔断：模块级 L1 标记（按 endpoint 账号级），TTL 10 分钟内直接返回空、
 // 不发上游请求，避免超额/欠费时持续触发和风风控；5xx 与超时不熔断、不缓存。
 const AIR_CURRENT_BREAKER_TTL_MS = 10 * 60 * 1000;
 const airCurrentBreaker = new Map();
+// 熔断键含 token 短哈希（FNV-1a），多租户共享 endpoint 不串扰；不打印原 token。
+const tokenShortHash = token => { let h = 0x811c9dc5; const str = String(token ?? ""); for (let i = 0; i < str.length; i++) { h ^= str.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0; } return h.toString(16).padStart(8, "0"); };
 
 // 城市网格缓存：模块级 L1 与 Edge Cache L2 双层，30 天新鲜度；
 // 无持久存储的云端环境靠这两层避免每次回源。
@@ -172,7 +174,9 @@ export default class QWeather {
         Console.log(`🟧 ${this.Name} v${this.Version}`);
         // Host 白名单：非法 Host 回退官方域名，防止凭据外泄至第三方域名。
         this.endpoint = `https://${sanitizeQWeatherHost(host)}`;
-        this.headers = typeof token === "string" && token.split(".").length === 3 ? { Authorization: `Bearer ${token}` } : { "X-QW-Api-Key": token };
+        const trimmedToken = typeof token === "string" ? token.trim() : token;
+        this.headers = typeof trimmedToken === "string" && /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(trimmedToken) ? { Authorization: `Bearer ${trimmedToken}` } : { "X-QW-Api-Key": token };
+        this.breakerKey = `${this.endpoint}#${tokenShortHash(trimmedToken)}`;
         this.waitUntil = typeof waitUntil === "function" ? waitUntil : undefined;
         this.version = parameters.version;
         this.language =
@@ -186,10 +190,6 @@ export default class QWeather {
         this.country = parameters.country;
         this.weatherKitLanguage = String(parameters.weatherKitLanguage ?? parameters.language ?? "").trim() || "zh-CN";
     }
-
-    #cache = {
-        airQualityCurrent: {},
-    };
 
     #airQualityCurrentInflight = null;
 
@@ -1130,36 +1130,30 @@ export default class QWeather {
 
     async #AirQualityCurrent() {
         Console.info("☑️ AirQualityCurrent");
-        if (this.#cache.airQualityCurrent?.metadata?.tag && !this.#cache.airQualityCurrent?.error) {
-            Console.info("✅ AirQualityCurrent", "Using cache");
-            return this.#cache.airQualityCurrent;
-        }
         const lat = Number(this.latitude), lon = Number(this.longitude);
         const cacheKey = `https://cache.internal/qweather/air-current/${encodeURIComponent(this.endpoint)}/${Number.isFinite(lat) ? lat.toFixed(2) : this.latitude},${Number.isFinite(lon) ? lon.toFixed(2) : this.longitude}`;
-        const l1Text = airCurrentL1Get(cacheKey);
-        if (l1Text !== undefined) {
+        const l1Entry = airCurrentL1Get(cacheKey);
+        if (l1Entry !== undefined) {
             Console.info("✅ AirQualityCurrent", "Using L1 cache");
-            const body = JSON.parse(l1Text);
-            this.#cache.airQualityCurrent = body;
-            return cloneCacheValue(body);
+            return { body: JSON.parse(l1Entry.text), expiresAt: l1Entry.expiresAt };
         }
         const inflight = airCurrentInflight.get(cacheKey);
         if (inflight) {
-            const text = await inflight;
-            return text === undefined ? {} : JSON.parse(text);
+            const result = await inflight;
+            return result === undefined ? { body: {} } : { body: JSON.parse(result.text), expiresAt: result.expiresAt };
         }
         const task = this.#AirQualityCurrentOnce(cacheKey);
         airCurrentInflight.set(cacheKey, task);
         try {
-            const text = await task;
-            return text === undefined ? {} : JSON.parse(text);
+            const result = await task;
+            return result === undefined ? { body: {} } : { body: JSON.parse(result.text), expiresAt: result.expiresAt };
         } finally {
             if (airCurrentInflight.get(cacheKey) === task) airCurrentInflight.delete(cacheKey);
         }
     }
 
     async #AirQualityCurrentOnce(cacheKey) {
-        const breakerUntil = airCurrentBreaker.get(this.endpoint);
+        const breakerUntil = airCurrentBreaker.get(this.breakerKey);
         if (breakerUntil && Date.now() < breakerUntil) {
             Console.warn("AirQualityCurrent", "Circuit breaker open (429/403), skipping upstream");
             return undefined;
@@ -1175,7 +1169,7 @@ export default class QWeather {
                         const text = JSON.stringify(parsed.body);
                         airCurrentL1Set(cacheKey, text, expiresAt);
                         Console.info("✅ AirQualityCurrent", "Using L2 cache");
-                        return text;
+                        return { text, expiresAt };
                     }
                 }
             } catch {}
@@ -1187,19 +1181,28 @@ export default class QWeather {
         };
         try {
             const response = await QWeather.#FetchWithTimeout(request, 3500);
-            const body = JSON.parse(response?.body ?? "{}");
-            const status = Number(response?.statusCode ?? response?.status ?? body?.error?.status);
+            const status = Number(response?.statusCode ?? response?.status);
             if (status === 429 || status === 403) {
-                airCurrentBreaker.set(this.endpoint, Date.now() + AIR_CURRENT_BREAKER_TTL_MS);
+                airCurrentBreaker.set(this.breakerKey, Date.now() + AIR_CURRENT_BREAKER_TTL_MS);
                 Console.warn("AirQualityCurrent", `Upstream ${status}, circuit breaker open for 10 minutes`);
                 return undefined;
             }
+            if (response?.ok === false || (Number.isFinite(status) && (status < 200 || status >= 300))) {
+                Console.warn("AirQualityCurrent", `Upstream ${status}, not cached`);
+                return undefined;
+            }
+            const body = JSON.parse(response?.body ?? "{}");
+            const bodyStatus = Number(body?.error?.status);
+            if (bodyStatus === 429 || bodyStatus === 403) {
+                airCurrentBreaker.set(this.breakerKey, Date.now() + AIR_CURRENT_BREAKER_TTL_MS);
+                Console.warn("AirQualityCurrent", `Upstream ${bodyStatus}, circuit breaker open for 10 minutes`);
+                return undefined;
+            }
             if (body?.error !== undefined) throw Error(JSON.stringify(body?.error, null, 2));
-            if (!Array.isArray(body?.pollutants)) throw Error("pollutants is not an array");
+            if (!isCacheableAirCurrent(body)) throw Error("pollutants/indexes empty or invalid, not cached");
             const cachedAt = Date.now();
             const text = JSON.stringify(body);
             airCurrentL1Set(cacheKey, text, cachedAt + AIR_CURRENT_TTL_MS);
-            this.#cache.airQualityCurrent = body;
             if (cache) {
                 const putTask = async () => {
                     try {
@@ -1209,7 +1212,7 @@ export default class QWeather {
                 if (typeof this.waitUntil === "function") { try { this.waitUntil(Promise.resolve().then(putTask)); } catch { await putTask(); } }
                 else await putTask();
             }
-            return text;
+            return { text, expiresAt: cachedAt + AIR_CURRENT_TTL_MS };
         } catch (error) {
             Console.error(`AirQualityCurrent: ${sanitizeErrorMessage(error)}`);
         } finally {
@@ -1755,14 +1758,14 @@ export default class QWeather {
         // 单位归一化：和风实测可能返回上标 ³、µ(U+00B5) 或 ASCII ug/ 变体，
         // 不归一化会使 #Config.Units 查找落空、污染物被 filter 滤空。
         const normalizeUnit = unit => typeof unit === "string"
-            ? unit.trim().replaceAll("³", "3").replaceAll("µ", "μ").replace(/ug\//i, "μg/")
+            ? unit.trim().toLowerCase().replaceAll("³", "3").replaceAll("µ", "μ").replace(/ug\//i, "μg/")
             : unit;
         const rawPollutants = Array.isArray(pollutantsObj) ? pollutantsObj : [];
         const pollutants = rawPollutants
-            .filter(pollutant => pollutant?.concentration && normalizeUnit(pollutant.concentration.unit) !== "ppmC")
+            .filter(pollutant => pollutant?.concentration && normalizeUnit(pollutant.concentration.unit) !== "ppmc")
             .map(({ code, concentration, subIndexes }) => {
                 const unit = normalizeUnit(concentration.unit);
-                const value = concentration.value === null || concentration.value === undefined || concentration.value === "" ? -1 : concentration.value;
+                const value = toFiniteNumber(concentration.value) ?? -1;
                 const pollutantType = this.#Config.Pollutants[code];
                 const indexObj = (Array.isArray(subIndexes) ? subIndexes : []).find(subIndex => subIndex?.code === scaleCode);
                 if (scaleCode && !indexObj) Console.warn("CreatePollutants", `No index for ${pollutantType} was found for required scale`);
@@ -1779,7 +1782,7 @@ export default class QWeather {
                 }
             })
             // 过滤 nmhc 等未映射污染物，防止 undefined 进入 FlatBuffer 编码
-            .filter(p => p.pollutantType && p.units);
+            .filter(p => p.pollutantType && p.pollutantType !== "NOT_AVAILABLE" && p.units);
 
         if (pollutants.length === 0) {
             if (rawPollutants.length > 0) Console.warn("CreatePollutants", `pollutants filtered empty, raw units: ${JSON.stringify(rawPollutants.map(p => p?.concentration?.unit))}`);
@@ -1891,7 +1894,7 @@ export default class QWeather {
         };
 
         Console.info("☑️ CurrentAirQuality");
-        const airQualityCurrent = await this.#AirQualityCurrent();
+        const { body: airQualityCurrent, expiresAt: airCurrentExpiresAt } = await this.#AirQualityCurrent();
         if (!Array.isArray(airQualityCurrent.pollutants)) {
             Console.error("AirQuality", "Failed to get current air quality data.");
             return {
@@ -1957,13 +1960,15 @@ export default class QWeather {
 
         if (airQuality.primaryPollutant === "NOT_AVAILABLE") {
             const calculatedPrimaryPollutant = AirQuality.PrimaryPollutant(particularAirQuality.pollutants, scale.categories);
-            const isNotAvailable = !forcePrimaryPollutant && calculatedPrimaryPollutant.index <= 50;
+            const level1Upper = scale.categories?.ranges?.find(range => range.categoryIndex === 1)?.indexes?.[1] ?? 50;
+            const isNotAvailable = !forcePrimaryPollutant && calculatedPrimaryPollutant.index <= level1Upper;
             if (isNotAvailable) {
-                Console.info("CurrentAirQuality", `Max index of pollutants ${calculatedPrimaryPollutant.pollutantType} = ${calculatedPrimaryPollutant.index} is <= 50, primaryPollutant will be set to NOT_AVAILABLE.`);
+                Console.info("CurrentAirQuality", `Max index of pollutants ${calculatedPrimaryPollutant.pollutantType} = ${calculatedPrimaryPollutant.index} is <= ${level1Upper}, primaryPollutant will be set to NOT_AVAILABLE.`);
             }
             if (!isNotAvailable) airQuality.primaryPollutant = calculatedPrimaryPollutant.pollutantType;
         }
 
+        if (Number.isFinite(airCurrentExpiresAt)) airQuality.metadata.expireTime = Math.min(airQuality.metadata.expireTime, Math.trunc(airCurrentExpiresAt / 1000));
         if (!(Number.isFinite(airQuality.index) && airQuality.index >= 0 && Number.isFinite(airQuality.categoryIndex) && airQuality.categoryIndex > 0)) {
             airQuality.metadata = { ...airQuality.metadata, temporarilyUnavailable: true };
         }

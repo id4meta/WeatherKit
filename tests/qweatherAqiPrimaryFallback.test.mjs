@@ -76,3 +76,53 @@ test("QWeather fails: original reference preserved, no ColorfulClouds fallback",
         assert.equal(ccCalls, 0);
     });
 });
+
+for (const status of [429, 403]) {
+    test(`QWeather ${status} HTML error page still opens breaker`, async () => {
+        let calls = 0;
+        await withFetch(async () => { calls++; return new Response("<html>error</html>", { status, headers: { "Content-Type": "text/html" } }); }, async () => {
+            const first = await new QWeather(params, "k").CurrentAirQuality(true);
+            assert.equal(first.metadata.temporarilyUnavailable, true);
+            await new QWeather(params, "k").CurrentAirQuality(true);
+            assert.equal(calls, 1);
+        });
+    });
+}
+
+test("empty pollutants not cached, next request refetches", async () => {
+    let calls = 0;
+    await withFetch(async () => { calls++; return new Response(JSON.stringify(calls === 1 ? { indexes: cnMeeBody.indexes, pollutants: [] } : cnMeeBody)); }, async () => {
+        const bad = await new QWeather(params, "k").CurrentAirQuality(true);
+        assert.equal(bad.metadata.temporarilyUnavailable, true);
+        const good = await new QWeather(params, "k").CurrentAirQuality(true);
+        assert.equal(calls, 2);
+        assert.equal(good.index, 42);
+    });
+});
+
+test("uppercase units and string concentration parsed, ppmc filtered", async () => {
+    const body = { metadata: { tag: "t" }, indexes: cnMeeBody.indexes, pollutants: [
+        { code: "pm25", concentration: { value: "30", unit: "UG/M³" }, subIndexes: [{ code: "cn-mee", aqi: 42 }] },
+        { code: "co", concentration: { value: "0.8", unit: "MG/M3" }, subIndexes: [{ code: "cn-mee", aqi: 20 }] },
+        { code: "nmhc", concentration: { value: 1, unit: "PPMC" }, subIndexes: [] },
+        { code: "other", concentration: { value: 1, unit: "ug/m3" }, subIndexes: [] },
+    ]};
+    await withFetch(async () => new Response(JSON.stringify(body)), async () => {
+        const result = await new QWeather(params, "k").CurrentAirQuality(true);
+        assert.equal(result.pollutants.length, 2);
+        assert.equal(result.pollutants.find(p => p.pollutantType === "PM2_5").amount, 30);
+        assert.equal(result.pollutants.find(p => p.pollutantType === "CO").amount, 800);
+    });
+});
+
+test("ForceCNPrimaryPollutants false: InjectPollutants and InjectIndex share one parse", async () => {
+    let calls = 0;
+    const settings = structuredClone(Settings);
+    settings.AirQuality.Current.Index.ForceCNPrimaryPollutants = false;
+    await withFetch(async () => { calls++; return new Response(JSON.stringify(cnMeeBody)); }, async () => {
+        const shell = { metadata: { providerName: "Apple", temporarilyUnavailable: true }, pollutants: [], previousDayComparison: 1 };
+        const result = await InjectAirQuality(shell, settings, {}, { qWeather: new QWeather(params, "k"), colorfulClouds: { CurrentAirQuality: async () => { throw new Error("no"); } } });
+        assert.equal(calls, 1);
+        assert.equal(result.index, 42);
+    });
+});
