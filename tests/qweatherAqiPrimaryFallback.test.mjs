@@ -26,10 +26,6 @@ const cnMeeBody = {
         { code: "nmhc", concentration: { value: 0.5, unit: "mg/m3" }, subIndexes: [] },
     ],
 };
-const caiyunOk = {
-    metadata: { providerName: "彩云天气" }, index: 50, categoryIndex: 1, scale: "HJ6332012",
-    pollutants: [{ pollutantType: "PM2_5", amount: 35, units: "MICROGRAMS_PER_CUBIC_METER" }],
-};
 
 async function withFetch(handler, fn) {
     const of = globalThis.fetch, oc = globalThis.caches;
@@ -52,16 +48,15 @@ test("cn-mee normal: two-decimal path, nmhc filtered, primary recalculated at AQ
 });
 
 for (const status of [429, 403]) {
-    test(`QWeather ${status} opens breaker, falls back to ColorfulClouds, no repeat upstream`, async () => {
+    test(`QWeather ${status} opens breaker, keeps original reference, no ColorfulClouds fallback`, async () => {
         let qwCalls = 0;
         await withFetch(async () => { qwCalls++; return new Response(JSON.stringify({ error: { status } }), { status }); }, async () => {
-            const ccCalls = [];
-            const colorfulClouds = { CurrentAirQuality: async (...args) => { ccCalls.push(args); return caiyunOk; } };
+            let ccCalls = 0;
+            const colorfulClouds = { CurrentAirQuality: async () => { ccCalls++; throw new Error("must not fall back"); } };
             const shell = { metadata: { providerName: "Apple", temporarilyUnavailable: true }, pollutants: [], previousDayComparison: 1 };
             const result = await InjectAirQuality(shell, Settings, {}, { qWeather: new QWeather(params, "k"), colorfulClouds });
-            assert.equal(result.index, 50);
-            assert.ok(ccCalls.length >= 1);
-            assert.equal(ccCalls[0][0], false);
+            assert.equal(result, shell);
+            assert.equal(ccCalls, 0);
             const callsAfterFirst = qwCalls;
             // 熔断期内新实例也不打上游
             const again = await new QWeather(params, "k").CurrentAirQuality(true);
@@ -71,12 +66,13 @@ for (const status of [429, 403]) {
     });
 }
 
-test("both providers fail: original reference preserved", async () => {
+test("QWeather fails: original reference preserved, no ColorfulClouds fallback", async () => {
     await withFetch(async () => new Response(JSON.stringify({ error: { status: 500 } }), { status: 500 }), async () => {
-        const failed = { metadata: { providerName: "彩云天气", temporarilyUnavailable: true }, pollutants: [] };
-        const colorfulClouds = { CurrentAirQuality: async () => failed };
+        let ccCalls = 0;
+        const colorfulClouds = { CurrentAirQuality: async () => { ccCalls++; throw new Error("must not fall back"); } };
         const original = { metadata: { providerName: "Apple", temporarilyUnavailable: true }, pollutants: [], previousDayComparison: 1 };
         const result = await InjectAirQuality(original, Settings, {}, { qWeather: new QWeather(params, "k"), colorfulClouds });
         assert.equal(result, original);
+        assert.equal(ccCalls, 0);
     });
 });

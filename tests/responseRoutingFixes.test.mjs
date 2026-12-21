@@ -177,10 +177,11 @@ test("P1-6 pollutant-only airQuality with failed index is marked temporarilyUnav
     });
     const pollutants = [{ pollutantType: "PM2_5", amount: 35, units: "MICROGRAMS_PER_CUBIC_METER" }];
     let aqCalls = 0;
-    t.mock.method(ColorfulClouds.prototype, "CurrentAirQuality", async () => {
+    // AQI 主源为和风且无彩云回落：污染物成功、指数失败均由和风 mock 模拟
+    t.mock.method(QWeather.prototype, "CurrentAirQuality", async () => {
         aqCalls++;
-        if (aqCalls === 1) return { metadata: { providerName: "彩云天气", temporarilyUnavailable: false }, pollutants };
-        return { metadata: { providerName: "彩云天气", temporarilyUnavailable: true } };
+        if (aqCalls === 1) return { metadata: { providerName: "和风天气", temporarilyUnavailable: false }, pollutants };
+        return { metadata: { providerName: "和风天气", temporarilyUnavailable: true } };
     });
     t.mock.method(ColorfulClouds.prototype, "YesterdayAirQuality", async () => ({ metadata: { providerName: "彩云天气", temporarilyUnavailable: true } }));
 
