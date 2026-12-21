@@ -1700,7 +1700,7 @@ export async function InjectAirQuality(airQuality, Settings, Caches, enviroments
             // 不下发任何第三方图标或第三方官网归属链接：归属链接统一为苹果官方地址
             attributionUrl: APPLE_ATTRIBUTION_URL,
         },
-        pollutants: AirQuality.ConvertPollutants(airQuality, injectedPollutants, needInjectIndex, injectedIndex, Settings) ?? [],
+        pollutants: AirQuality.ConvertPollutants({ ...airQuality, metadata: { ...baseMetadata, providerName } }, injectedPollutants, needInjectIndex, injectedIndex, Settings) ?? [],
         previousDayComparison: injectedComparison?.previousDayComparison ?? AirQuality.Config.CompareCategoryIndexes.UNKNOWN,
     };
     // 展开后显式删除透传进来的 providerLogo（苹果原厂元数据可能自带第三方图标链接）

@@ -1953,8 +1953,13 @@ export default class ColorfulClouds {
         }
 
         const index = finiteOrUndefined(useUsa ? usa : chn);
+        // 昨日 AQI 非有限或 <=0（西部偏远坐标无数据时彩云返回 0）直接判无效，
+        // 不送 CategoryIndex 映射成 1（优），使对比落回 UNKNOWN。
+        if (!(Number.isFinite(index) && index > 0)) {
+            return { ...particularAirQuality, categoryIndex: -1, metadata: this.#Metadata(undefined, undefined, true) };
+        }
         const categoryIndex = AirQuality.CategoryIndex(index, scale.categories);
-        if (!(Number.isFinite(index) && index >= 0 && categoryIndex > 0)) {
+        if (!(categoryIndex > 0)) {
             return { ...particularAirQuality, categoryIndex: -1, metadata: this.#Metadata(undefined, undefined, true) };
         }
         const isSignificant = categoryIndex >= scale.categories.significantIndex;

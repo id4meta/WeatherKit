@@ -233,7 +233,12 @@ export default class QWeather {
         Units: {
             "μg/m3": "MICROGRAMS_PER_CUBIC_METER",
             "µg/m3": "MICROGRAMS_PER_CUBIC_METER",
+            "μg/m³": "MICROGRAMS_PER_CUBIC_METER",
+            "µg/m³": "MICROGRAMS_PER_CUBIC_METER",
+            "ug/m3": "MICROGRAMS_PER_CUBIC_METER",
+            "ug/m³": "MICROGRAMS_PER_CUBIC_METER",
             "mg/m3": "MILLIGRAMS_PER_CUBIC_METER",
+            "mg/m³": "MILLIGRAMS_PER_CUBIC_METER",
             ppb: "PARTS_PER_BILLION",
             ppm: "PARTS_PER_MILLION",
         },
@@ -1747,10 +1752,16 @@ export default class QWeather {
         if (Console.logLevel === "DEBUG" || Console.logLevel === "ALL") Console.debug(`pollutantsObj: ${JSON.stringify(pollutantsObj)}`);
 
         // TODO: what is ppmC? https://dev.qweather.com/docs/resource/air-info/#pollutants
-        const pollutants = (Array.isArray(pollutantsObj) ? pollutantsObj : [])
-            .filter(pollutant => pollutant?.concentration && pollutant.concentration.unit !== "ppmC")
+        // 单位归一化：和风实测可能返回上标 ³、µ(U+00B5) 或 ASCII ug/ 变体，
+        // 不归一化会使 #Config.Units 查找落空、污染物被 filter 滤空。
+        const normalizeUnit = unit => typeof unit === "string"
+            ? unit.trim().replaceAll("³", "3").replaceAll("µ", "μ").replace(/ug\//i, "μg/")
+            : unit;
+        const rawPollutants = Array.isArray(pollutantsObj) ? pollutantsObj : [];
+        const pollutants = rawPollutants
+            .filter(pollutant => pollutant?.concentration && normalizeUnit(pollutant.concentration.unit) !== "ppmC")
             .map(({ code, concentration, subIndexes }) => {
-                const { unit } = concentration;
+                const unit = normalizeUnit(concentration.unit);
                 const value = concentration.value === null || concentration.value === undefined || concentration.value === "" ? -1 : concentration.value;
                 const pollutantType = this.#Config.Pollutants[code];
                 const indexObj = (Array.isArray(subIndexes) ? subIndexes : []).find(subIndex => subIndex?.code === scaleCode);
@@ -1770,6 +1781,10 @@ export default class QWeather {
             // 过滤 nmhc 等未映射污染物，防止 undefined 进入 FlatBuffer 编码
             .filter(p => p.pollutantType && p.units);
 
+        if (pollutants.length === 0) {
+            if (rawPollutants.length > 0) Console.warn("CreatePollutants", `pollutants filtered empty, raw units: ${JSON.stringify(rawPollutants.map(p => p?.concentration?.unit))}`);
+            else Console.warn("CreatePollutants", "pollutantsObj empty or missing");
+        }
         Console.info("✅ CreatePollutants");
         return pollutants;
     }
