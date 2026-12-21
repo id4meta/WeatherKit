@@ -1371,16 +1371,7 @@ function sanitizeResponseMetadata(body, patch) {
     let changed = false;
     for (const key of new Set([...Object.keys(body), ...(patch ? Object.keys(patch) : [])])) {
         const effective = patch?.[key] ?? body?.[key];
-        let itemChanged = sanitizeResponseObject(effective);
-        if (key === "airQuality" && effective?.metadata && typeof effective.metadata === "object" && effective.metadata.temporarilyUnavailable !== true) {
-            for (const attrKey of ["attributionUrl", "attributionURL"]) {
-                if (attrKey in effective.metadata) {
-                    if (effective.metadata[attrKey] !== undefined) itemChanged = true;
-                    delete effective.metadata[attrKey];
-                }
-            }
-        }
-        if (itemChanged) {
+        if (sanitizeResponseObject(effective)) {
             changed = true;
             if (patch && effective !== patch[key]) patch[key] = effective;
         }
@@ -1706,14 +1697,14 @@ export async function InjectAirQuality(airQuality, Settings, Caches, enviroments
         metadata: {
             ...baseMetadata,
             providerName,
+            // 不下发任何第三方图标或第三方官网归属链接：归属链接统一为苹果官方地址
+            attributionUrl: APPLE_ATTRIBUTION_URL,
         },
         pollutants: AirQuality.ConvertPollutants({ ...airQuality, metadata: { ...baseMetadata, providerName } }, injectedPollutants, needInjectIndex, injectedIndex, Settings) ?? [],
         previousDayComparison: injectedComparison?.previousDayComparison ?? AirQuality.Config.CompareCategoryIndexes.UNKNOWN,
     };
-    // 展开后显式删除透传进来的 providerLogo 与 airQuality 归属链接（避免 iOS 显示下划线跳转）
+    // 展开后显式删除透传进来的 providerLogo（苹果原厂元数据可能自带第三方图标链接）
     delete airQuality.metadata.providerLogo;
-    delete airQuality.metadata.attributionUrl;
-    delete airQuality.metadata.attributionURL;
     // 苹果无 airQuality、污染物注入成功但指数注入失败时，输出缺 scale/index/categoryIndex，
     // 不得标记可用；苹果原版指数仍可用时（指数注入失败但原版保留）不强制不可用。
     const indexUnavailable = !injectedIndex?.metadata || injectedIndex.metadata.temporarilyUnavailable === true;
