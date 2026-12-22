@@ -33,19 +33,9 @@
         "packages/*"
     ],
     "scripts": {
-        "dev": "npm-run-all --parallel build:dev build:dev-args",
         "dev:worker": "npx wrangler dev",
         "deploy": "npx wrangler deploy --minify",
-        "build": "rollup -c",
-        "build:dev": "rollup -c rollup.dev.config.mjs",
-        "build:dev-args": "arguments-builder build -c arguments-builder.dev.config.ts",
-        "sgmoudle:dev": "sgmoudle dev",
-        "build:release-args": "arguments-builder build -c arguments-builder.release.config.ts",
-        "build:full-args": "arguments-builder boxjs -c arguments-builder.full.config.ts",
-        "build:args:rewrite": "arguments-builder build --config arguments-builder.rewrite.config.ts",
-        "build:args": "npm-run-all --serial build:release-args build:full-args",
-        "dts": "arguments-builder dts -c arguments-builder.full.config.ts",
-        "update": "npm update --save"
+        "test": "node --test tests/*.test.mjs"
     },
     "browserslist": [
         "iOS >= 18"
