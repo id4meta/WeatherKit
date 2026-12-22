@@ -1729,9 +1729,9 @@ export async function InjectAirQuality(airQuality, Settings, Caches, enviroments
         delete injectedIndexSpread.primaryPollutant;
         delete injectedIndexSpread.isSignificant;
     }
-    // 原厂空壳 metadata（temporarilyUnavailable=true）不沿用：优先有效注入 metadata，
-    // 避免空壳的 expireTime/标记残留；providerName/attributionUrl 随后统一覆盖。
-    const originalUnavailable = airQuality?.metadata?.temporarilyUnavailable === true;
+    // 原厂缺失或空壳 metadata（temporarilyUnavailable=true）不沿用：优先有效注入 metadata，
+    // 避免缺失经纬度或空壳的 expireTime/标记残留；providerName/attributionUrl 随后统一覆盖。
+    const originalMissingOrUnavailable = !airQuality?.metadata || airQuality.metadata.temporarilyUnavailable === true;
     const validInjectedMetadata =
         (injectedIndex?.metadata && injectedIndex.metadata.temporarilyUnavailable !== true ? injectedIndex.metadata : undefined)
         ?? (injectedPollutants?.metadata && injectedPollutants.metadata.temporarilyUnavailable !== true ? injectedPollutants.metadata : undefined);
@@ -1741,11 +1741,13 @@ export async function InjectAirQuality(airQuality, Settings, Caches, enviroments
             readTime: validInjectedMetadata.readTime,
             reportedTime: validInjectedMetadata.reportedTime,
             ...(airQuality?.metadata?.sourceType === undefined ? { sourceType: validInjectedMetadata.sourceType } : {}),
+            ...(airQuality?.metadata?.latitude === undefined ? { latitude: validInjectedMetadata.latitude } : {}),
+            ...(airQuality?.metadata?.longitude === undefined ? { longitude: validInjectedMetadata.longitude } : {}),
         }
         : undefined;
-    const baseMetadata = originalUnavailable
-        ? (validInjectedMetadata ?? airQuality.metadata)
-        : (injectedFreshness ? mergeDefinedFields(airQuality?.metadata, injectedFreshness) : (airQuality?.metadata ?? injectedPollutants?.metadata));
+    const baseMetadata = originalMissingOrUnavailable
+        ? (validInjectedMetadata ?? airQuality?.metadata ?? injectedPollutants?.metadata)
+        : (injectedFreshness ? mergeDefinedFields(airQuality.metadata, injectedFreshness) : airQuality.metadata);
     airQuality = {
         ...airQuality,
         ...injectedIndexSpread,

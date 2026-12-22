@@ -47,6 +47,8 @@ test("original airQuality missing + valid Caiyun creates new injection", async (
     assert.equal(result.index, 50);
     assert.equal(result.categoryIndex, 1);
     assert.notEqual(result.metadata.temporarilyUnavailable, true);
+    assert.ok(Number.isFinite(result.metadata.latitude));
+    assert.ok(Number.isFinite(result.metadata.longitude));
     assert.ok(result.pollutants.some(p => p.pollutantType === "PM2_5" && p.amount === 35));
 });
 
@@ -91,4 +93,67 @@ test("InjectPollutants passes explicit useUsa by index provider", async () => {
         assert.ok(calls.length >= 1);
         assert.equal(calls[0][0], expected, `${provider} first CurrentAirQuality useUsa`);
     }
+});
+
+test("missing or partial Apple airQuality preserves injected QWeather lat/lon metadata", async () => {
+    const qSettings = {
+        AirQuality: {
+            Current: {
+                Pollutants: { Provider: "QWeather", Units: { Replace: ["HJ6332012"], Mode: "Force_ugm3" } },
+                Index: { Replace: ["HJ6332012"], Provider: "QWeather", ForceCNPrimaryPollutants: true },
+            },
+            Comparison: { ReplaceWhenCurrentChange: false, Yesterday: { PollutantsProvider: "QWeather", IndexProvider: "ColorfulCloudsCN" } },
+        },
+    };
+    const now = Math.floor(Date.now() / 1000);
+    const enviroments = {
+        qWeather: {
+            CurrentAirQuality: async () => ({
+                metadata: {
+                    providerName: "和风天气",
+                    sourceType: "MODELED",
+                    latitude: 27.259,
+                    longitude: 111.729,
+                    expireTime: now + 3600,
+                    readTime: now,
+                    reportedTime: now - 60,
+                    temporarilyUnavailable: false,
+                },
+                index: 42,
+                categoryIndex: 1,
+                scale: "HJ6332012",
+                isSignificant: true,
+                primaryPollutant: "PM2_5",
+                pollutants: [{ pollutantType: "PM2_5", amount: 28, units: "MICROGRAMS_PER_CUBIC_METER" }],
+                previousDayComparison: "UNKNOWN",
+            }),
+        },
+        colorfulClouds: {
+            YesterdayAirQuality: async () => ({
+                metadata: { providerName: "彩云天气", temporarilyUnavailable: false },
+                categoryIndex: 1,
+            }),
+        },
+    };
+
+    const missingResult = await InjectAirQuality(undefined, qSettings, {}, enviroments);
+    assert.equal(missingResult.metadata.latitude, 27.259);
+    assert.equal(missingResult.metadata.longitude, 111.729);
+    assert.equal(missingResult.metadata.sourceType, "MODELED");
+    assert.equal(missingResult.metadata.temporarilyUnavailable, false);
+
+    const partialOriginal = {
+        metadata: { providerName: "Apple", temporarilyUnavailable: false, language: "zh" },
+        scale: "HJ6332012",
+        index: 35,
+        categoryIndex: 1,
+        pollutants: [],
+        previousDayComparison: "SAME",
+    };
+    const partialResult = await InjectAirQuality(partialOriginal, qSettings, {}, enviroments);
+    assert.equal(partialResult.metadata.latitude, 27.259);
+    assert.equal(partialResult.metadata.longitude, 111.729);
+    assert.equal(partialResult.metadata.sourceType, "MODELED");
+    assert.equal(partialResult.metadata.language, "zh");
+    assert.equal(partialResult.metadata.temporarilyUnavailable, false);
 });
