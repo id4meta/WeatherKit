@@ -506,9 +506,9 @@ export default class ForecastNextHour {
         // pinned WK2 schema 不认识的值会被 FlatBuffer 当成 0（CLEAR），因此整条条件必须跳过。
         // 先把真实 WK2 表没有的 Minute() 产出值按固定映射降级（见文件顶部 WK2_CONDITION_FALLBACK），
         // 再做过滤：否则末段 maxCondition 为 FLURRIES/HAIL 时，引用它的全部 Condition 会被滤空。
-        // 卡片文案雨系统一为 RAIN：柱高由 perceived 表达强弱，文案不具体分级，
-        // 避免峰值刚过线即渲染为暴雨/毛毛雨与柱高割裂。仅 Condition 输出层归一，
-        // minutes 的 condition 与 perceived 不动，雪系/冻雨/雨夹雪/冰雹保持原样。
+        // 卡片文案雨/雪系统一为 RAIN/SNOW：柱高由 perceived 表达强弱，文案不具体分级，
+        // 避免峰值刚过线即渲染为暴雨/毛毛雨/大雪/小雪与柱高割裂。仅 Condition 输出层归一，
+        // minutes 的 condition 与 perceived 不动，冻雨/雨夹雪/冰雹保持原样。
         const normalizedConditions = Conditions.map(condition => {
             const begin = ForecastNextHour.#ConditionTextNormalize[condition.beginCondition] ?? condition.beginCondition;
             const end = ForecastNextHour.#ConditionTextNormalize[condition.endCondition] ?? condition.endCondition;

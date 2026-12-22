@@ -188,3 +188,80 @@ test("起止同一天省略结束时间重复日前缀", () => {
     const weekday = aggregateHighlights([hour(47, 1, 80)], { nowSec: NOW });
     assert.match(weekday[0].summary, /^预计 周.17:00 至 18:00 有降雨。$/);
 });
+
+test("标题按状态/时长/提前量区分且不含强度词", () => {
+    const ongoingRain = aggregateHighlights([hour(0, 1, 80), hour(1, 1, 80)], { nowSec: NOW + 600 });
+    assert.equal(ongoingRain[0].title, "降雨持续");
+
+    const ongoingSnow = aggregateHighlights([hour(0, 1, 80, "SNOW", -2), hour(1, 1, 80, "SNOW", -2)], { nowSec: NOW + 600 });
+    assert.equal(ongoingSnow[0].title, "降雪持续");
+
+    const shortRain = aggregateHighlights([hour(1, 1, 80), hour(2, 1, 80)], { nowSec: NOW });
+    assert.equal(shortRain[0].title, "附近有阵雨");
+
+    const longRain = aggregateHighlights([hour(1, 1, 80), hour(2, 1, 80), hour(3, 1, 80), hour(4, 1, 80)], { nowSec: NOW });
+    assert.equal(longRain[0].title, "即将降雨");
+
+    const longSnow = aggregateHighlights([hour(1, 1, 80, "SNOW", -2), hour(2, 1, 80, "SNOW", -2), hour(3, 1, 80, "SNOW", -2), hour(4, 1, 80, "SNOW", -2)], { nowSec: NOW });
+    assert.equal(longSnow[0].title, "即将降雪");
+
+    const farRain = aggregateHighlights([hour(8, 1, 80)], { nowSec: NOW });
+    assert.equal(farRain[0].title, "预计有降雨");
+
+    const maybeShort = aggregateHighlights([hour(1, 0.5, 40)], { nowSec: NOW });
+    assert.equal(maybeShort[0].title, "可能有降雨");
+    const maybeLong = aggregateHighlights([hour(1, 0.5, 40), hour(2, 0.5, 40), hour(3, 0.5, 40), hour(4, 0.5, 40)], { nowSec: NOW });
+    assert.equal(maybeLong[0].title, "可能有降雨");
+
+    for (const code of ["HEAVY_RAIN", "HEAVY_SNOW", "BLIZZARD"]) {
+        const temp = code === "HEAVY_RAIN" ? 10 : -3;
+        const [item] = aggregateHighlights([hour(1, 15, 90, code, temp)], { nowSec: NOW });
+        assert.doesNotMatch(item.title, /[大暴小]/, `${code} title=${item.title}`);
+        assert.doesNotMatch(item.summary, /[大暴小]/, `${code} summary=${item.summary}`);
+    }
+});
+
+test("雷阵雨与冰雹文案区分且底层保持 typeCode=2 并通过二进制注入", () => {
+    const [thunder] = aggregateHighlights([hour(1, 2, 85, "THUNDERSTORMS", 22)], { nowSec: NOW });
+    assert.equal(thunder.typeCode, 2);
+    assert.equal(thunder.totalSnow, null);
+    assert.equal(thunder.title, "附近有雷阵雨");
+    assert.match(thunder.summary, /雷阵雨/);
+
+    const [hailNear] = aggregateHighlights([hour(1, 2, 85, "HAIL", 8)], { nowSec: NOW });
+    assert.equal(hailNear.typeCode, 2);
+    assert.equal(hailNear.totalSnow, null);
+    assert.equal(hailNear.title, "附近有冰雹");
+    assert.match(hailNear.summary, /冰雹/);
+
+    const [hailOngoing] = aggregateHighlights([hour(0, 2, 85, "HAIL", 8)], { nowSec: NOW + 600 });
+    assert.equal(hailOngoing.typeCode, 2);
+    assert.equal(hailOngoing.title, "附近有冰雹");
+    assert.match(hailOngoing.summary, /预计冰雹持续至/);
+
+    const out = injectHighlights(fixture(), [thunder, hailNear]);
+    assert.equal(out.length % 4, 0);
+    const { count, details } = parseFirstItem(out);
+    assert.equal(count, 2);
+    const types = indirect(out, slot(out, details, 0));
+    assert.equal(u8At(out, types + 4), 2);
+});
+
+test("混合相态段按峰值降水量小时选取代表相态，零雨量按最高概率小时选取", () => {
+    const [rainToSnow] = aggregateHighlights([
+        hour(1, 0.2, 60, "RAIN", 2),
+        hour(2, 2.5, 85, "SNOW", -1),
+        hour(3, 1.5, 80, "SNOW", -1),
+    ], { nowSec: NOW });
+    assert.equal(rainToSnow.typeCode, 3);
+    assert.equal(rainToSnow.title, "即将降雪");
+    assert.match(rainToSnow.summary, /降雪/);
+    assert.ok(rainToSnow.totalSnow > 0);
+
+    const [probOnly] = aggregateHighlights([
+        hour(1, 0, 35, "RAIN", 5),
+        hour(2, 0, 75, "SNOW", -2),
+    ], { nowSec: NOW });
+    assert.equal(probOnly.typeCode, 3);
+    assert.equal(probOnly.title, "附近有阵雪");
+});

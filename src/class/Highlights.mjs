@@ -205,19 +205,61 @@ export function injectHighlights(bytes, items) {
 // hours: [{forecastStart(sec), precipitationAmount(mm/h), precipitationChance(0..100),
 //          conditionCode, temperature}]
 const SNOW_CODES = new Set(["FLURRIES", "SNOW", "HEAVY_SNOW", "BLIZZARD"]);
-const SLEET_CODES = new Set(["FREEZING_DRIZZLE", "FREEZING_RAIN", "SLEET"]);
-function typeOf(hour) {
-    const code = Array.isArray(hour.conditionCode) ? hour.conditionCode[0] : hour.conditionCode;
-    if (SLEET_CODES.has(code)) return 7;
-    if (SNOW_CODES.has(code)) return 3;
-    if (Number.isFinite(hour.temperature) && hour.temperature <= 0 && precipitationAmountOf(hour) > 0) return 3;
-    return 2;
+const SLEET_CODES = new Set(["FREEZING_DRIZZLE", "FREEZING_RAIN", "SLEET", "WINTRY_MIX"]);
+const HAIL_CODES = new Set(["HAIL"]);
+const THUNDER_CODES = new Set(["THUNDERSTORMS", "ISOLATED_THUNDERSTORMS", "SCATTERED_THUNDERSTORMS", "STRONG_STORMS"]);
+function codeOf(hour) {
+    const raw = Array.isArray(hour?.conditionCode) ? hour.conditionCode[0] : hour?.conditionCode;
+    return typeof raw === "string" ? raw.trim().toUpperCase() : "";
 }
-const TYPE_TEXT = {
-    2: { title: "附近有阵雨", verb: "降雨" },
-    3: { title: "附近有阵雪", verb: "降雪" },
-    7: { title: "附近有雨夹雪", verb: "雨夹雪" },
+// 底层 typeCode 仅使用真机抓包已验证枚举（2=雨 / 3=雪 / 7=雨夹雪）；
+// 雷阵雨与冰雹复用 typeCode=2，仅在文案层做区分，零协议风险。
+function classifyHour(hour) {
+    const code = codeOf(hour);
+    if (SLEET_CODES.has(code)) return { typeCode: 7, kind: "SLEET" };
+    if (SNOW_CODES.has(code)) return { typeCode: 3, kind: "SNOW" };
+    if (HAIL_CODES.has(code)) return { typeCode: 2, kind: "HAIL" };
+    if (THUNDER_CODES.has(code)) return { typeCode: 2, kind: "THUNDERSTORM" };
+    if (Number.isFinite(hour?.temperature) && hour.temperature <= 0 && precipitationAmountOf(hour) > 0) return { typeCode: 3, kind: "SNOW" };
+    return { typeCode: 2, kind: "RAIN" };
+}
+const KIND_TEXT = {
+    RAIN: { verb: "降雨", ongoing: "降雨持续", shortNear: "附近有阵雨", longNear: "即将降雨" },
+    SNOW: { verb: "降雪", ongoing: "降雪持续", shortNear: "附近有阵雪", longNear: "即将降雪" },
+    SLEET: { verb: "雨夹雪", ongoing: "雨夹雪持续", shortNear: "附近有雨夹雪", longNear: "即将有雨夹雪" },
+    THUNDERSTORM: { verb: "雷阵雨", ongoing: "雷阵雨持续", shortNear: "附近有雷阵雨", longNear: "即将有雷阵雨" },
+    HAIL: { verb: "冰雹", ongoing: "附近有冰雹", shortNear: "附近有冰雹", longNear: "即将有冰雹" },
 };
+const NEAR_TERM_WINDOW_SEC = 6 * 3600;
+function selectRepresentativeHour(segment) {
+    let best = segment[0];
+    let bestAmount = precipitationAmountOf(best);
+    for (let i = 1; i < segment.length; i++) {
+        const amount = precipitationAmountOf(segment[i]);
+        if (amount > bestAmount) {
+            best = segment[i];
+            bestAmount = amount;
+        }
+    }
+    if (bestAmount > 0) return best;
+    let bestChance = chanceOf(best);
+    for (let i = 1; i < segment.length; i++) {
+        const chance = chanceOf(segment[i]);
+        if (chance > bestChance) {
+            best = segment[i];
+            bestChance = chance;
+        }
+    }
+    return best;
+}
+function buildTitle(kind, { ongoing, probability, hoursCount, start, nowSec }) {
+    const text = KIND_TEXT[kind] ?? KIND_TEXT.RAIN;
+    if (probability < 50) return `可能有${text.verb}`;
+    if (ongoing) return text.ongoing;
+    const nearTerm = start - nowSec <= NEAR_TERM_WINDOW_SEC;
+    if (!nearTerm) return `预计有${text.verb}`;
+    return hoursCount <= 2 ? text.shortNear : text.longNear;
+}
 
 const MAX_HOUR_FORMATTERS = 16;
 const hourFormatters = new Map();
@@ -287,9 +329,10 @@ export function aggregateHighlights(hours, { nowSec = Math.floor(Date.now() / 10
         const maxRate = Math.max(safeF32(Math.max(...amounts, 0)), 0.05);
         const meanRate = Math.max(safeF32(totalLiq / hoursCount), 0.05);
         const probability = Math.max(...segment.map(chanceOf), 0);
-        const typeCode = typeOf(segment.find(h => precipitationAmountOf(h) > 0) ?? segment[0]);
-        const { title, verb } = TYPE_TEXT[typeCode];
+        const { typeCode, kind } = classifyHour(selectRepresentativeHour(segment));
+        const { verb } = KIND_TEXT[kind];
         const ongoing = start <= nowSec;
+        const title = buildTitle(kind, { ongoing, probability, hoursCount, start, nowSec });
         const summary = probability >= 50
             ? ongoing
                 ? `预计${verb}持续至 ${formatHour(end, timeZone, nowSec)}。`
