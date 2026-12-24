@@ -37,12 +37,12 @@ export const AQI_GRID_LIMITS = {
     BREAKER_TTL_MS: 10 * 60 * 1000,
     HOURLY_QW_SOFT_LIMIT: 120,
     ASSIMILATION_SIGMA_KM: 320,
-    STATION_MAX_AGE_MS: 24 * 3600 * 1000,
+    STATION_MAX_AGE_MS: 48 * 3600 * 1000,
 };
 
 const WAQI_MAP_BOUNDS_ENDPOINT = "https://api.waqi.info/v2/map/bounds/";
 const OPEN_METEO_ENDPOINT = "https://air-quality-api.open-meteo.com/v1/air-quality";
-const GLOBAL_GRID_CACHE_KEY = "https://cache.internal/weatherkit/aqi-grid/v3/cn-0p25";
+const GLOBAL_GRID_CACHE_KEY = "https://cache.internal/weatherkit/aqi-grid/v3/cn-0p25-2";
 
 // 4 象限覆盖中国全境（微重叠，按 uid 去重），规避单一大框在 WAQI 侧被聚类/限流截断，单次刷新仅需 4 个并发轻请求
 const WAQI_CHINA_QUADRANTS = [
@@ -398,46 +398,72 @@ export async function fetchWaqiChinaStations({ waqiToken, now = Date.now }) {
 
     const byUid = new Map();
     let invalidKeyCount = 0;
+    const diag = [];
 
     await Promise.all(
         WAQI_CHINA_QUADRANTS.map(async bounds => {
-            const url = `${WAQI_MAP_BOUNDS_ENDPOINT}?latlng=${bounds}&token=${encodeURIComponent(token)}`;
+            const url = `${WAQI_MAP_BOUNDS_ENDPOINT}?latlng=${bounds}&networks=all&token=${encodeURIComponent(token)}`;
             try {
                 const res = await fetchWithTimeoutCompat({ url }, AQI_GRID_LIMITS.WAQI_TIMEOUT_MS);
                 const status = Number(res?.statusCode ?? res?.status);
                 if (status === 429 || status === 401 || status === 403) {
                     invalidKeyCount++;
+                    diag.push({ b: bounds, http: status });
                     return;
                 }
-                if (res?.ok === false || (Number.isFinite(status) && (status < 200 || status >= 300))) return;
+                if (res?.ok === false || (Number.isFinite(status) && (status < 200 || status >= 300))) {
+                    diag.push({ b: bounds, http: status });
+                    return;
+                }
                 const parsed = JSON.parse(res?.body ?? "null");
                 if (parsed?.status !== "ok") {
+                    const errText = typeof parsed?.data === "string" ? parsed.data.slice(0, 48) : String(parsed?.status ?? "unknown");
                     if (typeof parsed?.data === "string" && /invalid|over|quota|limit/i.test(parsed.data)) {
                         invalidKeyCount++;
                     }
+                    diag.push({ b: bounds, http: status, api: parsed?.status, err: errText });
                     return;
                 }
                 const list = Array.isArray(parsed.data) ? parsed.data : [];
+                let kept = 0;
+                let badAqi = 0;
+                let stale = 0;
+                let sampleTime = "";
                 for (let i = 0; i < list.length; i++) {
                     const st = list[i];
                     if (!st || typeof st !== "object") continue;
-                    const lat = Number(st.lat);
-                    const lon = Number(st.lon);
+                    const lat = Number(st.lat ?? st.station?.geo?.[0]);
+                    const lon = Number(st.lon ?? st.station?.geo?.[1]);
                     const rawAqi = Number(st.aqi);
-                    if (!Number.isFinite(lat) || !Number.isFinite(lon) || !Number.isFinite(rawAqi) || rawAqi < 0 || rawAqi > 500) continue;
+                    if (!Number.isFinite(lat) || !Number.isFinite(lon) || !Number.isFinite(rawAqi) || rawAqi < 0 || rawAqi > 500) {
+                        badAqi++;
+                        continue;
+                    }
                     if (lat < 16.5 || lat > 56.0 || lon < 71.5 || lon > 137.5) continue;
-                    const stTime = st.station?.time ? Date.parse(st.station.time) : Number.NaN;
-                    if (Number.isFinite(stTime) && Math.abs(nowMs - stTime) > AQI_GRID_LIMITS.STATION_MAX_AGE_MS) continue;
+                    const rawTime = st.station?.time ?? st.time;
+                    if (!sampleTime && typeof rawTime === "string") sampleTime = rawTime.slice(0, 32);
+                    const stTime = rawTime ? Date.parse(rawTime) : Number.NaN;
+                    if (Number.isFinite(stTime) && Math.abs(nowMs - stTime) > AQI_GRID_LIMITS.STATION_MAX_AGE_MS) {
+                        stale++;
+                        continue;
+                    }
                     const uid = st.uid ?? `${lat.toFixed(3)},${lon.toFixed(3)}`;
                     if (!byUid.has(uid)) {
                         byUid.set(uid, { lat, lon, aqi: usAqiToCnAqi(rawAqi) });
+                        kept++;
                     }
                 }
+                diag.push({ b: bounds, raw: list.length, kept, badAqi, stale, sampleTime });
             } catch (error) {
+                diag.push({ b: bounds, catch: sanitizeErrorMessage(error).slice(0, 48) });
                 console.warn("aqiGrid waqi quadrant error:", sanitizeErrorMessage(error));
             }
         }),
     );
+
+    if (byUid.size < 40) {
+        console.warn("aqiGrid waqi insufficient stations:", JSON.stringify({ tokenLen: token.length, total: byUid.size, invalidKeyCount, diag }));
+    }
 
     if (invalidKeyCount > 0 && byUid.size === 0) {
         waqiBreaker.set(breakerKey, now() + AQI_GRID_LIMITS.BREAKER_TTL_MS);
