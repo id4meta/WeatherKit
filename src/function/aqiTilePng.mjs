@@ -317,8 +317,8 @@ export async function renderAqiTilePng({ z, x, y, size = 512, gridValues, landMa
         throw new Error("Tile has no Mainland China land pixels");
     }
 
-    // 在 65x65 规则子网格上用 Catmull-Rom 双三次采样全局 2D 网格（与相邻瓦片边缘坐标严格重合，数学零接缝）
-    const valGridSize = 65;
+    // 在规则子网格上用 Catmull-Rom 双三次采样全局 0.25° 网格：z<=5 用 129×129 无混叠保留 25km 级城市纹理，z>=6 用 65×65（严格跨瓦片零接缝）
+    const valGridSize = z <= 5 ? 129 : 65;
     const cells = valGridSize - 1;
     const step = 1 / cells;
     const dLon = (bounds.east - bounds.west) * step;

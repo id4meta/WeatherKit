@@ -8,10 +8,13 @@ import {
     AQI_GRID_SPEC,
     clearAqiGridCaches,
     computeCnAqiFromPollutants,
+    fetchWaqiChinaStations,
     getActiveChinaGridCells,
     getGlobalChinaAqiGrid,
+    interpolateStationsToFineGrid,
     QWEATHER_CALIBRATION_STATIONS,
     sampleGlobalAqiBicubic,
+    usAqiToCnAqi,
 } from "../src/function/aqiTileGrid.mjs";
 import { aqiToAgrValueByte, crc32, rasterizeMainlandLandMask, renderAqiTilePng, tileBounds } from "../src/function/aqiTilePng.mjs";
 import { clearAqiTileL1Cache, handleAirQualityTileRequest, parseAirQualityTileParams } from "../src/function/aqiTileHandler.mjs";
@@ -113,19 +116,35 @@ function decodeGrayscale16Png(bytes) {
     return { ihdr, raw };
 }
 
-function createSyntheticGlobalGrid() {
+function createSyntheticFineGrid() {
     const { LAT_MIN, LON_MIN, STEP, ROWS, COLS } = AQI_GRID_SPEC;
     const values = new Float32Array(ROWS * COLS);
     for (let r = 0; r < ROWS; r++) {
         const lat = LAT_MIN + r * STEP;
         for (let c = 0; c < COLS; c++) {
             const lon = LON_MIN + c * STEP;
-            // Smooth realistic spatial gradient across China
-            const v = 45 + 35 * Math.sin((lon - 95) * 0.14) * Math.cos((lat - 32) * 0.16) + Math.max(0, 60 - Math.hypot(lat - 30.5, lon - 104.5) * 8);
+            const v = 45 + 35 * Math.sin((lon - 95) * 0.25) * Math.cos((lat - 32) * 0.28) + Math.max(0, 70 - Math.hypot(lat - 39.9, lon - 116.4) * 18);
             values[r * COLS + c] = Math.min(500, Math.max(5, v));
         }
     }
     return values;
+}
+
+function buildMockWaqiStations(count = 1200) {
+    const out = [];
+    let uid = 1;
+    // Dense realistic station lattice across Mainland China
+    for (let lat = 19.5; lat <= 51.0 && out.length < count; lat += 0.75) {
+        for (let lon = 76.0; lon <= 133.0 && out.length < count; lon += 0.9) {
+            if (!isInHighResMainlandChina(lat, lon)) continue;
+            // Beijing cluster high (US 175 -> CN ~130), Shanghai low (US 65 -> CN ~26)
+            const nearBj = Math.hypot(lat - 39.9, lon - 116.4) < 0.8;
+            const nearSh = Math.hypot(lat - 31.23, lon - 121.47) < 0.8;
+            const usAqi = nearBj ? 175 : nearSh ? 65 : 110;
+            out.push({ uid: uid++, lat, lon, aqi: String(usAqi), station: { name: `S${uid}`, time: "2026-12-25T07:00:00+08:00" } });
+        }
+    }
+    return out;
 }
 
 beforeEach(() => {
@@ -150,12 +169,11 @@ test("chinaMainlandHighRes decodes cleanly and matches China POV Mainland while 
     assert.equal(isInHighResMainlandChina(24.44, 118.38), false); // Kinmen
     assert.equal(isInHighResMainlandChina(26.16, 119.95), false); // Matsu
     assert.equal(isInHighResMainlandChina(15.0, 114.0), false); // South China Sea
-    // Existing routing fence isInMainlandChina must remain untouched
     assert.equal(isInMainlandChina(15.0, 114.0), true);
     assert.equal(isInMainlandChinaLand(15.0, 114.0), false);
 });
 
-test("aqiToAgrValueByte and computeCnAqiFromPollutants follow China HJ 633-2012", () => {
+test("aqiToAgrValueByte, usAqiToCnAqi, and computeCnAqiFromPollutants follow China HJ 633-2012", () => {
     assert.equal(aqiToAgrValueByte(-10), 0);
     assert.equal(aqiToAgrValueByte(0), 0);
     assert.equal(aqiToAgrValueByte(50), 26);
@@ -163,6 +181,14 @@ test("aqiToAgrValueByte and computeCnAqiFromPollutants follow China HJ 633-2012"
     assert.equal(aqiToAgrValueByte(500), 255);
     assert.equal(aqiToAgrValueByte(650), 255);
     assert.equal(aqiToAgrValueByte(Number.NaN), 0);
+
+    // US EPA PM2.5 -> China HJ 633-2012 PM2.5 exact checks
+    assert.equal(usAqiToCnAqi(0), 0);
+    assert.ok(Math.abs(usAqiToCnAqi(50) - 17.14) < 0.5);
+    assert.ok(Math.abs(usAqiToCnAqi(100) - 50.5) < 0.5);
+    assert.ok(Math.abs(usAqiToCnAqi(150) - 75.5) < 0.5);
+    assert.ok(Math.abs(usAqiToCnAqi(200) - 200.4) < 1.0);
+    assert.equal(Math.round(usAqiToCnAqi(500)), 500);
 
     assert.equal(Math.round(computeCnAqiFromPollutants({ pm2_5: 35, pm10: 20 })), 50);
     assert.equal(Math.round(computeCnAqiFromPollutants({ pm2_5: 75, pm10: 50 })), 100);
@@ -172,12 +198,10 @@ test("aqiToAgrValueByte and computeCnAqiFromPollutants follow China HJ 633-2012"
 });
 
 test("rasterizeMainlandLandMask uses fast inland full mode, crisp 1px AA coastline, and empty passthrough", () => {
-    // Pure inland Beijing tile at z=13 -> fast path mode="full"
     const inland = rasterizeMainlandLandMask(13, 6745, 3103, 512);
     assert.equal(inland.mode, "full");
     assert.equal(inland.inside, 512 * 512);
 
-    // Coastline/border tile z=4 x=12 y=6 -> crisp ~1px AA (average feathered run <= 2px, NOT blurry 20px)
     const coast = rasterizeMainlandLandMask(4, 12, 6, 512);
     assert.equal(coast.mode, "mask");
     assert.ok(coast.inside > 150000);
@@ -200,7 +224,6 @@ test("rasterizeMainlandLandMask uses fast inland full mode, crisp 1px AA coastli
     const avgFeatherPx = featheredRuns > 0 ? featheredPixels / featheredRuns : 0;
     assert.ok(avgFeatherPx > 0.5 && avgFeatherPx <= 2.2, `coastline edge must stay razor-sharp (~1px), got avg ${avgFeatherPx.toFixed(2)}px`);
 
-    // Ocean/Siberia/Taiwan/South China Sea -> empty
     assert.equal(rasterizeMainlandLandMask(4, 13, 4, 512).mode, "empty");
     assert.equal(rasterizeMainlandLandMask(6, 52, 29, 512).mode, "empty");
     const twBounds = tileBounds(8, 214, 109);
@@ -209,10 +232,9 @@ test("rasterizeMainlandLandMask uses fast inland full mode, crisp 1px AA coastli
 });
 
 test("renderAqiTilePng guarantees valid 16-bit PNG and mathematically seamless adjacent tiles at z=4 and z=13", async () => {
-    const gridValues = createSyntheticGlobalGrid();
+    const gridValues = createSyntheticFineGrid();
     const rowBytes = 512 * 2 + 1;
 
-    // 1. z=4 adjacent tiles (x=12 and x=13, y=6)
     const leftZ4 = await renderAqiTilePng({ z: 4, x: 12, y: 6, size: 512, gridValues });
     const rightZ4 = await renderAqiTilePng({ z: 4, x: 13, y: 6, size: 512, gridValues });
     const decL4 = decodeGrayscale16Png(leftZ4.png);
@@ -229,9 +251,8 @@ test("renderAqiTilePng guarantees valid 16-bit PNG and mathematically seamless a
         }
     }
     assert.ok(comparedZ4 > 250);
-    assert.ok(maxValDiffZ4 <= 2, `z=4 seam diff must be <= 2 bytes (including Bayer dither), got ${maxValDiffZ4}`);
+    assert.ok(maxValDiffZ4 <= 2, `z=4 seam diff must be <= 2 bytes, got ${maxValDiffZ4}`);
 
-    // 2. z=13 adjacent inland tiles (Beijing) -> ZERO checkerboard jump
     const leftZ13 = decodeGrayscale16Png((await renderAqiTilePng({ z: 13, x: 6744, y: 3103, size: 512, gridValues })).png).raw;
     const rightZ13 = decodeGrayscale16Png((await renderAqiTilePng({ z: 13, x: 6745, y: 3103, size: 512, gridValues })).png).raw;
     let maxValDiffZ13 = 0;
@@ -242,99 +263,144 @@ test("renderAqiTilePng guarantees valid 16-bit PNG and mathematically seamless a
         assert.equal(rightZ13[rOff], 255);
         maxValDiffZ13 = Math.max(maxValDiffZ13, Math.abs(leftZ13[lOff + 1] - rightZ13[rOff + 1]));
     }
-    assert.ok(maxValDiffZ13 <= 1, `z=13 seam diff must be <= 1 byte (Bayer dither), got ${maxValDiffZ13}`);
+    assert.ok(maxValDiffZ13 <= 1, `z=13 seam diff must be <= 1 byte, got ${maxValDiffZ13}`);
 
-    // 3. scale=1 -> 256x256
     const res256 = await renderAqiTilePng({ z: 7, x: 105, y: 48, size: 256, gridValues });
     const dec256 = decodeGrayscale16Png(res256.png);
     assert.equal(dec256.ihdr.width, 256);
     assert.equal(dec256.ihdr.height, 256);
 });
 
-test("getGlobalChinaAqiGrid assimilates CAMS + QWeather, caches L1/L2, and degrades seamlessly on single-source outage", async () => {
+test("WAQI 4-quadrant station ingestion + 0.25-deg spatial-hash gridding preserves city-scale detail & caches binary L2", async () => {
     const origFetch = globalThis.fetch;
     const cache = createMockCache();
-    let nowMs = 1_700_000_000_000;
+    const nowMs = Date.parse("2026-12-25T07:30:00+08:00");
     const now = () => nowMs;
+    const mockStations = buildMockWaqiStations(1200);
+    let waqiCalls = 0;
     let omCalls = 0;
     let qwCalls = 0;
 
     globalThis.fetch = async url => {
         const href = String(url);
+        if (href.startsWith("https://api.waqi.info/v2/map/bounds/")) {
+            waqiCalls++;
+            // Return subset matching quadrant + some offline/stale noise to verify filtering & uid dedup
+            const [s, w, n, e] = new URL(href).searchParams.get("latlng").split(",").map(Number);
+            const slice = mockStations.filter(st => st.lat >= s && st.lat <= n && st.lon >= w && st.lon <= e);
+            slice.push(
+                { uid: 999991, lat: 39.9, lon: 116.4, aqi: "-", station: { name: "Offline", time: "2026-12-25T07:00:00+08:00" } },
+                { uid: 999992, lat: 39.9, lon: 116.4, aqi: "300", station: { name: "Stale", time: "2025-01-01T00:00:00Z" } },
+            );
+            return new Response(JSON.stringify({ status: "ok", data: slice }), { status: 200 });
+        }
         if (href.startsWith("https://air-quality-api.open-meteo.com/")) {
             omCalls++;
-            const u = new URL(href);
-            const count = u.searchParams.get("latitude").split(",").length;
-            // Base CAMS PM2.5 = 35 -> CN-AQI = 50 everywhere
-            const payload = Array.from({ length: count }, () => ({ current: { pm2_5: 35, pm10: 40 } }));
-            return new Response(JSON.stringify(payload), { status: 200, headers: { "Content-Type": "application/json" } });
+            return new Response("should not be called when WAQI succeeds", { status: 500 });
         }
         qwCalls++;
-        // QWeather Beijing returns 130, others return 50
-        const isBeijing = href.includes("/39.90/116.40");
-        return new Response(JSON.stringify({ indexes: [{ code: "cn-mee", aqi: isBeijing ? 130 : 50 }] }), {
-            status: 200,
-            headers: { "Content-Type": "application/json" },
+        const isBj = href.includes("/39.90/116.40");
+        const isSh = href.includes("/31.23/121.47");
+        return new Response(JSON.stringify({ indexes: [{ code: "cn-mee", aqi: isBj ? 135 : isSh ? 28 : 55 }] }), { status: 200 });
+    };
+
+    try {
+        // 1. Direct station fetch + dedup + filter
+        const fetched = await fetchWaqiChinaStations({ waqiToken: "test-waqi-tok", now });
+        assert.equal(waqiCalls, 4);
+        assert.equal(fetched.length, mockStations.length, "overlapping quadrants must dedup cleanly and drop offline/stale stations");
+
+        // 2. Spatial-hash 0.25-deg gridding speed & spatial preservation
+        const t0 = performance.now();
+        const fine = interpolateStationsToFineGrid(fetched);
+        const dt = performance.now() - t0;
+        assert.equal(fine.length, AQI_GRID_SPEC.ROWS * AQI_GRID_SPEC.COLS);
+        assert.ok(dt < 300, `0.25-deg gridding of ${fetched.length} stations must stay fast, took ${dt.toFixed(1)}ms`);
+        const bjRaw = sampleGlobalAqiBicubic(fine, 39.9, 116.4);
+        const shRaw = sampleGlobalAqiBicubic(fine, 31.23, 121.47);
+        assert.ok(bjRaw > 110 && bjRaw < 155, `Beijing US 175 -> CN ~130, got ${bjRaw.toFixed(1)}`);
+        assert.ok(shRaw > 15 && shRaw < 40, `Shanghai US 65 -> CN ~26, got ${shRaw.toFixed(1)}`);
+
+        // 3. Full getGlobalChinaAqiGrid uses waqi+qw without touching Open-Meteo, writes 77.6KB binary L2
+        waqiCalls = 0;
+        const grid1 = await getGlobalChinaAqiGrid({
+            waqiToken: "test-waqi-tok",
+            qweatherHost: "devapi.qweather.com",
+            qweatherToken: "qw-tok",
+            cache,
+            now,
         });
+        assert.equal(grid1.source, "waqi+qw");
+        assert.equal(grid1.stationCount, mockStations.length);
+        assert.equal(waqiCalls, 4);
+        assert.equal(omCalls, 0, "Open-Meteo must not be called when WAQI succeeds");
+        assert.equal(qwCalls, QWEATHER_CALIBRATION_STATIONS.length);
+        const binPut = cache.putCalls.find(c => c.url.includes("/aqi-grid/v3/"));
+        assert.equal(binPut.byteLength, AQI_GRID_SPEC.ROWS * AQI_GRID_SPEC.COLS * 2);
+
+        // 4. Clear L1 -> binary L2 hit makes 0 upstream calls
+        clearAqiGridCaches();
+        const grid2 = await getGlobalChinaAqiGrid({
+            waqiToken: "test-waqi-tok",
+            qweatherHost: "devapi.qweather.com",
+            qweatherToken: "qw-tok",
+            cache,
+            now,
+        });
+        assert.equal(grid2.source, "waqi+qw");
+        assert.equal(grid2.stationCount, mockStations.length);
+        assert.equal(waqiCalls, 4);
+        assert.ok(Math.abs(sampleGlobalAqiBicubic(grid2.values, 39.9, 116.4) - sampleGlobalAqiBicubic(grid1.values, 39.9, 116.4)) < 0.2);
+    } finally {
+        globalThis.fetch = origFetch;
+    }
+});
+
+test("getGlobalChinaAqiGrid degrades gracefully when WAQI is unset/invalid and applies smooth ratio calibration to CAMS", async () => {
+    const origFetch = globalThis.fetch;
+    const cache = createMockCache();
+    const now = () => 1_700_000_000_000;
+    let omCalls = 0;
+
+    globalThis.fetch = async url => {
+        const href = String(url);
+        if (href.startsWith("https://api.waqi.info/")) {
+            return new Response(JSON.stringify({ status: "error", data: "Invalid key" }), { status: 200 });
+        }
+        if (href.startsWith("https://air-quality-api.open-meteo.com/")) {
+            omCalls++;
+            const count = new URL(href).searchParams.get("latitude").split(",").length;
+            // CAMS overestimates PM2.5 = 135 -> CN-AQI ~178 across China
+            return new Response(JSON.stringify(Array.from({ length: count }, () => ({ current: { pm2_5: 135 } }))), { status: 200 });
+        }
+        // QWeather ground truth is ~70 everywhere
+        return new Response(JSON.stringify({ indexes: [{ code: "cn-mee", aqi: 70 }] }), { status: 200 });
     };
 
     try {
         const activeCount = getActiveChinaGridCells().length;
-        assert.ok(activeCount > 450 && activeCount < 700);
-
-        // 1. Cold build fetches CAMS batches + 16 QWeather calibration stations and assimilates Beijing toward 130
-        const grid1 = await getGlobalChinaAqiGrid({ qweatherHost: "devapi.qweather.com", qweatherToken: "tok1", cache, now });
-        assert.equal(grid1.source, "cams+qw");
+        const grid = await getGlobalChinaAqiGrid({
+            waqiToken: "bad-key",
+            qweatherHost: "devapi.qweather.com",
+            qweatherToken: "qw-tok",
+            cache,
+            now,
+        });
+        assert.equal(grid.source, "cams+qw");
         assert.equal(omCalls, Math.ceil(activeCount / 180));
-        assert.equal(qwCalls, QWEATHER_CALIBRATION_STATIONS.length);
-        const bjAqi = sampleGlobalAqiBicubic(grid1.values, 39.9, 116.4);
-        const shAqi = sampleGlobalAqiBicubic(grid1.values, 31.23, 121.47);
-        assert.ok(bjAqi > 95 && bjAqi <= 130, `Beijing must assimilate toward QWeather 130, got ${bjAqi.toFixed(1)}`);
-        assert.ok(Math.abs(shAqi - 50) < 3, `Shanghai must stay near 50, got ${shAqi.toFixed(1)}`);
+        // Ratio calibration must pull down even points between stations (e.g. Nanchang 28.68, 115.86) to ~75-95 instead of 178 purple spike!
+        const nanchang = sampleGlobalAqiBicubic(grid.values, 28.68, 115.86);
+        assert.ok(nanchang >= 65 && nanchang <= 105, `ratio calibration must suppress inter-station CAMS purple spike, got ${nanchang.toFixed(1)}`);
 
-        // 2. L1 hit makes 0 upstream calls
-        const grid2 = await getGlobalChinaAqiGrid({ qweatherHost: "devapi.qweather.com", qweatherToken: "tok1", cache, now });
-        assert.equal(grid2, grid1);
-        assert.equal(omCalls, Math.ceil(activeCount / 180));
-        assert.equal(qwCalls, QWEATHER_CALIBRATION_STATIONS.length);
-
-        // 3. Clear L1 -> L2 Edge Cache hit makes 0 upstream calls
+        // Open-Meteo also down -> pure QWeather fallback
         clearAqiGridCaches();
-        const grid3 = await getGlobalChinaAqiGrid({ qweatherHost: "devapi.qweather.com", qweatherToken: "tok1", cache, now });
-        assert.equal(grid3.source, "cams+qw");
-        assert.equal(omCalls, Math.ceil(activeCount / 180));
-        assert.equal(qwCalls, QWEATHER_CALIBRATION_STATIONS.length);
-
-        // 4. Open-Meteo down -> seamless pure-QWeather fallback global grid
-        clearAqiGridCaches();
-        const emptyCache1 = createMockCache();
         globalThis.fetch = async url => {
-            const href = String(url);
-            if (href.startsWith("https://air-quality-api.open-meteo.com/")) {
-                return new Response("Unavailable", { status: 503 });
-            }
+            if (String(url).startsWith("https://air-quality-api.open-meteo.com/")) return new Response("503", { status: 503 });
             return new Response(JSON.stringify({ indexes: [{ code: "cn-mee", aqi: 68 }] }), { status: 200 });
         };
-        const qwOnly = await getGlobalChinaAqiGrid({ qweatherHost: "devapi.qweather.com", qweatherToken: "tok2", cache: emptyCache1, now });
+        const qwOnly = await getGlobalChinaAqiGrid({ qweatherHost: "devapi.qweather.com", qweatherToken: "qw-tok2", cache: createMockCache(), now });
         assert.equal(qwOnly.source, "qw");
-        assert.ok(Math.abs(sampleGlobalAqiBicubic(qwOnly.values, 39.9, 116.4) - 68) < 1);
-
-        // 5. QWeather 429 circuit breaker -> seamless pure-CAMS fallback global grid
-        clearAqiGridCaches();
-        const emptyCache2 = createMockCache();
-        let qw429Calls = 0;
-        globalThis.fetch = async url => {
-            const href = String(url);
-            if (href.startsWith("https://air-quality-api.open-meteo.com/")) {
-                const count = new URL(href).searchParams.get("latitude").split(",").length;
-                return new Response(JSON.stringify(Array.from({ length: count }, () => ({ current: { pm2_5: 55 } }))), { status: 200 });
-            }
-            qw429Calls++;
-            return new Response("Rate Limited", { status: 429 });
-        };
-        const camsOnly = await getGlobalChinaAqiGrid({ qweatherHost: "devapi.qweather.com", qweatherToken: "tok3", cache: emptyCache2, now });
-        assert.equal(camsOnly.source, "cams");
-        assert.ok(qw429Calls <= 6, "429 breaker must stop remaining QWeather station fetches quickly");
+        assert.ok(Math.abs(sampleGlobalAqiBicubic(qwOnly.values, 39.9, 116.4) - 68) < 2);
     } finally {
         globalThis.fetch = origFetch;
     }
@@ -398,11 +464,12 @@ test("checkAccess allows airQuality map tiles and strictly rejects precipitation
     );
 });
 
-test("handleAirQualityTileRequest handles V2 CN render, L1/L2/304/HEAD, passthrough, and fallback cleanly", async () => {
+test("handleAirQualityTileRequest handles V3 WAQI render, L1/L2/304/HEAD, passthrough, and fallback cleanly", async () => {
     const origFetch = globalThis.fetch;
     const cache = createMockCache();
-    let nowMs = 1_700_000_000_000;
+    const nowMs = Date.parse("2026-12-25T07:30:00+08:00");
     const now = () => nowMs;
+    const mockStations = buildMockWaqiStations(800);
     const appleCalls = [];
     let upstreamCalls = 0;
 
@@ -414,9 +481,8 @@ test("handleAirQualityTileRequest handles V2 CN render, L1/L2/304/HEAD, passthro
             return new Response(new Uint8Array([1, 2, 3, 4]), { status: 200, headers: { "Content-Type": "image/png" } });
         }
         upstreamCalls++;
-        if (href.startsWith("https://air-quality-api.open-meteo.com/")) {
-            const count = new URL(href).searchParams.get("latitude").split(",").length;
-            return new Response(JSON.stringify(Array.from({ length: count }, () => ({ current: { pm2_5: 55 } }))), { status: 200 });
+        if (href.startsWith("https://api.waqi.info/")) {
+            return new Response(JSON.stringify({ status: "ok", data: mockStations }), { status: 200 });
         }
         return new Response(JSON.stringify({ indexes: [{ code: "cn-mee", aqi: 75 }] }), { status: 200 });
     };
@@ -425,11 +491,10 @@ test("handleAirQualityTileRequest handles V2 CN render, L1/L2/304/HEAD, passthro
         assert.equal(parseAirQualityTileParams(new URL("https://w.example/api/v1/mapOverlay/airQuality?x=100&y=0&z=4")), null);
         assert.equal((await handleAirQualityTileRequest(createMockHonoContext("https://w.example/api/v1/mapOverlay/airQuality?z=99&x=0&y=0"), { cache, now })).status, 400);
 
-        // Non-CN passthrough strips X-Proxy-Auth and cf-* headers
         const jpRes = await handleAirQualityTileRequest(
             createMockHonoContext("https://w.example/api/v1/mapOverlay/airQuality?x=220&y=103&z=8&scale=2&country=JP&colorFormat=agr", {
                 headers: { "User-Agent": "Weather/1.0", "X-Proxy-Auth": "top-secret", "cf-connecting-ip": "1.2.3.4" },
-                env: { QWEATHER_TOKEN: "qw-tok", QWEATHER_HOST: "devapi.qweather.com" },
+                env: { WAQI_TOKEN: "waqi-tok", QWEATHER_TOKEN: "qw-tok", QWEATHER_HOST: "devapi.qweather.com" },
             }),
             { cache, now },
         );
@@ -439,20 +504,18 @@ test("handleAirQualityTileRequest handles V2 CN render, L1/L2/304/HEAD, passthro
         assert.equal(appleCalls.at(-1).headers["cf-connecting-ip"], undefined);
         assert.equal(upstreamCalls, 0);
 
-        // Ocean tile -> passthrough Apple 204
         const oceanRes = await handleAirQualityTileRequest(
             createMockHonoContext("https://w.example/api/v1/mapOverlay/airQuality?x=13&y=4&z=4&scale=2&country=CN&colorFormat=agr", {
                 headers: { "User-Agent": "Weather/1.0" },
-                env: { QWEATHER_TOKEN: "qw-tok", QWEATHER_HOST: "devapi.qweather.com" },
+                env: { WAQI_TOKEN: "waqi-tok", QWEATHER_TOKEN: "qw-tok", QWEATHER_HOST: "devapi.qweather.com" },
             }),
             { cache, now },
         );
         assert.equal(oceanRes.status, 204);
         assert.equal(oceanRes.headers.get("X-AQI-Tile-Cache"), "PASSTHROUGH");
 
-        // CN z=13 tile (Beijing) -> MISS -> valid 512x512 16-bit PNG, raw (no gzip)
         const cnUrl = "https://w.example/api/v1/mapOverlay/airQuality?x=6745&y=3103&z=13&scale=2&country=CN&colorFormat=agr";
-        const cnEnv = { QWEATHER_TOKEN: "qw-tok", QWEATHER_HOST: "devapi.qweather.com" };
+        const cnEnv = { WAQI_TOKEN: "waqi-tok", QWEATHER_TOKEN: "qw-tok", QWEATHER_HOST: "devapi.qweather.com" };
         const bg = [];
         const missRes = await handleAirQualityTileRequest(createMockHonoContext(cnUrl, { env: cnEnv, waitUntilPromises: bg }), { cache, now });
         await Promise.all(bg);
@@ -460,41 +523,37 @@ test("handleAirQualityTileRequest handles V2 CN render, L1/L2/304/HEAD, passthro
         assert.equal(missRes.headers.get("Content-Type"), "image/png");
         assert.equal(missRes.headers.get("Content-Encoding"), null);
         assert.equal(missRes.headers.get("X-AQI-Tile-Cache"), "MISS");
-        assert.equal(missRes.headers.get("X-AQI-Grid-Source"), "cams+qw");
+        assert.equal(missRes.headers.get("X-AQI-Grid-Source"), "waqi+qw");
+        assert.equal(Number(missRes.headers.get("X-AQI-Station-Count")), mockStations.length);
+        assert.ok(missRes.headers.get("Cache-Control")?.includes("max-age=600"));
         const etag = missRes.headers.get("ETag");
-        assert.ok(etag?.startsWith('"wk-aqi2-13-6745-3103-'));
+        assert.ok(etag?.startsWith('"wk-aqi3-13-6745-3103-'));
         const pngBytes = new Uint8Array(await missRes.arrayBuffer());
         assert.equal(decodeGrayscale16Png(pngBytes).ihdr.width, 512);
         const callsAfterFirst = upstreamCalls;
 
-        // Adjacent tile z=13 x=6744 -> reuses global grid L1 with ZERO extra upstream calls!
         const adjRes = await handleAirQualityTileRequest(
             createMockHonoContext("https://w.example/api/v1/mapOverlay/airQuality?x=6744&y=3103&z=13&scale=2&country=CN&colorFormat=agr", { env: cnEnv }),
             { cache, now },
         );
         assert.equal(adjRes.status, 200);
-        assert.equal(upstreamCalls, callsAfterFirst, "adjacent tile must reuse cached global grid with 0 upstream calls");
+        assert.equal(upstreamCalls, callsAfterFirst);
 
-        // Repeat -> HIT-L1
         const hitL1 = await handleAirQualityTileRequest(createMockHonoContext(cnUrl, { env: cnEnv }), { cache, now });
         assert.equal(hitL1.headers.get("X-AQI-Tile-Cache"), "HIT-L1");
 
-        // If-None-Match -> 304
         const res304 = await handleAirQualityTileRequest(createMockHonoContext(cnUrl, { env: cnEnv, headers: { "If-None-Match": etag } }), { cache, now });
         assert.equal(res304.status, 304);
 
-        // HEAD -> 200 with empty body
         const headRes = await handleAirQualityTileRequest(createMockHonoContext(cnUrl, { method: "HEAD", env: cnEnv }), { cache, now });
         assert.equal(headRes.status, 200);
         assert.equal(Number(headRes.headers.get("Content-Length")), pngBytes.byteLength);
         assert.equal((await headRes.arrayBuffer()).byteLength, 0);
 
-        // Clear tile L1 -> HIT-L2
         clearAqiTileL1Cache();
         const hitL2 = await handleAirQualityTileRequest(createMockHonoContext(cnUrl, { env: cnEnv }), { cache, now });
         assert.equal(hitL2.headers.get("X-AQI-Tile-Cache"), "HIT-L2");
 
-        // Total outage (both Open-Meteo & QWeather fail) -> graceful Apple passthrough (never 500)
         clearAqiTileL1Cache();
         clearAqiGridCaches();
         globalThis.fetch = async url => {

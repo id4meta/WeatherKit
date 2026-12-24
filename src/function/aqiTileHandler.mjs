@@ -49,38 +49,40 @@ function tileL1Set(key, entry) {
 }
 
 function tileCacheKey(z, x, y, size) {
-    return `https://cache.internal/weatherkit/aqi-tile/v2/${z}/${x}/${y}?size=${size}&country=CN&colorFormat=agr`;
+    return `https://cache.internal/weatherkit/aqi-tile/v3/${z}/${x}/${y}?size=${size}&country=CN&colorFormat=agr`;
 }
 
 function buildEtag(z, x, y, png) {
-    return `"wk-aqi2-${z}-${x}-${y}-${crc32(png).toString(16)}"`;
+    return `"wk-aqi3-${z}-${x}-${y}-${crc32(png).toString(16)}"`;
 }
 
 function buildPngResponse(entry, { nowMs, cacheStatus, ifNoneMatch, method = "GET" }) {
     const isHead = String(method).toUpperCase() === "HEAD";
+    const ageSec = Math.max(0, Math.floor((nowMs - entry.cachedAt) / 1000));
+    const sMaxAge = Math.min(AQI_TILE_CACHE_TTL.SOFT_SECONDS, Math.max(60, AQI_TILE_CACHE_TTL.SOFT_SECONDS - ageSec));
+    const clientMaxAge = Math.min(600, sMaxAge);
     if (ifNoneMatch && ifNoneMatch.includes(entry.etag)) {
         return new Response(null, {
             status: 304,
             headers: {
                 ETag: entry.etag,
-                "Cache-Control": `public, max-age=${Math.max(60, AQI_TILE_CACHE_TTL.SOFT_SECONDS - Math.floor((nowMs - entry.cachedAt) / 1000))}`,
+                "Cache-Control": `public, max-age=${clientMaxAge}, s-maxage=${sMaxAge}`,
                 "X-AQI-Tile-Cache": `${cacheStatus}-304`,
             },
         });
     }
-    const ageSec = Math.max(0, Math.floor((nowMs - entry.cachedAt) / 1000));
-    const maxAge = Math.min(AQI_TILE_CACHE_TTL.SOFT_SECONDS, Math.max(60, AQI_TILE_CACHE_TTL.SOFT_SECONDS - ageSec));
     const init = {
         status: 200,
         headers: {
             "Content-Type": "image/png",
             "Content-Length": String(entry.png.byteLength),
-            "Cache-Control": `public, max-age=${maxAge}, s-maxage=${maxAge}`,
+            "Cache-Control": `public, max-age=${clientMaxAge}, s-maxage=${sMaxAge}`,
             ETag: entry.etag,
             "X-WeatherMap-Min-Value": entry.minAqi.toFixed(2),
             "X-WeatherMap-Max-Value": entry.maxAqi.toFixed(2),
             "X-AQI-Tile-Cache": cacheStatus,
             ...(entry.source ? { "X-AQI-Grid-Source": entry.source } : {}),
+            ...(entry.stationCount ? { "X-AQI-Station-Count": String(entry.stationCount) } : {}),
         },
     };
     if (!isHead) init.encodeBody = "manual";
@@ -131,14 +133,16 @@ async function readTileFromL2(cache, key, nowMs) {
         const png = new Uint8Array(buf);
         const minAqi = Number(cached.headers.get("X-WeatherMap-Min-Value"));
         const maxAqi = Number(cached.headers.get("X-WeatherMap-Max-Value"));
-        const etag = cached.headers.get("ETag") || `"wk-aqi2-l2"`;
+        const etag = cached.headers.get("ETag") || `"wk-aqi3-l2"`;
         const source = cached.headers.get("X-AQI-Grid-Source") || "";
+        const stationCount = Number(cached.headers.get("X-AQI-Station-Count")) || 0;
         return {
             png,
             minAqi: Number.isFinite(minAqi) ? minAqi : 0,
             maxAqi: Number.isFinite(maxAqi) ? maxAqi : 0,
             etag,
             source,
+            stationCount,
             cachedAt,
         };
     } catch {
@@ -160,6 +164,7 @@ async function writeTileToL2(cache, key, entry) {
                 "X-WeatherMap-Min-Value": entry.minAqi.toFixed(2),
                 "X-WeatherMap-Max-Value": entry.maxAqi.toFixed(2),
                 "X-AQI-Grid-Source": entry.source || "",
+                "X-AQI-Station-Count": String(entry.stationCount || 0),
                 "X-Cached-At": String(entry.cachedAt),
             },
         }),
@@ -236,6 +241,7 @@ export async function handleAirQualityTileRequest(c, { cache = globalThis.caches
 
     const generateAndStore = async () => {
         const gridEntry = await getGlobalChinaAqiGrid({
+            waqiToken: credentials.waqiToken,
             qweatherHost: credentials.qweatherHost,
             qweatherToken: credentials.qweatherToken,
             waitUntil,
@@ -260,6 +266,7 @@ export async function handleAirQualityTileRequest(c, { cache = globalThis.caches
             maxAqi: rendered.maxAqi,
             etag: buildEtag(params.z, params.x, params.y, rendered.png),
             source: gridEntry.source,
+            stationCount: gridEntry.stationCount || 0,
             cachedAt: now(),
         };
         tileL1Set(cacheKey, entry);
