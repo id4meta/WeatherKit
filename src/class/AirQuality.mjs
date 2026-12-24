@@ -543,8 +543,8 @@ export default class AirQuality {
         const primaryPollutants = indexesWithCategory.filter(({ categoryIndex }) => categoryIndex === maxCategoryIndex);
 
         if (primaryPollutants.length > 1) {
-            Console.warn("PrimaryPollutant", `检测到多个同级别的污染物，maxCategoryIndex：${maxCategoryIndex}`);
-            primaryPollutants.map(({ pollutantType, index }) => Console.warn("GetPrimaryPollutants", `${pollutantType}：${index}`));
+            Console.debug("PrimaryPollutant", `检测到多个同级别的污染物，maxCategoryIndex：${maxCategoryIndex}`);
+            primaryPollutants.map(({ pollutantType, index }) => Console.debug("GetPrimaryPollutants", `${pollutantType}：${index}`));
         }
 
         const primaryPollutant = primaryPollutants[0];
