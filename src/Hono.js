@@ -9,6 +9,7 @@ import { resolveCredentials } from "./function/credentials.mjs";
 import { sanitizeErrorMessage } from "./function/sanitizeLog.mjs";
 import { checkAccess } from "./runtime/authMiddleware.mjs";
 import { availabilityCacheKey, getAvailabilityWithCache } from "./function/availabilityCache.mjs";
+import { handleAirQualityTileRequest } from "./function/aqiTileHandler.mjs";
 
 // Apple 上游原生 fetch + AbortController 超时：CN 分支总超时 4000 ms（工程设计值，
 // 与注入预算 5200 ms 对齐）；二进制 FlatBuffer 只保留 bodyBytes，不做 UTF-8 解码。
@@ -86,6 +87,8 @@ const app = new Hono()
         return next();
     })
     .get("/", c => c.text("OK"))
+    .get("/api/v1/mapOverlay/airQuality", c => handleAirQualityTileRequest(c))
+    .get("/v1/mapOverlay/airQuality", c => handleAirQualityTileRequest(c))
     .all("/:rest{.*}", async c => {
         let $request;
         try {

@@ -5,7 +5,7 @@ import ForecastNextHour from "./ForecastNextHour.mjs";
 import Weather from "./Weather.mjs";
 import { sanitizeQWeatherHost } from "../function/credentials.mjs";
 import { sanitizeErrorMessage } from "../function/sanitizeLog.mjs";
-import { fetchWithTimeoutCompat, isWorkersRuntime, matchCacheWithTimeout, putCacheWithTimeout, readCachedJsonWithTimeout } from "../function/runtimeGuards.mjs";
+import { fetchWithTimeoutCompat, isWorkersRuntime, matchCacheWithTimeout, putCacheWithTimeout, readCachedJsonWithTimeout, registerAqiSnapshotProvider } from "../function/runtimeGuards.mjs";
 
 const TEXT_ENCODER = new TextEncoder();
 // 有限数守卫：和风字段缺失/空串/"-" 时 parse 产出 NaN，不得覆盖苹果原厂字段。
@@ -197,6 +197,33 @@ export default class QWeather {
     static clearAirCurrentL1Cache() {
         airCurrentL1.clear();
         airCurrentBreaker.clear();
+    }
+
+    /**
+     * 只读导出 isolate L1 内尚在硬 TTL 内的和风实时 AQI 坐标点（供 AQI 地图瓦片零成本复用用户卡片点位）。
+     * @param {number} [nowMs]
+     * @returns {Array<{ lat: number, lon: number, aqi: number }>}
+     */
+    static getFreshAirCurrentSnapshots(nowMs = Date.now()) {
+        const points = [];
+        for (const [key, entry] of airCurrentL1.entries()) {
+            if (!entry || nowMs >= entry.hardExpiresAt || typeof entry.text !== "string") continue;
+            const match = key.match(/\/(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)$/);
+            if (!match) continue;
+            const lat = Number(match[1]);
+            const lon = Number(match[2]);
+            if (!Number.isFinite(lat) || !Number.isFinite(lon)) continue;
+            try {
+                const body = JSON.parse(entry.text);
+                const indexes = Array.isArray(body?.indexes) ? body.indexes : [];
+                const cnIdx = indexes.find(item => item?.code === "cn-mee") ?? indexes[0];
+                const aqi = Number(cnIdx?.aqi);
+                if (Number.isFinite(aqi) && aqi >= 0 && aqi <= 500) {
+                    points.push({ lat, lon, aqi });
+                }
+            } catch {}
+        }
+        return points;
     }
 
     static clearHistoricalAirCache() {
@@ -2345,3 +2372,5 @@ export default class QWeather {
         return { eventName: title, source: "" };
     }
 }
+
+registerAqiSnapshotProvider(nowMs => QWeather.getFreshAirCurrentSnapshots(nowMs));

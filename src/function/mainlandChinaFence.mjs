@@ -75,6 +75,28 @@ const MARITIME_CHINA_POLYGON = [
     124.15, 39.85,
 ];
 
+export const MAINLAND_CHINA_LAND_POLYGONS = MAINLAND_CHINA_POLYGONS;
+
+/**
+ * 判断坐标是否位于中国大陆陆地与近岸岛屿（海南/舟山/涠洲/南澳等，不含港澳台、金马与公海）。
+ * 供 AQI 地图瓦片渲染严格裁剪陆地范围使用，不改变 isInMainlandChina 现有海域路由语义。
+ * @param {number} lat - 纬度
+ * @param {number} lon - 经度
+ * @returns {boolean}
+ */
+export function isInMainlandChinaLand(lat, lon) {
+    if (!Number.isFinite(lat) || !Number.isFinite(lon)) return false;
+    if (lat < 18.0 || lat > 53.6 || lon < 73.4 || lon > 135.2) return false;
+    if (lat >= 24.35 && lat <= 24.55 && lon >= 118.2 && lon <= 118.52) return false;
+    if (lat >= 25.92 && lat <= 26.42 && lon >= 119.85 && lon <= 120.55) return false;
+    for (let i = 0; i < MAINLAND_CHINA_POLYGONS.length; i++) {
+        const [[minLon, maxLon, minLat, maxLat], ring] = MAINLAND_CHINA_POLYGONS[i];
+        if (lon < minLon || lon > maxLon || lat < minLat || lat > maxLat) continue;
+        if (pointInFlatRing(lon, lat, ring)) return true;
+    }
+    return false;
+}
+
 /**
  * 判断坐标是否位于除港澳台（含金门、马祖、澎湖）外的中国全部领土与管辖海域。
  * @param {number} lat - 纬度

@@ -1,0 +1,320 @@
+import HonoWorkerAdapter from "../class/HonoWorkerAdapter.mjs";
+import { resolveCredentials } from "./credentials.mjs";
+import { crc32, rasterizeMainlandLandMask, renderAqiTilePng } from "./aqiTilePng.mjs";
+import { getGlobalChinaAqiGrid } from "./aqiTileGrid.mjs";
+import { getRegisteredAqiSnapshots, isWorkersRuntime, matchCacheWithTimeout, putCacheWithTimeout, readCachedArrayBufferWithTimeout } from "./runtimeGuards.mjs";
+import { sanitizeErrorMessage } from "./sanitizeLog.mjs";
+
+const APPLE_MAP_ORIGIN = "https://weather-map2.apple.com/v1/mapOverlay/airQuality";
+
+export const AQI_TILE_CACHE_TTL = {
+    SOFT_SECONDS: 1200, // 20 min
+    HARD_SECONDS: 3600, // 60 min
+    MAX_L1_TILES: 48,
+};
+
+const SOFT_TTL_MS = AQI_TILE_CACHE_TTL.SOFT_SECONDS * 1000;
+const HARD_TTL_MS = AQI_TILE_CACHE_TTL.HARD_SECONDS * 1000;
+
+const tileL1 = new Map();
+const tileInflight = new Map();
+
+export function clearAqiTileL1Cache() {
+    tileL1.clear();
+    tileInflight.clear();
+}
+
+function tileL1Get(key, nowMs) {
+    const entry = tileL1.get(key);
+    if (!entry) return undefined;
+    if (nowMs >= entry.cachedAt + HARD_TTL_MS) {
+        tileL1.delete(key);
+        return undefined;
+    }
+    tileL1.delete(key);
+    tileL1.set(key, entry);
+    return entry;
+}
+
+function tileL1Set(key, entry) {
+    const existing = tileL1.get(key);
+    if (existing && existing.cachedAt > entry.cachedAt) return;
+    if (existing) tileL1.delete(key);
+    tileL1.set(key, entry);
+    while (tileL1.size > AQI_TILE_CACHE_TTL.MAX_L1_TILES) {
+        const oldest = tileL1.keys().next().value;
+        if (oldest === undefined || oldest === key) break;
+        tileL1.delete(oldest);
+    }
+}
+
+function tileCacheKey(z, x, y, size) {
+    return `https://cache.internal/weatherkit/aqi-tile/v2/${z}/${x}/${y}?size=${size}&country=CN&colorFormat=agr`;
+}
+
+function buildEtag(z, x, y, png) {
+    return `"wk-aqi2-${z}-${x}-${y}-${crc32(png).toString(16)}"`;
+}
+
+function buildPngResponse(entry, { nowMs, cacheStatus, ifNoneMatch, method = "GET" }) {
+    const isHead = String(method).toUpperCase() === "HEAD";
+    if (ifNoneMatch && ifNoneMatch.includes(entry.etag)) {
+        return new Response(null, {
+            status: 304,
+            headers: {
+                ETag: entry.etag,
+                "Cache-Control": `public, max-age=${Math.max(60, AQI_TILE_CACHE_TTL.SOFT_SECONDS - Math.floor((nowMs - entry.cachedAt) / 1000))}`,
+                "X-AQI-Tile-Cache": `${cacheStatus}-304`,
+            },
+        });
+    }
+    const ageSec = Math.max(0, Math.floor((nowMs - entry.cachedAt) / 1000));
+    const maxAge = Math.min(AQI_TILE_CACHE_TTL.SOFT_SECONDS, Math.max(60, AQI_TILE_CACHE_TTL.SOFT_SECONDS - ageSec));
+    const init = {
+        status: 200,
+        headers: {
+            "Content-Type": "image/png",
+            "Content-Length": String(entry.png.byteLength),
+            "Cache-Control": `public, max-age=${maxAge}, s-maxage=${maxAge}`,
+            ETag: entry.etag,
+            "X-WeatherMap-Min-Value": entry.minAqi.toFixed(2),
+            "X-WeatherMap-Max-Value": entry.maxAqi.toFixed(2),
+            "X-AQI-Tile-Cache": cacheStatus,
+            ...(entry.source ? { "X-AQI-Grid-Source": entry.source } : {}),
+        },
+    };
+    if (!isHead) init.encodeBody = "manual";
+    return new Response(isHead ? null : entry.png, init);
+}
+
+async function passthroughAppleTile(url, reqHeaders, method = "GET") {
+    const upstreamUrl = `${APPLE_MAP_ORIGIN}${url.search}`;
+    const headers = HonoWorkerAdapter.normalizeRequestHeaders(reqHeaders);
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    const timeoutId = controller ? setTimeout(() => { try { controller.abort(); } catch {} }, 6000) : undefined;
+    try {
+        const init = { method, headers };
+        if (controller) init.signal = controller.signal;
+        const upstream = await globalThis.fetch(upstreamUrl, init);
+        const respHeaders = new Headers(upstream.headers);
+        if (respHeaders.has("content-encoding")) {
+            respHeaders.delete("content-encoding");
+            respHeaders.delete("content-length");
+        }
+        respHeaders.delete("transfer-encoding");
+        respHeaders.set("X-AQI-Tile-Cache", "PASSTHROUGH");
+        const isNullBody = upstream.status === 204 || upstream.status === 304 || String(method).toUpperCase() === "HEAD";
+        if (isNullBody) {
+            try {
+                upstream.body?.cancel?.().catch?.(() => {});
+            } catch {}
+        }
+        return new Response(isNullBody ? null : upstream.body, {
+            status: upstream.status,
+            statusText: upstream.statusText,
+            headers: respHeaders,
+        });
+    } finally {
+        if (timeoutId !== undefined) clearTimeout(timeoutId);
+    }
+}
+
+async function readTileFromL2(cache, key, nowMs) {
+    if (!cache) return undefined;
+    try {
+        const cached = await matchCacheWithTimeout(cache, new Request(key, { method: "GET" }));
+        if (!cached || cached.status !== 200) return undefined;
+        const cachedAt = Number(cached.headers.get("X-Cached-At"));
+        if (!Number.isFinite(cachedAt) || nowMs >= cachedAt + HARD_TTL_MS) return undefined;
+        const buf = await readCachedArrayBufferWithTimeout(cached);
+        if (!buf || buf.byteLength < 32) return undefined;
+        const png = new Uint8Array(buf);
+        const minAqi = Number(cached.headers.get("X-WeatherMap-Min-Value"));
+        const maxAqi = Number(cached.headers.get("X-WeatherMap-Max-Value"));
+        const etag = cached.headers.get("ETag") || `"wk-aqi2-l2"`;
+        const source = cached.headers.get("X-AQI-Grid-Source") || "";
+        return {
+            png,
+            minAqi: Number.isFinite(minAqi) ? minAqi : 0,
+            maxAqi: Number.isFinite(maxAqi) ? maxAqi : 0,
+            etag,
+            source,
+            cachedAt,
+        };
+    } catch {
+        return undefined;
+    }
+}
+
+async function writeTileToL2(cache, key, entry) {
+    if (!cache) return;
+    await putCacheWithTimeout(
+        cache,
+        new Request(key, { method: "GET" }),
+        new Response(entry.png, {
+            status: 200,
+            headers: {
+                "Content-Type": "image/png",
+                "Cache-Control": `public, max-age=${AQI_TILE_CACHE_TTL.HARD_SECONDS}`,
+                ETag: entry.etag,
+                "X-WeatherMap-Min-Value": entry.minAqi.toFixed(2),
+                "X-WeatherMap-Max-Value": entry.maxAqi.toFixed(2),
+                "X-AQI-Grid-Source": entry.source || "",
+                "X-Cached-At": String(entry.cachedAt),
+            },
+        }),
+    );
+}
+
+/**
+ * 解析并校验 Apple weather-map2 airQuality 查询参数。
+ * @param {URL} url
+ */
+export function parseAirQualityTileParams(url) {
+    const rawZ = url.searchParams.get("z");
+    const rawX = url.searchParams.get("x");
+    const rawY = url.searchParams.get("y");
+    const z = rawZ !== null && /^\d+$/.test(rawZ) ? Number(rawZ) : NaN;
+    const x = rawX !== null && /^\d+$/.test(rawX) ? Number(rawX) : NaN;
+    const y = rawY !== null && /^\d+$/.test(rawY) ? Number(rawY) : NaN;
+    if (!Number.isInteger(z) || z < 0 || z > 31) return null;
+    const maxCoord = 2 ** z;
+    if (!Number.isInteger(x) || x < 0 || x >= maxCoord) return null;
+    if (!Number.isInteger(y) || y < 0 || y >= maxCoord) return null;
+    const scale = url.searchParams.get("scale") === "1" ? 1 : 2;
+    const country = (url.searchParams.get("country") || "").trim().toUpperCase();
+    const colorFormat = (url.searchParams.get("colorFormat") || "agr").trim().toLowerCase();
+    return { z, x, y, scale, size: scale === 1 ? 256 : 512, country, colorFormat };
+}
+
+/**
+ * Apple 天气 airQuality 瓦片注入主处理器 V2：
+ * - 仅处理中国大陆陆地区域（高精度 Natural Earth 10m 1px 锐利边界），其余原样透传；
+ * - 统一从全局 1.5° CAMS + 和风校准 2D 网格双三次采样，数学保证跨瓦片零接缝。
+ * @param {import("hono").Context} c
+ * @param {{ cache?: Cache, now?: () => number, extraPoints?: Array<{ lat: number, lon: number, aqi: number }> }} [opts]
+ * @returns {Promise<Response>}
+ */
+export async function handleAirQualityTileRequest(c, { cache = globalThis.caches?.default, now = Date.now, extraPoints } = {}) {
+    const url = new URL(c.req.url);
+    const params = parseAirQualityTileParams(url);
+    if (!params) return c.text("Bad Request", 400);
+
+    const reqHeaders = c.req.header();
+    const method = c.req.method;
+    const ifNoneMatch = c.req.header("if-none-match") || "";
+
+    // 非 agr 格式或明确非 CN 区域：零成本直通 Apple 原厂瓦片
+    if (params.colorFormat !== "agr" || (params.country && params.country !== "CN")) {
+        return passthroughAppleTile(url, reqHeaders, method);
+    }
+
+    let waitUntil;
+    try {
+        const ctx = c.executionCtx;
+        if (typeof ctx?.waitUntil === "function") {
+            waitUntil = p => ctx.waitUntil(Promise.resolve(p).catch(err => console.warn("aqiTile waitUntil error:", sanitizeErrorMessage(err))));
+        }
+    } catch {}
+
+    const cacheKey = tileCacheKey(params.z, params.x, params.y, params.size);
+    const nowMs = now();
+
+    // 1. 先查 L1 内存瓦片缓存（命中后无需光栅化，CPU < 1ms）
+    const l1Hit = tileL1Get(cacheKey, nowMs);
+    if (l1Hit && nowMs < l1Hit.cachedAt + SOFT_TTL_MS) {
+        return buildPngResponse(l1Hit, { nowMs, cacheStatus: "HIT-L1", ifNoneMatch, method });
+    }
+
+    // 2. 像素级蒙版判定：若不包含中国大陆陆地像素（不含港澳台/公海），直接透传 Apple 原厂
+    const landMask = rasterizeMainlandLandMask(params.z, params.x, params.y, params.size);
+    if (landMask.mode === "empty") {
+        return passthroughAppleTile(url, reqHeaders, method);
+    }
+
+    const credentials = resolveCredentials(undefined, c.env);
+
+    const generateAndStore = async () => {
+        const gridEntry = await getGlobalChinaAqiGrid({
+            qweatherHost: credentials.qweatherHost,
+            qweatherToken: credentials.qweatherToken,
+            waitUntil,
+            cache,
+            now,
+            extraPoints: Array.isArray(extraPoints) ? extraPoints : getRegisteredAqiSnapshots(now()),
+        });
+        if (!gridEntry) return null;
+
+        const rendered = await renderAqiTilePng({
+            z: params.z,
+            x: params.x,
+            y: params.y,
+            size: params.size,
+            gridValues: gridEntry.values,
+            landMask,
+        });
+        if (rendered.nonZeroPixels === 0) return null;
+        const entry = {
+            png: rendered.png,
+            minAqi: rendered.minAqi,
+            maxAqi: rendered.maxAqi,
+            etag: buildEtag(params.z, params.x, params.y, rendered.png),
+            source: gridEntry.source,
+            cachedAt: now(),
+        };
+        tileL1Set(cacheKey, entry);
+        if (cache) {
+            const putTask = writeTileToL2(cache, cacheKey, entry);
+            if (typeof waitUntil === "function") {
+                try { waitUntil(putTask); } catch { await putTask; }
+            } else {
+                await putTask;
+            }
+        }
+        return entry;
+    };
+
+    const generateWithSingleflight = () => {
+        if (isWorkersRuntime()) return generateAndStore();
+        const inflight = tileInflight.get(cacheKey);
+        if (inflight) return inflight;
+        const task = generateAndStore();
+        tileInflight.set(cacheKey, task);
+        task.then(
+            () => { if (tileInflight.get(cacheKey) === task) tileInflight.delete(cacheKey); },
+            () => { if (tileInflight.get(cacheKey) === task) tileInflight.delete(cacheKey); },
+        );
+        return task;
+    };
+
+    // L1 过期但未超硬 TTL：SWR 立即返回旧瓦片并后台刷新
+    if (l1Hit && typeof waitUntil === "function") {
+        waitUntil(generateWithSingleflight().catch(() => {}));
+        return buildPngResponse(l1Hit, { nowMs, cacheStatus: "STALE-L1", ifNoneMatch, method });
+    }
+
+    // 3. L2 Edge Cache 命中
+    const l2Hit = await readTileFromL2(cache, cacheKey, nowMs);
+    if (l2Hit) {
+        tileL1Set(cacheKey, l2Hit);
+        if (nowMs < l2Hit.cachedAt + SOFT_TTL_MS) {
+            return buildPngResponse(l2Hit, { nowMs, cacheStatus: "HIT-L2", ifNoneMatch, method });
+        }
+        if (typeof waitUntil === "function") {
+            waitUntil(generateWithSingleflight().catch(() => {}));
+            return buildPngResponse(l2Hit, { nowMs, cacheStatus: "STALE-L2", ifNoneMatch, method });
+        }
+    }
+
+    // 4. 缓存未命中：实时生成；若全部上游不可用则优雅降级透传 Apple 原厂瓦片
+    try {
+        const fresh = await generateWithSingleflight();
+        if (fresh) {
+            return buildPngResponse(fresh, { nowMs: now(), cacheStatus: "MISS", ifNoneMatch, method });
+        }
+    } catch (error) {
+        console.warn("aqiTile render error, falling back to Apple:", sanitizeErrorMessage(error));
+    }
+
+    return passthroughAppleTile(url, reqHeaders, method);
+}

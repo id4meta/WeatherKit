@@ -2,6 +2,8 @@
 const ALLOWED_PATHS = [
     "/api/v1/availability/",
     "/api/v1/airQualityScale/",
+    "/api/v1/mapOverlay/airQuality",
+    "/v1/mapOverlay/airQuality",
     "/api/v2/weather/",
     "/api/v3/weather/",
     "/weatherkit.apple.com/api/v1/availability/",
@@ -10,7 +12,7 @@ const ALLOWED_PATHS = [
     "/weatherkit.apple.com/api/v3/weather/",
 ];
 const ALERTS_PATHS = new Set(["/api/v1/weatherAlerts", "/weatherkit.apple.com/api/v1/weatherAlerts"]);
-const APPLE_UA_PATTERN = /(Weather|weatherd|CFNetwork|Darwin)/i;
+const APPLE_UA_PATTERN = /(Weather|weatherd|geod|MapKit|CFNetwork|Darwin)/i;
 const ALERTS_WEBVIEW_UA_PATTERN = /AppleWebKit/i;
 const ALERTS_ORIGIN = "https://weatherkit.apple.com";
 const TEXT_ENCODER = new TextEncoder();
@@ -101,7 +103,8 @@ export async function checkAccess({ url, method = "GET", headers, env }) {
         return new Response("Bad Request", { status: 400 });
     }
     const isAlertsPage = ALERTS_PATHS.has(url.pathname);
-    const pathOk = isAlertsPage || ALLOWED_PATHS.some(prefix => url.pathname.startsWith(prefix));
+    const isAqiTile = url.pathname === "/api/v1/mapOverlay/airQuality" || url.pathname === "/v1/mapOverlay/airQuality";
+    const pathOk = isAlertsPage || isAqiTile || ALLOWED_PATHS.some(prefix => prefix.endsWith("/") && url.pathname.startsWith(prefix));
     const ua = headerValue(headers, "user-agent");
     const uaOk = APPLE_UA_PATTERN.test(ua);
     // 苹果天气预警详情页用内置 Safari WebView 打开 /api/v1/weatherAlerts：

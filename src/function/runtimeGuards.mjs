@@ -48,6 +48,34 @@ export async function readCachedTextWithTimeout(response, timeoutMs = 400) {
     }
 }
 
+export async function readCachedArrayBufferWithTimeout(response, timeoutMs = 400) {
+    if (!response || typeof response.arrayBuffer !== "function") return undefined;
+    const sentinel = Symbol("timeout");
+    try {
+        const result = await withTimeout(response.arrayBuffer(), timeoutMs, sentinel);
+        return result === sentinel ? undefined : result;
+    } catch {
+        return undefined;
+    }
+}
+
+// 轻量只读快照钩子：由 QWeather 加载时注册，供 AQI 瓦片处理器在不静态引入 QWeather 及其第三方依赖的前提下零成本复用卡片 AQI 点位。
+let aqiSnapshotProvider = null;
+
+export function registerAqiSnapshotProvider(provider) {
+    aqiSnapshotProvider = typeof provider === "function" ? provider : null;
+}
+
+export function getRegisteredAqiSnapshots(nowMs = Date.now()) {
+    if (typeof aqiSnapshotProvider !== "function") return [];
+    try {
+        const points = aqiSnapshotProvider(nowMs);
+        return Array.isArray(points) ? points : [];
+    } catch {
+        return [];
+    }
+}
+
 export async function putCacheWithTimeout(cache, request, response, timeoutMs = 2500) {
     if (!cache || typeof cache.put !== "function") return false;
     const sentinel = Symbol("timeout");
