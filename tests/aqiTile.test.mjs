@@ -17,6 +17,7 @@ import {
     sampleGlobalAqiBicubic,
     suppressStationOutliers,
     usAqiToCnAqi,
+    WAQI_CHINA_REGIONS,
 } from "../src/function/aqiTileGrid.mjs";
 import { AQI_TILE_LAND_ALPHA, aqiToAgrValueByte, crc32, decodeGrayscale16Png as decodeRuntimeGrayscale16Png, encodeGrayscale16Png, rasterizeMainlandLandMask, renderAqiTilePng, tileBounds } from "../src/function/aqiTilePng.mjs";
 import { clearAqiTileL1Cache, handleAirQualityTileRequest, parseAirQualityTileParams } from "../src/function/aqiTileHandler.mjs";
@@ -326,21 +327,21 @@ test("WAQI 10-region station ingestion + 0.125-deg multi-scale Gaussian gridding
     try {
         // 1. Direct station fetch + dedup + filter
         const fetched = await fetchWaqiChinaStations({ waqiToken: "test-waqi-tok", now });
-        assert.equal(waqiCalls, 10);
+        assert.equal(waqiCalls, WAQI_CHINA_REGIONS.length);
         assert.equal(fetched.length, mockStations.length, "overlapping regions must dedup cleanly and drop offline/stale stations");
 
-        // 2. Multi-scale isotropic 0.125-deg gridding speed & spatial preservation
+        // 2. Multi-scale isotropic 0.1-deg gridding speed & spatial preservation
         const t0 = performance.now();
         const fine = interpolateStationsToFineGrid(fetched);
         const dt = performance.now() - t0;
         assert.equal(fine.length, AQI_GRID_SPEC.ROWS * AQI_GRID_SPEC.COLS);
-        assert.ok(dt < 300, `0.125-deg gridding of ${fetched.length} stations must stay fast, took ${dt.toFixed(1)}ms`);
+        assert.ok(dt < 300, `0.1-deg gridding of ${fetched.length} stations must stay fast, took ${dt.toFixed(1)}ms`);
         const bjRaw = sampleGlobalAqiBicubic(fine, 39.9, 116.4);
         const shRaw = sampleGlobalAqiBicubic(fine, 31.23, 121.47);
         assert.ok(bjRaw > 90 && bjRaw < 140, `Beijing US 175 (2024 EPA) -> CN ~119, got ${bjRaw.toFixed(1)}`);
         assert.ok(shRaw > 15 && shRaw < 42, `Shanghai US 65 -> CN ~24, got ${shRaw.toFixed(1)}`);
 
-        // 3. Full getGlobalChinaAqiGrid uses waqi+qw without touching Open-Meteo, writes ~308KB binary L2, and nudges user pins
+        // 3. Full getGlobalChinaAqiGrid uses waqi+qw without touching Open-Meteo, writes ~482KB binary L2, and nudges explicit extraPoints
         waqiCalls = 0;
         const grid1 = await getGlobalChinaAqiGrid({
             waqiToken: "test-waqi-tok",
@@ -352,12 +353,12 @@ test("WAQI 10-region station ingestion + 0.125-deg multi-scale Gaussian gridding
         });
         assert.equal(grid1.source, "waqi+qw");
         assert.equal(grid1.stationCount, mockStations.length);
-        assert.equal(waqiCalls, 10);
+        assert.equal(waqiCalls, WAQI_CHINA_REGIONS.length);
         assert.equal(omCalls, 0, "Open-Meteo must not be called when WAQI succeeds");
         assert.equal(qwCalls, QWEATHER_CALIBRATION_STATIONS.length);
         const shaodongPin = sampleGlobalAqiBicubic(grid1.values, 27.26, 111.73);
         assert.ok(Math.abs(shaodongPin - 84) < 12, `user pin snapshot must pull map close to card AQI 84, got ${shaodongPin.toFixed(1)}`);
-        const binPut = cache.putCalls.find(c => c.url.includes("/aqi-grid/v6/"));
+        const binPut = cache.putCalls.find(c => c.url.includes("/aqi-grid/v7/"));
         assert.equal(binPut.byteLength, AQI_GRID_SPEC.ROWS * AQI_GRID_SPEC.COLS * 2);
 
         // 4. Clear L1 -> binary L2 hit makes 0 upstream calls
@@ -371,7 +372,7 @@ test("WAQI 10-region station ingestion + 0.125-deg multi-scale Gaussian gridding
         });
         assert.equal(grid2.source, "waqi+qw");
         assert.equal(grid2.stationCount, mockStations.length);
-        assert.equal(waqiCalls, 10);
+        assert.equal(waqiCalls, WAQI_CHINA_REGIONS.length);
         assert.ok(Math.abs(sampleGlobalAqiBicubic(grid2.values, 39.9, 116.4) - sampleGlobalAqiBicubic(grid1.values, 39.9, 116.4)) < 0.2);
     } finally {
         globalThis.fetch = origFetch;
@@ -550,9 +551,10 @@ test("handleAirQualityTileRequest handles V3 WAQI render, L1/L2/304/HEAD, passth
         assert.equal(missRes.headers.get("X-AQI-Tile-Cache"), "MISS");
         assert.equal(missRes.headers.get("X-AQI-Grid-Source"), "waqi+qw");
         assert.equal(Number(missRes.headers.get("X-AQI-Station-Count")), mockStations.length);
-        assert.ok(missRes.headers.get("Cache-Control")?.includes("max-age=600"));
+        assert.ok(missRes.headers.get("Cache-Control")?.includes("max-age=300"));
+        assert.equal(missRes.headers.get("X-AQI-Grid-Epoch"), String(nowMs));
         const etag = missRes.headers.get("ETag");
-        assert.ok(etag?.startsWith('"wk-aqi6-13-6745-3103-'));
+        assert.ok(etag?.startsWith(`"wk-aqi7-${nowMs}-13-6745-3103-`));
         const pngBytes = new Uint8Array(await missRes.arrayBuffer());
         assert.equal(decodeGrayscale16Png(pngBytes).ihdr.width, 512);
         const callsAfterFirst = upstreamCalls;
@@ -668,7 +670,7 @@ test("decodeGrayscale16Png and border tile compositing preserve Apple HK/TW/JP/K
         assert.equal(unauthRes.status, 200);
         assert.equal(unauthRes.headers.get("X-AQI-Border-Composite"), "mainland-only");
         assert.equal(appleFetchCount, 0);
-        assert.equal(cache.putCalls.some(c => c.url.includes("/aqi-tile/v6c/")), false);
+        assert.equal(cache.putCalls.some(c => c.url.includes("/aqi-tile/v7/")), false);
 
         // Authenticated client -> composites Apple tile & caches
         const authRes = await handleAirQualityTileRequest(
@@ -678,7 +680,7 @@ test("decodeGrayscale16Png and border tile compositing preserve Apple HK/TW/JP/K
         assert.equal(authRes.status, 200);
         assert.equal(authRes.headers.get("X-AQI-Border-Composite"), "apple");
         assert.equal(appleFetchCount, 1);
-        assert.equal(cache.putCalls.some(c => c.url.includes("/aqi-tile/v6c/")), true);
+        assert.equal(cache.putCalls.some(c => c.url.includes("/aqi-tile/v7/")), true);
     } finally {
         globalThis.fetch = origFetch;
     }
@@ -791,20 +793,107 @@ test("sparse Xinjiang outlier suppression + official QWeather gap-filling aligns
         const boleVal = sampleGlobalAqiBicubic(grid.values, 44.873, 82.09);
         assert.ok(boleVal >= 35 && boleVal <= 70, `Bole must align near QWeather 53 (not 200+ spike), got ${boleVal.toFixed(1)}`);
 
-        // Verify live user-pin nudge overrides an already-cached tile when user taps a city card
-        const tileUrl = "https://w.example/api/v1/mapOverlay/airQuality?x=373&y=183&z=9&scale=1&country=CN&colorFormat=agr";
+        // Verify adjacent tiles around Shaoyang (z=8 x=206|207 y=107) stay mathematically seamless (<=1 byte diff)
+        // even when isolate-local snapshot provider has a diverging card value AND share epoch-locked L2 cache
+        registerAqiSnapshotProvider(() => [{ lat: 27.259, lon: 111.729, aqi: 185 }]);
         const env = { WAQI_TOKEN: "waqi-tok", QWEATHER_TOKEN: "qw-tok", QWEATHER_HOST: "devapi.qweather.com" };
-        const resBefore = await handleAirQualityTileRequest(createMockHonoContext(tileUrl, { env }), { cache, now, extraPoints: [] });
-        assert.equal(resBefore.status, 200);
-        const resAfterPin = await handleAirQualityTileRequest(
-            createMockHonoContext(tileUrl, { env }),
-            { cache, now, extraPoints: [{ lat: 44.873, lon: 82.09, aqi: 22 }] },
+        const resLeft = await handleAirQualityTileRequest(
+            createMockHonoContext("https://w.example/api/v1/mapOverlay/airQuality?x=206&y=107&z=8&scale=2&country=CN&colorFormat=agr", { env }),
+            { cache, now },
         );
-        assert.equal(resAfterPin.status, 200);
-        assert.ok(Number(resAfterPin.headers.get("X-WeatherMap-Min-Value")) < 35, "live user pin must update cached tile locally");
+        const resRight = await handleAirQualityTileRequest(
+            createMockHonoContext("https://w.example/api/v1/mapOverlay/airQuality?x=207&y=107&z=8&scale=2&country=CN&colorFormat=agr", { env }),
+            { cache, now },
+        );
+        assert.equal(resLeft.status, 200);
+        assert.equal(resRight.status, 200);
+        assert.equal(resLeft.headers.get("X-AQI-Grid-Epoch"), resRight.headers.get("X-AQI-Grid-Epoch"));
+        const leftRaw = decodeGrayscale16Png(new Uint8Array(await resLeft.arrayBuffer())).raw;
+        const rightRaw = decodeGrayscale16Png(new Uint8Array(await resRight.arrayBuffer())).raw;
+        const rowBytes = 512 * 2 + 1;
+        let maxSeamDiff = 0;
+        for (let py = 0; py < 512; py++) {
+            const lv = leftRaw[py * rowBytes + 1 + 511 * 2 + 1];
+            const rv = rightRaw[py * rowBytes + 1 + 1];
+            maxSeamDiff = Math.max(maxSeamDiff, Math.abs(lv - rv));
+        }
+        assert.ok(maxSeamDiff <= 1, `Shaoyang z=8 x=206|207 seam diff must be <= 1 byte, got ${maxSeamDiff}`);
+        // Confirm warm L2 hit works even when isolate-local snapshot provider is non-empty (no pinSig L2 bypass!)
+        clearAqiTileL1Cache();
+        const rightL2 = await handleAirQualityTileRequest(
+            createMockHonoContext("https://w.example/api/v1/mapOverlay/airQuality?x=207&y=107&z=8&scale=2&country=CN&colorFormat=agr", { env }),
+            { cache, now },
+        );
+        assert.equal(rightL2.headers.get("X-AQI-Tile-Cache"), "HIT-L2");
     } finally {
         globalThis.fetch = origFetch;
     }
+});
+
+test("V7 worst-case cold border tile build stays strictly under Cloudflare 50 subrequest limit and avoids redundant L2 grid reads on warm L1", async () => {
+    clearAqiGridCaches();
+    clearAqiTileL1Cache();
+    const cache = createMockCache();
+    let matchCount = 0;
+    let gridMatchCount = 0;
+    const origMatch = cache.match.bind(cache);
+    cache.match = async req => {
+        matchCount++;
+        const u = typeof req === "string" ? req : req.url;
+        if (u.includes("/aqi-grid/v7/")) gridMatchCount++;
+        return origMatch(req);
+    };
+    let fetchCount = 0;
+    const nowMs = Date.parse("2026-12-25T07:30:00+08:00");
+    const now = () => nowMs;
+    const mockStations = buildMockWaqiStations(500);
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async url => {
+        fetchCount++;
+        const href = String(url);
+        if (href.startsWith("https://air.cnemc.cn:18007/")) throw new Error("Upstream fetch timed out");
+        if (href.startsWith("https://api.waqi.info/")) return new Response(JSON.stringify({ status: "ok", data: mockStations }), { status: 200 });
+        if (href.startsWith("https://weather-map2.apple.com/")) return new Response(null, { status: 204 });
+        return new Response(JSON.stringify({ indexes: [{ code: "cn-mee", aqi: 62 }] }), { status: 200 });
+    };
+    try {
+        const env = { WAQI_TOKEN: "waqi-tok", QWEATHER_TOKEN: "qw-tok", QWEATHER_HOST: "devapi.qweather.com" };
+        const bg = [];
+        const res = await handleAirQualityTileRequest(
+            createMockHonoContext("https://w.example/api/v1/mapOverlay/airQuality?x=13&y=6&z=4&scale=1&country=CN&colorFormat=agr", {
+                env,
+                headers: { Authorization: "Bearer apple-jwt" },
+                waitUntilPromises: bg,
+            }),
+            { cache, now },
+        );
+        assert.equal(res.status, 200);
+        await Promise.all(bg);
+        const totalSubrequests = fetchCount + matchCount + cache.putCalls.length;
+        assert.ok(totalSubrequests <= 42, `cold border tile total subrequests (including waitUntil!) must stay <= 42 (< CF 50), got ${totalSubrequests} (fetch=${fetchCount}, match=${matchCount}, put=${cache.putCalls.length})`);
+
+        // Subsequent 10 tile requests on warm L1 must NOT re-read the 482KB global grid from L2!
+        const gridMatchesBefore = gridMatchCount;
+        for (let i = 0; i < 10; i++) {
+            const hit = await handleAirQualityTileRequest(
+                createMockHonoContext("https://w.example/api/v1/mapOverlay/airQuality?x=13&y=6&z=4&scale=1&country=CN&colorFormat=agr", {
+                    env,
+                    headers: { Authorization: "Bearer apple-jwt" },
+                }),
+                { cache, now },
+            );
+            assert.equal(hit.headers.get("X-AQI-Tile-Cache"), "HIT-L1");
+        }
+        assert.equal(gridMatchCount, gridMatchesBefore, "warm gridL1 must trigger 0 L2 grid reads during fresh window");
+    } finally {
+        globalThis.fetch = origFetch;
+    }
+});
+
+test("Hono.js lazy-imports aqiTileHandler so weather requests never pay static DEM/tile startup cost", async () => {
+    const honoSource = await readFile(new URL("../src/Hono.js", import.meta.url), "utf8");
+    assert.equal(/^\s*import\s+.*aqiTileHandler/m.test(honoSource), false, "Hono.js must not statically import aqiTileHandler");
+    assert.match(honoSource, /import\(["']\.\/function\/aqiTileHandler\.mjs["']\)/);
 });
 
 test("V6 China DEM terrain barrier separates basins from mountain ridges and removes Bayer dithering noise", async () => {

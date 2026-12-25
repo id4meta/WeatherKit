@@ -246,6 +246,57 @@ export function tileBounds(z, x, y) {
 }
 
 /**
+ * 超轻量级 O(1) 瓦片分类预检（< 0.1 ms，不执行 512×512 像素光栅化）：
+ * - "empty"：纯境外/公海/港澳台，直接透传 Apple（零网格拉取、零缓存读写）；
+ * - "full"：纯中国大陆内陆瓦片，无需海岸线蒙版；
+ * - "border"：边界/海岸线穿过瓦片，命中 L1/L2 缓存时跳过光栅化，仅 MISS 时光栅化 1px AA 蒙版。
+ * @param {number} z
+ * @param {number} x
+ * @param {number} y
+ * @returns {"empty" | "full" | "border"}
+ */
+export function classifyTileMainlandQuick(z, x, y) {
+    const { west, east, south, north } = tileBounds(z, x, y);
+    if (east < 72.0 || west > 137.0 || north < 17.5 || south > 55.0) return "empty";
+    const polys = getChinaMainlandHighResPolygons();
+    const activePolys = [];
+    for (let p = 0; p < polys.length; p++) {
+        const poly = polys[p];
+        const [minLon, maxLon, minLat, maxLat] = poly[0];
+        if (east < minLon || west > maxLon || north < minLat || south > maxLat) continue;
+        activePolys.push(poly);
+    }
+    if (activePolys.length === 0) return "empty";
+
+    for (let p = 0; p < activePolys.length; p++) {
+        const ring = activePolys[p][1];
+        const n = ring.length;
+        for (let i = 0, j = n - 2; i < n; j = i, i += 2) {
+            const x1 = ring[i];
+            const y1 = ring[i + 1];
+            const x2 = ring[j];
+            const y2 = ring[j + 1];
+            if (y1 === y2) continue;
+            const loY = y1 < y2 ? y1 : y2;
+            const hiY = y1 < y2 ? y2 : y1;
+            if (hiY < south || loY > north) continue;
+            const loX = x1 < x2 ? x1 : x2;
+            const hiX = x1 < x2 ? x2 : x1;
+            if (hiX >= west && loX <= east) return "border";
+        }
+    }
+
+    const cLon = (west + east) * 0.5;
+    const cLat = (south + north) * 0.5;
+    for (let p = 0; p < activePolys.length; p++) {
+        const [[minLon, maxLon, minLat, maxLat], ring] = activePolys[p];
+        if (cLon < minLon || cLon > maxLon || cLat < minLat || cLat > maxLat) continue;
+        if (pointInFlatRing(cLon, cLat, ring)) return "full";
+    }
+    return "empty";
+}
+
+/**
  * 将 HJ 633-2012 AQI [0..500] 线性映射到 Apple colorFormat=agr 低字节 [0..255]。
  * @param {number} aqi
  * @returns {number}

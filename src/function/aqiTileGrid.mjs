@@ -42,10 +42,11 @@ export const AQI_GRID_LIMITS = {
     HARD_TTL_MS: 3600 * 1000, // 60 min
     DEGRADED_SOFT_TTL_MS: 180 * 1000, // 3 min（仅限 CAMS/单源紧急降级快速自愈）
     DEGRADED_HARD_TTL_MS: 300 * 1000, // 5 min
-    CNEMC_TIMEOUT_MS: 2800, // 前台快返上限（确保冷启动 + WAQI 兜底总耗时 < 4s，杜绝 iOS 客户端 7s 取消）
-    CNEMC_BG_TIMEOUT_MS: 10000, // 后台单次探针上限（超时即写 2h 节点熔断，杜绝 15s 风暴）
+    CNEMC_TIMEOUT_MS: 2200, // 前台快返上限（确保冷启动 + WAQI 兜底总耗时 < 4s，杜绝 iOS 客户端取消）
+    CNEMC_BG_TIMEOUT_MS: 6000, // 后台单次探针上限（稳落 waitUntil 预算内，超时可靠写入 2h 节点熔断）
     CNEMC_COLO_BREAKER_TTL_MS: 2 * 3600 * 1000, // 2h 按 Cloudflare 边缘节点独立熔断不可达的 :18007 端口（如 HKG）
     CNEMC_PROBE_COOLDOWN_MS: 90 * 1000, // 90s 单飞行探针冷却，防止多瓦片并发惊群探测 CNEMC
+    L2_UPGRADE_CHECK_INTERVAL_MS: 30 * 1000, // 至少间隔 30s 才复查 L2 升格，避免热 L1 下每张瓦片重复解码 482KB 网格
     WAQI_TIMEOUT_MS: 5000,
     OPEN_METEO_BATCH_SIZE: 180,
     OPEN_METEO_TIMEOUT_MS: 4500,
@@ -61,40 +62,33 @@ export const AQI_GRID_LIMITS = {
 const CNEMC_LIVE_ENDPOINT = "https://air.cnemc.cn:18007/HourChangesPublish/GetAllAQIPublishLive";
 const WAQI_MAP_BOUNDS_ENDPOINT = "https://api.waqi.info/v2/map/bounds/";
 const OPEN_METEO_ENDPOINT = "https://air-quality-api.open-meteo.com/v1/air-quality";
-const GLOBAL_GRID_CACHE_KEY = "https://cache.internal/weatherkit/aqi-grid/v6/cn-0p1-3";
+const GLOBAL_GRID_CACHE_KEY = "https://cache.internal/weatherkit/aqi-grid/v7/cn-0p1-1";
 const CNEMC_COLO_BREAKER_KEY = "https://cache.internal/weatherkit/aqi-cnemc-breaker/v6";
 const CNEMC_PROBE_LOCK_KEY = "https://cache.internal/weatherkit/aqi-cnemc-probe-lock/v6";
-const QW_BUNDLE_CACHE_PREFIX = "https://cache.internal/weatherkit/aqi-cal-bundle/v4c/";
+const QW_BUNDLE_CACHE_PREFIX = "https://cache.internal/weatherkit/aqi-cal-bundle/v5/";
 
 function isPrimaryQualitySource(source) {
     return source === "cnemc" || source === "waqi+qw";
 }
 
-// 10 个按站点密度均衡切分的微重叠区块（按 uid 去重），避开 WAQI 单框返回上限，东部/中部地级市与区县站完整保留
-const WAQI_CHINA_REGIONS = [
-    "17.5,72.5,36.5,103.5", // 西藏 + 川西 + 滇西 + 青海西南
-    "35.5,72.5,55.0,104.0", // 新疆 + 青海北 + 甘肃西 + 内蒙西
+// 8 个按站点密度均衡切分的微重叠区块（按 uid 去重），覆盖全部国控站且冷启动子请求严控在 CF 50 上限以内
+export const WAQI_CHINA_REGIONS = [
+    "17.5,72.5,55.0,104.0", // 西藏 + 新疆 + 青海 + 甘肃西 + 川西 + 滇西 + 内蒙西（~165 站）
     "17.5,102.5,27.0,113.0", // 云南东 + 贵州 + 广西 + 海南 + 粤西
     "17.5,112.0,27.0,122.5", // 广东中东 + 江西 + 福建 + 湘南
     "26.0,102.5,33.5,113.0", // 四川盆地 + 重庆 + 湖南 + 湖北西 + 陕南
     "26.0,112.0,33.5,123.5", // 湖北东 + 安徽 + 江苏南 + 上海 + 浙江
     "32.5,103.0,41.5,114.5", // 陕西 + 山西 + 河南西 + 宁夏 + 甘南
-    "32.5,113.5,41.5,123.5", // 河南东 + 山东 + 河北 + 北京 + 天津 + 苏北
-    "40.5,103.5,55.0,122.0", // 内蒙古中东 + 冀北 + 辽西
-    "40.5,121.0,55.0,136.5", // 辽宁 + 吉林 + 黑龙江
+    "32.5,113.5,41.5,125.0", // 河南东 + 山东 + 河北 + 北京 + 天津 + 苏北 + 辽东
+    "40.5,103.5,55.0,136.5", // 内蒙古中东 + 冀北 + 辽宁 + 吉林 + 黑龙江（~185 站）
 ];
 
-// 27 个覆盖全国主要城市群与西北/新疆多盆地的和风 CN-MEE 官方校准站（单次聚合 Bundle 缓存，冷启动全链路子请求 ≤ 45 < CF 50 上限）
+// 18 个覆盖全国主要盆地/城市群与西北多盆地的和风 CN-MEE 官方校准站（单次聚合 Bundle 缓存，最坏冷启动含 waitUntil 全链路总子请求 ≤ 39，严格低于 CF 50 上限）
 export const QWEATHER_CALIBRATION_STATIONS = [
     { name: "Beijing", lat: 39.9, lon: 116.4 },
-    { name: "Shijiazhuang", lat: 38.04, lon: 114.51 },
-    { name: "Taiyuan", lat: 37.87, lon: 112.55 },
-    { name: "Hohhot", lat: 40.84, lon: 111.75 },
     { name: "Shenyang", lat: 41.8, lon: 123.43 },
     { name: "Harbin", lat: 45.8, lon: 126.53 },
     { name: "Shanghai", lat: 31.23, lon: 121.47 },
-    { name: "Nanjing", lat: 32.06, lon: 118.8 },
-    { name: "Hefei", lat: 31.82, lon: 117.23 },
     { name: "Fuzhou", lat: 26.07, lon: 119.3 },
     { name: "Nanchang", lat: 28.68, lon: 115.86 },
     { name: "Jinan", lat: 36.65, lon: 117.12 },
@@ -102,16 +96,12 @@ export const QWEATHER_CALIBRATION_STATIONS = [
     { name: "Wuhan", lat: 30.59, lon: 114.31 },
     { name: "Changsha", lat: 28.23, lon: 112.94 },
     { name: "Guangzhou", lat: 23.13, lon: 113.26 },
-    { name: "Haikou", lat: 20.04, lon: 110.2 },
-    { name: "Chongqing", lat: 29.56, lon: 106.55 },
     { name: "Chengdu", lat: 30.57, lon: 104.07 },
     { name: "Kunming", lat: 25.04, lon: 102.71 },
-    { name: "Lhasa", lat: 29.65, lon: 91.11 },
     { name: "Xian", lat: 34.34, lon: 108.94 },
     { name: "Lanzhou", lat: 36.06, lon: 103.83 },
     { name: "Urumqi", lat: 43.83, lon: 87.62 },
     { name: "Bole", lat: 44.9, lon: 82.07 },
-    { name: "Yining", lat: 43.91, lon: 81.33 },
     { name: "Kashgar", lat: 39.47, lon: 75.99 },
 ];
 
@@ -251,22 +241,78 @@ function getFineActiveMask() {
             for (let c = c0; c <= c1; c++) land[rowOff + c] = 1;
         }
     }
-    const active = new Uint8Array(ROWS * COLS);
+    // 可分离 1D 水平 + 垂直 4 格膨胀（O(N) 替代 9×9 嵌套循环，冷启动 < 2 ms）
+    const hDil = new Uint8Array(ROWS * COLS);
     for (let r = 0; r < ROWS; r++) {
+        const off = r * COLS;
+        let last = -999;
         for (let c = 0; c < COLS; c++) {
-            if (land[r * COLS + c] !== 1) continue;
-            const r0 = Math.max(0, r - 3);
-            const r1 = Math.min(ROWS - 1, r + 3);
-            const c0 = Math.max(0, c - 3);
-            const c1 = Math.min(COLS - 1, c + 3);
-            for (let nr = r0; nr <= r1; nr++) {
-                const off = nr * COLS;
-                for (let nc = c0; nc <= c1; nc++) active[off + nc] = 1;
-            }
+            if (land[off + c] === 1) last = c;
+            if (c - last <= 4) hDil[off + c] = 1;
+        }
+        last = 999999;
+        for (let c = COLS - 1; c >= 0; c--) {
+            if (land[off + c] === 1) last = c;
+            if (last - c <= 4) hDil[off + c] = 1;
+        }
+    }
+    const active = new Uint8Array(ROWS * COLS);
+    for (let c = 0; c < COLS; c++) {
+        let last = -999;
+        for (let r = 0; r < ROWS; r++) {
+            if (hDil[r * COLS + c] === 1) last = r;
+            if (r - last <= 4) active[r * COLS + c] = 1;
+        }
+        last = 999999;
+        for (let r = ROWS - 1; r >= 0; r--) {
+            if (hDil[r * COLS + c] === 1) last = r;
+            if (last - r <= 4) active[r * COLS + c] = 1;
         }
     }
     fineActiveMaskCache = active;
     return active;
+}
+
+// 惰性平滑 0.1° ETOPO1 地形高程与突起度场（双缓冲原地复用，单 isolate 仅计算 1 次）：
+// 仅保留天山、邛崃、秦岭、武夷等宏大山脉阻隔，彻底消除 11 km 局部丘陵在 z=6..8 放大时产生的磨砂/雾感斑驳。
+let smoothDemCache = null;
+function smoothDemField(src, passes) {
+    const { ROWS, COLS } = AQI_GRID_SPEC;
+    const cur = new Float32Array(src);
+    const tmp = new Float32Array(src.length);
+    for (let p = 0; p < passes; p++) {
+        for (let r = 0; r < ROWS; r++) {
+            const off = r * COLS;
+            tmp[off] = 0.75 * cur[off] + 0.25 * cur[off + 1];
+            for (let c = 1; c < COLS - 1; c++) {
+                tmp[off + c] = 0.25 * cur[off + c - 1] + 0.5 * cur[off + c] + 0.25 * cur[off + c + 1];
+            }
+            tmp[off + COLS - 1] = 0.25 * cur[off + COLS - 2] + 0.75 * cur[off + COLS - 1];
+        }
+        for (let c = 0; c < COLS; c++) cur[c] = 0.75 * tmp[c] + 0.25 * tmp[COLS + c];
+        for (let r = 1; r < ROWS - 1; r++) {
+            const off = r * COLS;
+            const prev = off - COLS;
+            const next = off + COLS;
+            for (let c = 0; c < COLS; c++) {
+                cur[off + c] = 0.25 * tmp[prev + c] + 0.5 * tmp[off + c] + 0.25 * tmp[next + c];
+            }
+        }
+        const lastRow = (ROWS - 1) * COLS;
+        const prevRow = lastRow - COLS;
+        for (let c = 0; c < COLS; c++) cur[lastRow + c] = 0.25 * tmp[prevRow + c] + 0.75 * tmp[lastRow + c];
+    }
+    return cur;
+}
+
+function getSmoothChinaDem() {
+    if (smoothDemCache) return smoothDemCache;
+    const { elev, prominence } = getChinaElevationDem();
+    smoothDemCache = {
+        elev: smoothDemField(elev, 3),
+        prominence: smoothDemField(prominence, 4),
+    };
+    return smoothDemCache;
 }
 
 // L1 全局网格缓存、单点校准站缓存与熔断状态（均设上限防长生命周期 Isolate 内存增长）
@@ -279,6 +325,8 @@ const qwBreaker = new Map();
 const waqiBreaker = new Map();
 let cnemcBreakerUntil = 0;
 let cnemcNextProbeAt = 0;
+let cnemcConsecutiveTimeouts = 0;
+let lastL2UpgradeCheckAt = 0;
 const hourlyQwTimestamps = [];
 
 function boundedMapSet(map, key, value, maxSize) {
@@ -299,6 +347,8 @@ export function clearAqiGridCaches() {
     waqiBreaker.clear();
     cnemcBreakerUntil = 0;
     cnemcNextProbeAt = 0;
+    cnemcConsecutiveTimeouts = 0;
+    lastL2UpgradeCheckAt = 0;
     hourlyQwTimestamps.length = 0;
 }
 
@@ -616,11 +666,13 @@ export async function fetchCnemcChinaStations({ now = Date.now, timeoutMs = AQI_
                 byCode.set(key, { lat, lon, aqi });
             }
         }
+        cnemcConsecutiveTimeouts = 0;
         return [...byCode.values()];
     } catch (error) {
         const msg = sanitizeErrorMessage(error);
         const isTimeout = /timed out|abort/i.test(msg);
-        if (!isTimeout || tripBreakerOnTimeout) {
+        if (isTimeout) cnemcConsecutiveTimeouts++;
+        if (!isTimeout || tripBreakerOnTimeout || cnemcConsecutiveTimeouts >= 2) {
             cnemcBreakerUntil = now() + AQI_GRID_LIMITS.BREAKER_TTL_MS;
         }
         console.warn("aqiGrid cnemc error:", msg);
@@ -884,7 +936,8 @@ export function interpolateStationsToFineGrid(stations, { official = false } = {
         return empty;
     }
 
-    const { elev, prominence } = getChinaElevationDem();
+    const { elev, prominence } = getSmoothChinaDem();
+    const activeMask = getFineActiveMask();
 
     // 1. 构建 0.4° 严格圆形区域背景场（~1.5 ms CPU）
     const cStep = 0.4;
@@ -920,7 +973,7 @@ export function interpolateStationsToFineGrid(stations, { official = false } = {
         }
     }
     const globalMean = Math.min(500, Math.max(0, globalSum / n));
-    const bgSigmaKm = official ? 210 : 230;
+    const bgSigmaKm = 190;
     const cwBlur = trueCircularGaussianBlur2D(cw, cRows, cCols, LAT_MIN, cStep, bgSigmaKm);
     const cvBlur = trueCircularGaussianBlur2D(cv, cRows, cCols, LAT_MIN, cStep, bgSigmaKm);
     const bgCoarse = new Float32Array(cRows * cCols);
@@ -928,20 +981,22 @@ export function interpolateStationsToFineGrid(stations, { official = false } = {
         bgCoarse[i] = (cvBlur[i] + 0.002 * globalMean) / (cwBlur[i] + 0.002);
     }
 
-    // 2. 真圆形盘面 + 地形海拔阻隔双尺度核（收紧外围三次衰减羽流，让黄↔绿/橙↔黄污染边界清晰锐利且零方框）
+    // 2. V7 丝滑地形感知真圆形双尺度核（仅在陆地活跃掩码计算，CPU 降 3.9×；
+    // 平滑高程 + 280 m 死区仅响应天山/邛崃/秦岭等宏大山脉，彻底消除 z=6..8 局部丘陵雾感斑驳与麻点）
     const wAcc = new Float32Array(totalCells);
     const vAcc = new Float32Array(totalCells);
     const wNear = new Float32Array(totalCells);
 
-    const rMaxKm = official ? 140 : 155;
+    const rMaxKm = 125;
     const rMaxSq = rMaxKm * rMaxKm;
     const invRMaxSq = 1 / rMaxSq;
-    const barrierKmPerM = official ? 0.072 : 0.065;
-    const invCoreSq = official ? 1 / (14 * 14) : 1 / (17 * 17);
-    const invPlumeSq = official ? 1 / (38 * 38) : 1 / (46 * 46);
-    const coreGain = official ? 3.8 : 3.5;
-    const plumeGain = official ? 0.36 : 0.40;
-    const bgPrior = official ? 0.06 : 0.08;
+    const elevDeadzone = 280;
+    const barrierKmPerM = 0.06;
+    const invCoreSq = 1 / (20 * 20);
+    const invPlumeSq = 1 / (44 * 44);
+    const coreGain = 2.2;
+    const plumeGain = 0.45;
+    const bgPrior = 0.05;
 
     const cellLatKm = STEP * 110.574;
     const radRows = Math.ceil(rMaxKm / cellLatKm);
@@ -955,6 +1010,7 @@ export function interpolateStationsToFineGrid(stations, { official = false } = {
     for (let i = 0; i < n; i++) {
         const st = cleaned[i];
         const sAqi = st.aqi;
+        const stWeight = Number.isFinite(st.weight) && st.weight > 0 ? st.weight : 1;
         const rCenter = (st.lat - LAT_MIN) / STEP;
         const cCenter = (st.lon - LON_MIN) / STEP;
         const sr = Math.min(ROWS - 1, Math.max(0, Math.round(rCenter)));
@@ -976,12 +1032,15 @@ export function interpolateStationsToFineGrid(stations, { official = false } = {
             const off = r * COLS;
 
             for (let c = c0; c <= c1; c++) {
+                const idx = off + c;
+                if (activeMask[idx] !== 1) continue;
                 const dxKm = (c - cCenter) * lonKm;
                 const dHorizSq = dxKm * dxKm + dySq;
                 if (dHorizSq >= rMaxSq) continue;
 
-                const idx = off + c;
-                const dBarrier = (elev[idx] - sElev) * barrierKmPerM;
+                const rawDh = Math.abs(elev[idx] - sElev);
+                const effDh = rawDh > elevDeadzone ? rawDh - elevDeadzone : 0;
+                const dBarrier = effDh * barrierKmPerM;
                 const dEffSq = dHorizSq + dBarrier * dBarrier;
 
                 const u = 1 - dHorizSq * invRMaxSq;
@@ -989,16 +1048,16 @@ export function interpolateStationsToFineGrid(stations, { official = false } = {
                 const kCore = 1 / (1 + dEffSq * invCoreSq);
                 const kCore2 = kCore * kCore;
                 const kPlume = 1 / (1 + dEffSq * invPlumeSq);
-                const w = (kCore2 * coreGain + kPlume * kPlume * plumeGain) * taper;
+                const w = (kCore2 * coreGain + kPlume * kPlume * plumeGain) * taper * stWeight;
 
                 wAcc[idx] += w;
                 vAcc[idx] += w * sAqi;
-                wNear[idx] += kCore2;
+                wNear[idx] += kCore2 * stWeight;
             }
         }
     }
 
-    // 3. 融合圆形区域背景 + 无站山脊边界层洁净衰减（站点原位 anchor≈1 零失真）
+    // 3. 融合圆形区域背景 + 仅对高海拔宏大山脊（smoothProm > 420 m）施加丝滑边界层洁净衰减
     const out = new Float32Array(totalCells);
     for (let r = 0; r < ROWS; r++) {
         const lat = rowLat[r];
@@ -1010,6 +1069,11 @@ export function interpolateStationsToFineGrid(stations, { official = false } = {
         const off = r * COLS;
 
         for (let c = 0; c < COLS; c++) {
+            const idx = off + c;
+            if (activeMask[idx] !== 1) {
+                out[idx] = globalMean;
+                continue;
+            }
             const lon = LON_MIN + c * STEP;
             const ccF = Math.min(cCols - 1.0001, Math.max(0, (lon - LON_MIN) / cStep));
             const cc0 = ccF | 0;
@@ -1018,13 +1082,12 @@ export function interpolateStationsToFineGrid(stations, { official = false } = {
                 (bgCoarse[bgRow0 + cc0] * (1 - ctc) + bgCoarse[bgRow0 + cc0 + 1] * ctc) * (1 - ctr) +
                 (bgCoarse[bgRow1 + cc0] * (1 - ctc) + bgCoarse[bgRow1 + cc0 + 1] * ctc) * ctr;
 
-            const idx = off + c;
             let val = (vAcc[idx] + bgPrior * bg) / (wAcc[idx] + bgPrior);
 
             const prom = prominence[idx];
-            if (prom > 100 && val > 22) {
+            if (prom > 420 && val > 22) {
                 const anchor = wNear[idx] / (wNear[idx] + 0.35);
-                const ridgeClean = Math.exp(-(prom - 100) / 1300);
+                const ridgeClean = Math.exp(-(prom - 420) / 1600);
                 const factor = anchor + (1 - anchor) * (0.45 + 0.55 * ridgeClean);
                 val = 22 + (val - 22) * factor;
             }
@@ -1275,27 +1338,85 @@ export function nudgeUserPinSnapshots(fineGrid, points, { sigmaKm = AQI_GRID_LIM
     return out;
 }
 
-// 将和风官方站补充到 WAQI 空白区（55 km 内无 WAQI 站的区域，如博乐、喀什、拉萨），避免跨山脉硬外推
-function mergeGapFillingAnchors(waqiStations, anchors) {
-    if (!anchors || anchors.length === 0) return waqiStations;
-    const merged = waqiStations.slice();
-    const R2 = 55 * 55;
-    for (const anc of anchors) {
-        const kmPerDegLon = 111.32 * Math.cos((anc.lat * Math.PI) / 180);
-        let hasNearby = false;
-        for (let i = 0; i < waqiStations.length; i++) {
-            const st = waqiStations[i];
-            const dy = (st.lat - anc.lat) * 110.574;
-            if (Math.abs(dy) > 55) continue;
-            const dx = (st.lon - anc.lon) * kmPerDegLon;
-            if (dx * dx + dy * dy <= R2) {
-                hasNearby = true;
+// 站点级 WAQI + 和风官方 CN-MEE 有机融合（替代事后 42 km 圆形高斯大饼叠加）：
+// 1) 在每个和风官方枢纽站计算区域比例因子；2) 对全部 WAQI 站平滑校正跨标度/滞后偏差；
+// 3) 25 km 内冲突 WAQI 点让位于和风官方枢纽，单次插值自然融合（零人工圆形雾晕 + 省一遍全网计算）。
+function fuseWaqiWithQWeatherStations(waqiStations, qwStations) {
+    const cleaned = suppressStationOutliers(waqiStations, { official: false });
+    if (!qwStations || qwStations.length === 0) return cleaned;
+
+    const ratios = [];
+    const R_EST_SQ = 120 * 120;
+    const INV_EST_SIG_SQ = 1 / (45 * 45);
+    for (const q of qwStations) {
+        const kmPerDegLon = 111.32 * Math.cos((q.lat * Math.PI) / 180);
+        let wSum = 0;
+        let vSum = 0;
+        for (let i = 0; i < cleaned.length; i++) {
+            const st = cleaned[i];
+            const dy = (st.lat - q.lat) * 110.574;
+            if (Math.abs(dy) > 120) continue;
+            const dx = (st.lon - q.lon) * kmPerDegLon;
+            const d2 = dx * dx + dy * dy;
+            if (d2 > R_EST_SQ) continue;
+            const w = 1 / (1 + d2 * INV_EST_SIG_SQ);
+            wSum += w;
+            vSum += w * st.aqi;
+        }
+        if (wSum > 0.05) {
+            const base = vSum / wSum;
+            const ratio = Math.min(2.2, Math.max(0.22, (q.aqi + 8) / (base + 8)));
+            ratios.push({ lat: q.lat, lon: q.lon, ratio });
+        }
+    }
+
+    const sortedR = ratios.map(r => r.ratio).sort((a, b) => a - b);
+    const bgRatio = sortedR.length > 0 ? sortedR[sortedR.length >> 1] : 1;
+    const twoSigma2 = 2 * AQI_GRID_LIMITS.ASSIMILATION_SIGMA_KM * AQI_GRID_LIMITS.ASSIMILATION_SIGMA_KM;
+    const HUB_REPLACE_SQ = 24 * 24;
+    const out = [];
+
+    for (let i = 0; i < cleaned.length; i++) {
+        const st = cleaned[i];
+        const kmPerDegLon = 111.32 * Math.cos((st.lat * Math.PI) / 180);
+        let nearHub = false;
+        for (let j = 0; j < qwStations.length; j++) {
+            const q = qwStations[j];
+            const dy = (st.lat - q.lat) * 110.574;
+            if (Math.abs(dy) > 24) continue;
+            const dx = (st.lon - q.lon) * kmPerDegLon;
+            if (dx * dx + dy * dy <= HUB_REPLACE_SQ) {
+                nearHub = true;
                 break;
             }
         }
-        if (!hasNearby) merged.push({ lat: anc.lat, lon: anc.lon, aqi: anc.aqi });
+        if (nearHub) continue;
+
+        let wSum = 0;
+        let rSum = 0;
+        for (let j = 0; j < ratios.length; j++) {
+            const rs = ratios[j];
+            const dy = (st.lat - rs.lat) * 110.574;
+            const dx = (st.lon - rs.lon) * kmPerDegLon;
+            const d2 = dx * dx + dy * dy;
+            if (d2 > twoSigma2 * 5) continue;
+            const w = Math.exp(-d2 / twoSigma2);
+            wSum += w;
+            rSum += w * rs.ratio;
+        }
+        const localRatio = (rSum + 0.15 * bgRatio) / (wSum + 0.15);
+        const effRatio = 1 + (localRatio - 1) * 0.85;
+        out.push({
+            lat: st.lat,
+            lon: st.lon,
+            aqi: Math.min(500, Math.max(0, st.aqi * effRatio)),
+        });
     }
-    return merged;
+
+    for (const q of qwStations) {
+        out.push({ lat: q.lat, lon: q.lon, aqi: q.aqi, weight: 2.4 });
+    }
+    return out;
 }
 
 function upsampleCoarseToFineGrid(coarseValues) {
@@ -1475,16 +1596,16 @@ export async function getGlobalChinaAqiGrid({
             source = "cnemc";
             stationCount = cnemcStations.length;
         } else {
+            // 后台纯 CNEMC 升格仅做单次高精 CNEMC 尝试，超时即止并写入节点熔断（不再重复查 L2）
+            if (background && gridL1 && isPrimaryQualitySource(gridL1.source) && now() < gridL1.cachedAt + AQI_GRID_LIMITS.SOFT_TTL_MS) {
+                return gridL1;
+            }
             // 并发防降级短路：CNEMC 超时/熔断时，先查 L2 是否有同行已写入的新鲜网格，命中则直接复用
             const earlyPeerL2 = await readGlobalGridFromL2(cache, now());
             const peerFreshLimit = background ? AQI_GRID_LIMITS.SOFT_TTL_MS : AQI_GRID_LIMITS.HARD_TTL_MS;
             if (earlyPeerL2 && now() < earlyPeerL2.cachedAt + peerFreshLimit && (earlyPeerL2.source === "cnemc" || (!background && isPrimaryQualitySource(earlyPeerL2.source)))) {
                 gridL1 = earlyPeerL2;
                 return earlyPeerL2;
-            }
-            // 后台纯 CNEMC 升格仅做单次高精 CNEMC 尝试，超时即止并写入节点熔断
-            if (background && gridL1 && isPrimaryQualitySource(gridL1.source) && now() < gridL1.cachedAt + AQI_GRID_LIMITS.SOFT_TTL_MS) {
-                return gridL1;
             }
 
             // Tier 2（香港/直连高速主力）：WAQI 官方国控站 + 27 城和风 CN-MEE 官方同化（~1s 完成，零超时）
@@ -1501,14 +1622,16 @@ export async function getGlobalChinaAqiGrid({
             }
 
             if (waqiStations.length >= 40) {
-                const filledStations = mergeGapFillingAnchors(waqiStations, qwStations);
-                const baseFine = interpolateStationsToFineGrid(filledStations);
-                const ratioCalibrated = qwStations.length > 0 ? assimilateWithSmoothRatio(baseFine, qwStations, 0.85) : baseFine;
-                const anchorAligned = qwStations.length > 0
-                    ? nudgeUserPinSnapshots(ratioCalibrated, qwStations, { sigmaKm: 42, strength: 0.8, maxDelta: 180 })
-                    : ratioCalibrated;
-                values = userPins.length > 0 ? nudgeUserPinSnapshots(anchorAligned, userPins) : anchorAligned;
-                source = qwStations.length > 0 ? "waqi+qw" : "waqi";
+                if (qwStations.length > 0) {
+                    const fused = fuseWaqiWithQWeatherStations(waqiStations, qwStations);
+                    const baseFine = interpolateStationsToFineGrid(fused, { official: true });
+                    values = userPins.length > 0 ? nudgeUserPinSnapshots(baseFine, userPins) : baseFine;
+                    source = "waqi+qw";
+                } else {
+                    const baseFine = interpolateStationsToFineGrid(waqiStations, { official: false });
+                    values = userPins.length > 0 ? nudgeUserPinSnapshots(baseFine, userPins) : baseFine;
+                    source = "waqi";
+                }
                 stationCount = waqiStations.length;
             } else {
                 // Tier 3（兜底）：Open-Meteo CAMS + 和风平滑比例同化
@@ -1535,7 +1658,7 @@ export async function getGlobalChinaAqiGrid({
         }
 
         if (!values) return null;
-        if (source !== "cnemc") {
+        if (source !== "cnemc" && background && !cnemcBlocked) {
             const peerL2 = await readGlobalGridFromL2(cache, now());
             if (peerL2 && peerL2.source === "cnemc" && now() < peerL2.cachedAt + AQI_GRID_LIMITS.HARD_TTL_MS) {
                 gridL1 = peerL2;
@@ -1568,20 +1691,28 @@ export async function getGlobalChinaAqiGrid({
         return task;
     };
 
-    // 1. L1 命中（若 L1 非 CNEMC，复查 L2 是否有同行已升格的 CNEMC 网格；全高质量源共享 30m/60m TTL，消除 3 分钟刷新风暴）
+    // 1. L1 命中：常规 30m 软窗口内零 L2 读取（消除每张瓦片重复解码 482KB 网格的 CPU 爆炸）；
+    // 仅在未熔断 CNEMC 且距上次复查满 30s，或进入软→硬 SWR 窗口后满 30s 时，才轻量检查同行是否已刷新 L2。
     if (gridL1) {
-        if (gridL1.source !== "cnemc") {
-            const upgradedL2 = await readGlobalGridFromL2(cache, nowMs);
-            if (upgradedL2 && upgradedL2.source === "cnemc") {
-                gridL1 = upgradedL2;
-                return upgradedL2;
-            }
-        }
         const isPrimary = isPrimaryQualitySource(gridL1.source);
         const l1Hard = isPrimary ? AQI_GRID_LIMITS.HARD_TTL_MS : AQI_GRID_LIMITS.DEGRADED_HARD_TTL_MS;
         const l1Soft = isPrimary ? AQI_GRID_LIMITS.SOFT_TTL_MS : AQI_GRID_LIMITS.DEGRADED_SOFT_TTL_MS;
+        const inSwrWindow = nowMs >= gridL1.cachedAt + l1Soft;
+        const cnemcLocallyBlocked = Boolean(cnemcBreakerUntil && nowMs < cnemcBreakerUntil);
+        const shouldCheckL2 =
+            cache &&
+            nowMs - lastL2UpgradeCheckAt >= AQI_GRID_LIMITS.L2_UPGRADE_CHECK_INTERVAL_MS &&
+            (inSwrWindow || (gridL1.source !== "cnemc" && !cnemcLocallyBlocked));
+        if (shouldCheckL2) {
+            lastL2UpgradeCheckAt = nowMs;
+            const peerL2 = await readGlobalGridFromL2(cache, nowMs);
+            if (peerL2 && (peerL2.source === "cnemc" || peerL2.cachedAt > gridL1.cachedAt)) {
+                gridL1 = peerL2;
+                return peerL2;
+            }
+        }
         if (nowMs < gridL1.cachedAt + l1Hard) {
-            if (nowMs >= gridL1.cachedAt + l1Soft && typeof waitUntil === "function") {
+            if (inSwrWindow && typeof waitUntil === "function") {
                 const gotSlot = await claimCnemcBgProbeSlot(cache, nowMs, waitUntil);
                 if (gotSlot) waitUntil(runBuild({ background: true }).catch(() => {}));
             }

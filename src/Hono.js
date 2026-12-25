@@ -9,7 +9,14 @@ import { resolveCredentials } from "./function/credentials.mjs";
 import { sanitizeErrorMessage } from "./function/sanitizeLog.mjs";
 import { checkAccess } from "./runtime/authMiddleware.mjs";
 import { availabilityCacheKey, getAvailabilityWithCache } from "./function/availabilityCache.mjs";
-import { handleAirQualityTileRequest } from "./function/aqiTileHandler.mjs";
+
+// 惰性按需加载 AQI 瓦片处理模块（含 ~165 KB 中国地形 DEM 与高精国界多边形），
+// 使 /api/v3/weather/ 等高频天气请求冷启动零解析开销，避免拉高 Worker CPU 触发 503。
+let aqiTileHandlerPromise;
+const dispatchAirQualityTile = async c => {
+    const { handleAirQualityTileRequest } = await (aqiTileHandlerPromise ??= import("./function/aqiTileHandler.mjs"));
+    return handleAirQualityTileRequest(c);
+};
 
 // Apple 上游原生 fetch + AbortController 超时：CN 分支总超时 4000 ms（工程设计值，
 // 与注入预算 5200 ms 对齐）；二进制 FlatBuffer 只保留 bodyBytes，不做 UTF-8 解码。
@@ -87,8 +94,8 @@ const app = new Hono()
         return next();
     })
     .get("/", c => c.text("OK"))
-    .on(["GET", "HEAD"], "/api/v1/mapOverlay/airQuality", c => handleAirQualityTileRequest(c))
-    .on(["GET", "HEAD"], "/v1/mapOverlay/airQuality", c => handleAirQualityTileRequest(c))
+    .on(["GET", "HEAD"], "/api/v1/mapOverlay/airQuality", dispatchAirQualityTile)
+    .on(["GET", "HEAD"], "/v1/mapOverlay/airQuality", dispatchAirQualityTile)
     .all("/:rest{.*}", async c => {
         let $request;
         try {
@@ -181,10 +188,13 @@ const app = new Hono()
                             const needQWeatherAQ =
                                 ds.has("airQuality") &&
                                 (Settings?.AirQuality?.Current?.Pollutants?.Provider === "QWeather" || Settings?.AirQuality?.Current?.Index?.Provider === "QWeather");
-                            // 网格表仅昨日对比走和风时需要，提前并发预热消除冷态串行等待；
-                            // 和风实时 AQI 在需要时同步预取并与 Apple 上游/彩云并发重叠。
+                            // 网格表仅在配置强制重算昨日对比（ReplaceWhenCurrentChange=true）时提前预热；
+                            // 默认 false 下大多数城市由 Apple 原厂直接提供昨日对比，按需懒加载可避免每次冷启动解析 ~500 KB 城市网格 JSON 消耗大量 CPU。
                             const pollutantsProviderName = Settings?.AirQuality?.Comparison?.Yesterday?.PollutantsProvider;
-                            const needLocationsGrid = ds.has("airQuality") && (comparisonProvider === "QWeather" || (comparisonProvider === "Calculate" && (!pollutantsProviderName || pollutantsProviderName === "QWeather")));
+                            const needLocationsGrid =
+                                ds.has("airQuality") &&
+                                Settings?.AirQuality?.Comparison?.ReplaceWhenCurrentChange === true &&
+                                (comparisonProvider === "QWeather" || (comparisonProvider === "Calculate" && (!pollutantsProviderName || pollutantsProviderName === "QWeather")));
                             if (needQWeatherAQ || needLocationsGrid) {
                                 const qweatherWarm = import("./class/QWeather.mjs")
                                     .then(({ default: QWeather }) => {

@@ -46,6 +46,8 @@ test("soft/hard SWR serves stale within 1800s and refreshes via waitUntil", asyn
     try {
         const first = await new QWeather(params, "k", "devapi.qweather.com", p => background.push(p)).CurrentAirQuality();
         assert.equal(first.index, 41);
+        assert.ok(first.metadata.expireTime - first.metadata.readTime >= 1800, "SWR cached AQ must keep >=30m client expireTime so map pin never turns into --");
+        assert.equal(first.metadata.language, "zh");
         await Promise.all(background);
         assert.equal(calls, 1);
         const second = await new QWeather(params, "k").CurrentAirQuality();

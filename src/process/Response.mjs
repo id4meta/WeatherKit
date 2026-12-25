@@ -1647,6 +1647,7 @@ export async function InjectAirQuality(airQuality, Settings, Caches, enviroments
     // 海域/空 AQ 短路：原始苹果 airQuality 缺失且彩云未成功注入污染物时，
     // 直接原样返回，跳过 InjectIndex、InjectComparison 与对象拼接。
     if (!airQuality?.metadata && !needPollutants) {
+        Console.warn("InjectAirQuality", `fallback (missing upstream & no pollutants): provider=${Settings?.AirQuality?.Current?.Pollutants?.Provider ?? "none"} country=${enviroments?.country ?? "-"}`);
         return airQuality;
     }
 
@@ -1704,7 +1705,10 @@ export async function InjectAirQuality(airQuality, Settings, Caches, enviroments
         injectedComparison?.previousDayComparison !== undefined &&
         injectedComparison.previousDayComparison !== AirQuality.Config.CompareCategoryIndexes.UNKNOWN &&
         injectedComparison.previousDayComparison !== weatherKitComparison;
-    if (!needPollutants && !indexInjected && !comparisonInjected && !unitsFixed) return originalAirQuality;
+    if (!needPollutants && !indexInjected && !comparisonInjected && !unitsFixed) {
+        Console.warn("InjectAirQuality", `fallback to Apple upstream: indexProvider=${indexProvider ?? "none"} country=${enviroments?.country ?? "-"}`);
+        return originalAirQuality;
+    }
 
     // Step5. 生成单行来源文案：只显示数据源名，不再换行堆叠
     const weatherKitMetadata = airQuality?.metadata;

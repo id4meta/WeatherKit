@@ -1939,6 +1939,7 @@ export default class QWeather {
             reportedTime: timeStamp,
             latitude: toFiniteNumber(this.latitude),
             expireTime: timeStamp + 60 * 60,
+            language: this.weatherKitLanguage || "zh-CN",
             attributionUrl,
             temporarilyUnavailable,
             readTime: timeStamp,
@@ -2187,7 +2188,12 @@ export default class QWeather {
             if (!isNotAvailable) airQuality.primaryPollutant = calculatedPrimaryPollutant.pollutantType;
         }
 
-        if (Number.isFinite(airCurrentExpiresAt)) airQuality.metadata.expireTime = Math.min(airQuality.metadata.expireTime, Math.trunc(airCurrentExpiresAt / 1000));
+        // AQI 为小时级观测，客户端 expireTime 保底至少 1800s（30 分钟），
+        // 避免服务端 10 分钟 L1/L2 软缓存临期时把客户端有效期压至数秒导致地图定位气泡显示「--」或卡片消失。
+        if (Number.isFinite(airCurrentExpiresAt)) {
+            const minClientExpire = airQuality.metadata.readTime + 1800;
+            airQuality.metadata.expireTime = Math.max(minClientExpire, Math.min(airQuality.metadata.expireTime, Math.trunc(airCurrentExpiresAt / 1000) + 1800));
+        }
         if (!(Number.isFinite(airQuality.index) && airQuality.index >= 0 && Number.isFinite(airQuality.categoryIndex) && airQuality.categoryIndex > 0)) {
             airQuality.metadata = { ...airQuality.metadata, temporarilyUnavailable: true };
         }
