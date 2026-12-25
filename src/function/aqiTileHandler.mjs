@@ -21,12 +21,16 @@ const HARD_TTL_MS = AQI_TILE_CACHE_TTL.HARD_SECONDS * 1000;
 const DEGRADED_SOFT_TTL_MS = AQI_TILE_CACHE_TTL.DEGRADED_SOFT_SECONDS * 1000;
 const DEGRADED_HARD_TTL_MS = AQI_TILE_CACHE_TTL.DEGRADED_HARD_SECONDS * 1000;
 
+function isDegradedTileSource(source) {
+    return Boolean(source && source !== "cnemc" && source !== "waqi+qw");
+}
+
 function entrySoftTtlMs(entry) {
-    return entry?.source && entry.source !== "cnemc" ? DEGRADED_SOFT_TTL_MS : SOFT_TTL_MS;
+    return isDegradedTileSource(entry?.source) ? DEGRADED_SOFT_TTL_MS : SOFT_TTL_MS;
 }
 
 function entryHardTtlMs(entry) {
-    return entry?.source && entry.source !== "cnemc" ? DEGRADED_HARD_TTL_MS : HARD_TTL_MS;
+    return isDegradedTileSource(entry?.source) ? DEGRADED_HARD_TTL_MS : HARD_TTL_MS;
 }
 
 const tileL1 = new Map();
@@ -62,7 +66,7 @@ function tileL1Set(key, entry) {
 }
 
 function tileCacheKey(z, x, y, size) {
-    return `https://cache.internal/weatherkit/aqi-tile/v6b/${z}/${x}/${y}?size=${size}&country=CN&colorFormat=agr`;
+    return `https://cache.internal/weatherkit/aqi-tile/v6c/${z}/${x}/${y}?size=${size}&country=CN&colorFormat=agr`;
 }
 
 function collectNearbyPins(pins, z, x, y) {
@@ -100,7 +104,7 @@ function hasAuthorizationHeader(reqHeaders) {
 
 function buildPngResponse(entry, { nowMs, cacheStatus, ifNoneMatch, method = "GET" }) {
     const isHead = String(method).toUpperCase() === "HEAD";
-    const isDegraded = Boolean(entry.source && entry.source !== "cnemc");
+    const isDegraded = isDegradedTileSource(entry.source);
     const softSec = isDegraded ? AQI_TILE_CACHE_TTL.DEGRADED_SOFT_SECONDS : AQI_TILE_CACHE_TTL.SOFT_SECONDS;
     const ageSec = Math.max(0, Math.floor((nowMs - entry.cachedAt) / 1000));
     const sMaxAge = Math.min(softSec, Math.max(60, softSec - ageSec));
@@ -205,7 +209,7 @@ async function readTileFromL2(cache, key, nowMs) {
         if (!cached || cached.status !== 200) return undefined;
         const cachedAt = Number(cached.headers.get("X-Cached-At"));
         const source = cached.headers.get("X-AQI-Grid-Source") || "";
-        const hardTtlMs = source && source !== "cnemc" ? DEGRADED_HARD_TTL_MS : HARD_TTL_MS;
+        const hardTtlMs = isDegradedTileSource(source) ? DEGRADED_HARD_TTL_MS : HARD_TTL_MS;
         if (!Number.isFinite(cachedAt) || nowMs >= cachedAt + hardTtlMs) return undefined;
         const buf = await readCachedArrayBufferWithTimeout(cached);
         if (!buf || buf.byteLength < 32) return undefined;
@@ -232,7 +236,7 @@ async function readTileFromL2(cache, key, nowMs) {
 
 async function writeTileToL2(cache, key, entry) {
     if (!cache) return;
-    const isDegraded = entry.source && entry.source !== "cnemc";
+    const isDegraded = isDegradedTileSource(entry.source);
     const ttlSec = isDegraded ? AQI_TILE_CACHE_TTL.DEGRADED_HARD_SECONDS : AQI_TILE_CACHE_TTL.HARD_SECONDS;
     await putCacheWithTimeout(
         cache,

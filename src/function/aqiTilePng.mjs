@@ -452,8 +452,9 @@ export async function renderAqiTilePng({ z, x, y, size = 512, gridValues, landMa
         throw new Error("Tile has no Mainland China land pixels");
     }
 
-    // 在规则子网格上用 Catmull-Rom 双三次采样全局 0.125° 网格：z<=6 用 129×129 无混叠保留区县级城市纹理，z>=7 用 65×65（跨瓦片严格零接缝）
-    const valGridSize = z <= 6 ? 129 : 65;
+    // 在规则子网格上用 Catmull-Rom 双三次采样全局 0.1° 地形网格：
+    // z<=4（全国缩小视图）用 257×257 完整保留 0.1° 黄↔绿/橙↔黄污染边界锐度（跳过大陆包络外海域零耗时）；z=5..6 用 129×129；z>=7 用 65×65
+    const valGridSize = z <= 4 ? 257 : z <= 6 ? 129 : 65;
     const cells = valGridSize - 1;
     const step = 1 / cells;
     const dLon = (bounds.east - bounds.west) * step;
@@ -462,9 +463,11 @@ export async function renderAqiTilePng({ z, x, y, size = 512, gridValues, landMa
 
     for (let gy = 0; gy < valGridSize; gy++) {
         const lat = tileYToLat(y + gy * step, z);
+        if (lat < 17.0 || lat > 55.5) continue;
         const rowOff = gy * valGridSize;
         for (let gx = 0; gx < valGridSize; gx++) {
             const lon = bounds.west + gx * dLon;
+            if (lon < 72.0 || lon > 137.0) continue;
             valGrid[rowOff + gx] = sampleGlobalAqiBicubic(gridValues, lat, lon) * scaleToByte;
         }
     }

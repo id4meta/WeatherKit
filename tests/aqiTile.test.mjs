@@ -550,7 +550,7 @@ test("handleAirQualityTileRequest handles V3 WAQI render, L1/L2/304/HEAD, passth
         assert.equal(missRes.headers.get("X-AQI-Tile-Cache"), "MISS");
         assert.equal(missRes.headers.get("X-AQI-Grid-Source"), "waqi+qw");
         assert.equal(Number(missRes.headers.get("X-AQI-Station-Count")), mockStations.length);
-        assert.ok(missRes.headers.get("Cache-Control")?.includes("max-age=60"));
+        assert.ok(missRes.headers.get("Cache-Control")?.includes("max-age=600"));
         const etag = missRes.headers.get("ETag");
         assert.ok(etag?.startsWith('"wk-aqi6-13-6745-3103-'));
         const pngBytes = new Uint8Array(await missRes.arrayBuffer());
@@ -668,7 +668,7 @@ test("decodeGrayscale16Png and border tile compositing preserve Apple HK/TW/JP/K
         assert.equal(unauthRes.status, 200);
         assert.equal(unauthRes.headers.get("X-AQI-Border-Composite"), "mainland-only");
         assert.equal(appleFetchCount, 0);
-        assert.equal(cache.putCalls.some(c => c.url.includes("/aqi-tile/v6b/")), false);
+        assert.equal(cache.putCalls.some(c => c.url.includes("/aqi-tile/v6c/")), false);
 
         // Authenticated client -> composites Apple tile & caches
         const authRes = await handleAirQualityTileRequest(
@@ -678,7 +678,7 @@ test("decodeGrayscale16Png and border tile compositing preserve Apple HK/TW/JP/K
         assert.equal(authRes.status, 200);
         assert.equal(authRes.headers.get("X-AQI-Border-Composite"), "apple");
         assert.equal(appleFetchCount, 1);
-        assert.equal(cache.putCalls.some(c => c.url.includes("/aqi-tile/v6b/")), true);
+        assert.equal(cache.putCalls.some(c => c.url.includes("/aqi-tile/v6c/")), true);
     } finally {
         globalThis.fetch = origFetch;
     }
@@ -837,6 +837,59 @@ test("V6 China DEM terrain barrier separates basins from mountain ridges and rem
     const ridgeAqi = sampleGlobalAqiBicubic(grid, 30.8, 102.9);
     assert.ok(Math.abs(chengduAqi - 145) < 5, `Chengdu basin must lock near 145, got ${chengduAqi.toFixed(1)}`);
     assert.ok(ridgeAqi < chengduAqi - 25, `Qionglai mountain rim (${ridgeAqi.toFixed(1)}) must be significantly cleaner than basin (${chengduAqi.toFixed(1)})`);
+});
+
+test("V6.3 per-colo L2 CNEMC breaker stops repeated timeout storms across cold isolates", async () => {
+    const cache = createMockCache();
+    let nowMs = Date.parse("2026-12-25T15:20:00+08:00");
+    const now = () => nowMs;
+    let cnemcCalls = 0;
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async (url) => {
+        const href = String(url);
+        if (href.startsWith("https://air.cnemc.cn:18007/")) {
+            cnemcCalls++;
+            throw new Error("Upstream fetch timed out");
+        }
+        if (href.startsWith("https://api.waqi.info/v2/map/bounds/")) {
+            const data = [];
+            for (let i = 0; i < 60; i++) {
+                data.push({ uid: 60000 + i, lat: 24 + (i % 10) * 1.8, lon: 103 + Math.floor(i / 10) * 2.5, aqi: "85", station: { time: new Date(nowMs - 1800 * 1000).toISOString() } });
+            }
+            return new Response(JSON.stringify({ status: "ok", data }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ indexes: [{ code: "cn-mee", aqi: 55 }] }), { status: 200 });
+    };
+    try {
+        const bg = [];
+        const g1 = await getGlobalChinaAqiGrid({
+            waqiToken: "waqi-tok",
+            qweatherHost: "devapi.qweather.com",
+            qweatherToken: "qw-tok",
+            waitUntil: p => bg.push(p),
+            cache,
+            now,
+        });
+        await Promise.all(bg);
+        assert.equal(g1.source, "waqi+qw");
+        assert.equal(cnemcCalls, 2, "only 1 foreground + 1 single background probe must run before tripping 2h L2 colo breaker");
+        assert.equal(cache.putCalls.some(c => c.url.includes("/aqi-cnemc-breaker/v6")), true);
+
+        // Simulate new isolate + grid expiry 65 min later -> L2 colo breaker skips CNEMC with 0 calls!
+        clearAqiGridCaches();
+        nowMs += 65 * 60 * 1000;
+        const g2 = await getGlobalChinaAqiGrid({
+            waqiToken: "waqi-tok",
+            qweatherHost: "devapi.qweather.com",
+            qweatherToken: "qw-tok",
+            cache,
+            now,
+        });
+        assert.equal(g2.source, "waqi+qw");
+        assert.equal(cnemcCalls, 2, "per-colo L2 breaker must skip CNEMC completely (0 calls) for 2 hours");
+    } finally {
+        globalThis.fetch = origFetch;
+    }
 });
 
 test("wrangler.jsonc preserves head_sampling_rate = 1 across observability, logs, and traces", async () => {
