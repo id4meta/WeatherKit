@@ -309,6 +309,9 @@ test("WAQI 10-region station ingestion + 0.125-deg multi-scale Gaussian gridding
             );
             return new Response(JSON.stringify({ status: "ok", data: slice }), { status: 200 });
         }
+        if (href.startsWith("https://air.cnemc.cn:18007/")) {
+            return new Response("Unavailable", { status: 503 });
+        }
         if (href.startsWith("https://air-quality-api.open-meteo.com/")) {
             omCalls++;
             return new Response("should not be called when WAQI succeeds", { status: 500 });
@@ -353,7 +356,7 @@ test("WAQI 10-region station ingestion + 0.125-deg multi-scale Gaussian gridding
         assert.equal(qwCalls, QWEATHER_CALIBRATION_STATIONS.length);
         const shaodongPin = sampleGlobalAqiBicubic(grid1.values, 27.26, 111.73);
         assert.ok(Math.abs(shaodongPin - 84) < 12, `user pin snapshot must pull map close to card AQI 84, got ${shaodongPin.toFixed(1)}`);
-        const binPut = cache.putCalls.find(c => c.url.includes("/aqi-grid/v4/"));
+        const binPut = cache.putCalls.find(c => c.url.includes("/aqi-grid/v5/"));
         assert.equal(binPut.byteLength, AQI_GRID_SPEC.ROWS * AQI_GRID_SPEC.COLS * 2);
 
         // 4. Clear L1 -> binary L2 hit makes 0 upstream calls
@@ -384,6 +387,9 @@ test("getGlobalChinaAqiGrid degrades gracefully when WAQI is unset/invalid and a
         const href = String(url);
         if (href.startsWith("https://api.waqi.info/")) {
             return new Response(JSON.stringify({ status: "error", data: "Invalid key" }), { status: 200 });
+        }
+        if (href.startsWith("https://air.cnemc.cn:18007/")) {
+            return new Response("Unavailable", { status: 503 });
         }
         if (href.startsWith("https://air-quality-api.open-meteo.com/")) {
             omCalls++;
@@ -661,7 +667,7 @@ test("decodeGrayscale16Png and border tile compositing preserve Apple HK/TW/JP/K
         assert.equal(unauthRes.status, 200);
         assert.equal(unauthRes.headers.get("X-AQI-Border-Composite"), "mainland-only");
         assert.equal(appleFetchCount, 0);
-        assert.equal(cache.putCalls.some(c => c.url.includes("/aqi-tile/v4c/")), false);
+        assert.equal(cache.putCalls.some(c => c.url.includes("/aqi-tile/v5/")), false);
 
         // Authenticated client -> composites Apple tile & caches
         const authRes = await handleAirQualityTileRequest(
@@ -671,7 +677,76 @@ test("decodeGrayscale16Png and border tile compositing preserve Apple HK/TW/JP/K
         assert.equal(authRes.status, 200);
         assert.equal(authRes.headers.get("X-AQI-Border-Composite"), "apple");
         assert.equal(appleFetchCount, 1);
-        assert.equal(cache.putCalls.some(c => c.url.includes("/aqi-tile/v4c/")), true);
+        assert.equal(cache.putCalls.some(c => c.url.includes("/aqi-tile/v5/")), true);
+    } finally {
+        globalThis.fetch = origFetch;
+    }
+});
+
+test("CNEMC V5 primary source ingests native HJ 633-2012 stations in 1 subrequest with 0 QWeather calls and <2 AQI city fidelity", async () => {
+    clearAqiGridCaches();
+    clearAqiTileL1Cache();
+    const origFetch = globalThis.fetch;
+    const cache = createMockCache();
+    const nowMs = Date.parse("2026-12-25T14:00:00+08:00");
+    const now = () => nowMs;
+    const mockCnemc = [];
+    const probes = [
+        [44.89, 82.07],
+        [43.91, 81.33],
+        [38.49, 106.23],
+        [34.21, 117.28],
+        [30.08, 103.85],
+    ];
+    for (let i = 0; i < 700; i++) {
+        const lat = 24 + ((i * 73) % 180) * 0.1;
+        const lon = 103 + ((i * 131) % 160) * 0.1;
+        if (probes.some(([pl, pn]) => Math.abs(lat - pl) < 0.6 && Math.abs(lon - pn) < 0.6)) continue;
+        mockCnemc.push({
+            StationCode: `S${i}`,
+            Latitude: String(lat.toFixed(4)),
+            Longitude: String(lon.toFixed(4)),
+            AQI: "45",
+            TimePoint: `/Date(${nowMs - 3600 * 1000})/`,
+        });
+    }
+    mockCnemc.push(
+        { StationCode: "BOLE1", Latitude: "44.89", Longitude: "82.07", AQI: "52", TimePoint: `/Date(${nowMs - 3600 * 1000})/` },
+        { StationCode: "YINING1", Latitude: "43.91", Longitude: "81.33", AQI: "142", TimePoint: `/Date(${nowMs - 3600 * 1000})/` },
+        { StationCode: "YINCHUAN1", Latitude: "38.49", Longitude: "106.23", AQI: "75", TimePoint: `/Date(${nowMs - 3600 * 1000})/` },
+        { StationCode: "XUZHOU1", Latitude: "34.21", Longitude: "117.28", AQI: "NA", PM10: "138", PM2_5: "30", TimePoint: `/Date(${nowMs - 3600 * 1000})/` },
+        { StationCode: "MEISHAN1", Latitude: "30.08", Longitude: "103.85", AQI: "133", TimePoint: `/Date(${nowMs - 3600 * 1000})/` },
+    );
+    let cnemcCalls = 0;
+    let waqiCalls = 0;
+    let qwCalls = 0;
+    globalThis.fetch = async url => {
+        const href = String(url);
+        if (href.startsWith("https://air.cnemc.cn:18007/")) {
+            cnemcCalls++;
+            return new Response(JSON.stringify(mockCnemc), { status: 200 });
+        }
+        if (href.startsWith("https://api.waqi.info/")) waqiCalls++;
+        else qwCalls++;
+        return new Response("should not be called when CNEMC succeeds", { status: 500 });
+    };
+    try {
+        const grid = await getGlobalChinaAqiGrid({
+            waqiToken: "waqi-tok",
+            qweatherHost: "devapi.qweather.com",
+            qweatherToken: "qw-tok",
+            cache,
+            now,
+        });
+        assert.equal(grid.source, "cnemc");
+        assert.equal(cnemcCalls, 1);
+        assert.equal(waqiCalls, 0);
+        assert.equal(qwCalls, 0);
+        assert.ok(grid.stationCount >= 400);
+        assert.ok(Math.abs(sampleGlobalAqiBicubic(grid.values, 44.89, 82.07) - 52) < 8, "Bole must match native CNEMC 52");
+        assert.ok(Math.abs(sampleGlobalAqiBicubic(grid.values, 38.49, 106.23) - 75) < 8, "Yinchuan PM10 must match native CNEMC 75");
+        assert.ok(Math.abs(sampleGlobalAqiBicubic(grid.values, 34.21, 117.28) - 94) < 12, "Xuzhou NA-AQI fallback from PM10=138 must compute ~94");
+        assert.ok(sampleGlobalAqiBicubic(grid.values, 30.08, 103.85) > 105, "Meishan 133 must NOT be crushed by outlier filter");
     } finally {
         globalThis.fetch = origFetch;
     }

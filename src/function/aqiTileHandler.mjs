@@ -50,7 +50,7 @@ function tileL1Set(key, entry) {
 }
 
 function tileCacheKey(z, x, y, size) {
-    return `https://cache.internal/weatherkit/aqi-tile/v4c/${z}/${x}/${y}?size=${size}&country=CN&colorFormat=agr`;
+    return `https://cache.internal/weatherkit/aqi-tile/v5/${z}/${x}/${y}?size=${size}&country=CN&colorFormat=agr`;
 }
 
 function collectNearbyPins(pins, z, x, y) {
