@@ -252,9 +252,35 @@ function getFineActiveMask() {
     return active;
 }
 
-// 惰性平滑 0.1° ETOPO1 地形高程与突起度场（双缓冲原地复用，单 isolate 仅计算 1 次）：
-// 仅保留天山、邛崃、秦岭、武夷等宏大山脉阻隔，彻底消除 11 km 局部丘陵在 z=6..8 放大时产生的磨砂/雾感斑驳。
+// 惰性平滑 0.1° ETOPO1 地形高程、突起度与中尺度谷脊起伏 + 确定性双八度平滑大气微扰场（单 isolate 仅计算 1 次）：
+// - elev/prominence（2 次平滑）保留长白/太行/山东丘陵/秦岭/邛崃等真实阻隔且无 11 km 噪点；
+// - microField = 55% 真实地形带通起伏（河谷略积聚、山脊略洁净）+ 45% 26–52 km C2 平滑大气涡旋微扰，
+//   在站点间纯插值区域提供零均值微小自然肌理，彻底打破大片单色平涂同时严守 0 磨砂噪点与 0 瓦片拼缝。
 let smoothDemCache = null;
+
+function hashGrid2D(ix, iy, seed) {
+    let h = Math.imul(ix, 374761393) ^ Math.imul(iy, 668265263) ^ Math.imul(seed, 1442695041);
+    h = Math.imul(h ^ (h >>> 13), 1274126177);
+    h = h ^ (h >>> 16);
+    return ((h >>> 0) / 2147483647.5) - 1;
+}
+
+function smoothValueNoise2D(x, y, seed) {
+    const x0 = Math.floor(x);
+    const y0 = Math.floor(y);
+    const fx = x - x0;
+    const fy = y - y0;
+    const u = fx * fx * fx * (fx * (fx * 6 - 15) + 10);
+    const v = fy * fy * fy * (fy * (fy * 6 - 15) + 10);
+    const n00 = hashGrid2D(x0, y0, seed);
+    const n10 = hashGrid2D(x0 + 1, y0, seed);
+    const n01 = hashGrid2D(x0, y0 + 1, seed);
+    const n11 = hashGrid2D(x0 + 1, y0 + 1, seed);
+    const nx0 = n00 + (n10 - n00) * u;
+    const nx1 = n01 + (n11 - n01) * u;
+    return nx0 + (nx1 - nx0) * v;
+}
+
 function smoothDemField(src, passes) {
     const { ROWS, COLS } = AQI_GRID_SPEC;
     const cur = new Float32Array(src);
@@ -284,13 +310,35 @@ function smoothDemField(src, passes) {
     return cur;
 }
 
-function getSmoothChinaDem() {
+function getSmoothChinaDem(activeMask) {
     if (smoothDemCache) return smoothDemCache;
-    const { elev, prominence } = getChinaElevationDem();
-    smoothDemCache = {
-        elev: smoothDemField(elev, 3),
-        prominence: smoothDemField(prominence, 4),
-    };
+    const { elev: rawElev, prominence: rawProm } = getChinaElevationDem();
+    const { LAT_MIN, LON_MIN, STEP, ROWS, COLS } = AQI_GRID_SPEC;
+    const elevSoft = smoothDemField(rawElev, 1);
+    const elev = smoothDemField(elevSoft, 1); // 2 passes total
+    const elevMacro = smoothDemField(elev, 5); // ~40 km regional elevation baseline
+    const prominence = smoothDemField(rawProm, 2);
+    const microField = new Float32Array(ROWS * COLS);
+
+    for (let r = 0; r < ROWS; r++) {
+        const lat = LAT_MIN + r * STEP;
+        const rowOff = r * COLS;
+        for (let c = 0; c < COLS; c++) {
+            const idx = rowOff + c;
+            if (activeMask && activeMask[idx] !== 1) continue;
+            const lon = LON_MIN + c * STEP;
+            // 带通真实地形起伏：河谷/盆地凹地 > 0（微弱积聚），丘陵/山脊 < 0（微弱洁净）
+            const dElev = elevMacro[idx] - elevSoft[idx];
+            const relief = dElev / (120 + Math.abs(dElev));
+            // 确定性双八度 C2 连续大气微扰（~51 km + ~25 km，略呈东西盛行西风展布，零均值）
+            const eddy =
+                0.65 * smoothValueNoise2D(lat / 0.46, lon / 0.58, 17) +
+                0.35 * smoothValueNoise2D(lat / 0.22, lon / 0.28, 53);
+            microField[idx] = 0.55 * relief + 0.45 * eddy;
+        }
+    }
+
+    smoothDemCache = { elev, prominence, microField };
     return smoothDemCache;
 }
 
@@ -912,8 +960,8 @@ export function interpolateStationsToFineGrid(stations, { official = false } = {
         return empty;
     }
 
-    const { elev, prominence } = getSmoothChinaDem();
     const activeMask = getFineActiveMask();
+    const { elev, prominence, microField } = getSmoothChinaDem(activeMask);
 
     // 1. 构建 0.4° 严格圆形区域背景场（~1.5 ms CPU）
     const cStep = 0.4;
@@ -949,7 +997,7 @@ export function interpolateStationsToFineGrid(stations, { official = false } = {
         }
     }
     const globalMean = Math.min(500, Math.max(0, globalSum / n));
-    const bgSigmaKm = 190;
+    const bgSigmaKm = 155;
     const cwBlur = trueCircularGaussianBlur2D(cw, cRows, cCols, LAT_MIN, cStep, bgSigmaKm);
     const cvBlur = trueCircularGaussianBlur2D(cv, cRows, cCols, LAT_MIN, cStep, bgSigmaKm);
     const bgCoarse = new Float32Array(cRows * cCols);
@@ -957,22 +1005,22 @@ export function interpolateStationsToFineGrid(stations, { official = false } = {
         bgCoarse[i] = (cvBlur[i] + 0.002 * globalMean) / (cwBlur[i] + 0.002);
     }
 
-    // 2. V7 丝滑地形感知真圆形双尺度核（仅在陆地活跃掩码计算，CPU 降 3.9×；
-    // 平滑高程 + 280 m 死区仅响应天山/邛崃/秦岭等宏大山脉，彻底消除 z=6..8 局部丘陵雾感斑驳与麻点）
+    // 2. V9 紧凑地形感知真圆形双尺度核（仅在陆地活跃掩码计算）：
+    // 收紧城市核（14 km / 32 km）减轻大团喷枪雾感，平滑 120 m 地形软膝响应中等丘陵/河谷且无放大麻点
     const wAcc = new Float32Array(totalCells);
     const vAcc = new Float32Array(totalCells);
     const wNear = new Float32Array(totalCells);
 
-    const rMaxKm = 125;
+    const rMaxKm = 110;
     const rMaxSq = rMaxKm * rMaxKm;
     const invRMaxSq = 1 / rMaxSq;
-    const elevDeadzone = 280;
-    const barrierKmPerM = 0.06;
-    const invCoreSq = 1 / (20 * 20);
-    const invPlumeSq = 1 / (44 * 44);
-    const coreGain = 2.2;
-    const plumeGain = 0.45;
-    const bgPrior = 0.05;
+    const elevDeadzone = 120;
+    const barrierKmPerM = 0.072;
+    const invCoreSq = 1 / (14 * 14);
+    const invPlumeSq = 1 / (32 * 32);
+    const coreGain = 2.6;
+    const plumeGain = 0.36;
+    const bgPrior = 0.04;
 
     const cellLatKm = STEP * 110.574;
     const radRows = Math.ceil(rMaxKm / cellLatKm);
@@ -1061,11 +1109,21 @@ export function interpolateStationsToFineGrid(stations, { official = false } = {
             let val = (vAcc[idx] + bgPrior * bg) / (wAcc[idx] + bgPrior);
 
             const prom = prominence[idx];
-            if (prom > 420 && val > 22) {
+            if (prom > 320 && val > 22) {
                 const anchor = wNear[idx] / (wNear[idx] + 0.35);
-                const ridgeClean = Math.exp(-(prom - 420) / 1600);
+                const ridgeClean = Math.exp(-(prom - 320) / 1450);
                 const factor = anchor + (1 - anchor) * (0.45 + 0.55 * ridgeClean);
                 val = 22 + (val - 22) * factor;
+            }
+
+            // V9 站点锁定零均值微小自然肌理（真实中尺度谷脊起伏 + C2 平滑大气涡旋）：
+            // 站点处强衰减（< ±0.8 AQI 保真），插值空白区提供柔和自然过渡，打破大面积死板纯色且无任何磨砂颗粒
+            if (val > 4) {
+                const stationAnchor = wNear[idx] / (wNear[idx] + 0.55);
+                const interpGap = 1 - 0.85 * stationAnchor;
+                const lowFade = val < 10 ? (val - 4) / 6 : 1;
+                const amp = Math.min(5.8, 2.4 + 0.042 * val) * interpGap * lowFade;
+                val += microField[idx] * amp;
             }
 
             out[idx] = val < 0 ? 0 : val > 500 ? 500 : val;
@@ -1315,13 +1373,15 @@ export function nudgeUserPinSnapshots(fineGrid, points, { sigmaKm = AQI_GRID_LIM
 }
 
 // 站点级 WAQI + 和风官方 CN-MEE 有机融合（替代事后 42 km 圆形高斯大饼叠加）：
-// 1) 在每个和风官方枢纽站计算区域比例因子；2) 对全部 WAQI 站平滑校正跨标度/滞后偏差；
-// 3) 25 km 内冲突 WAQI 点让位于和风官方枢纽，单次插值自然融合（零人工圆形雾晕 + 省一遍全网计算）。
-function fuseWaqiWithQWeatherStations(waqiStations, qwStations) {
+// 1) 在每个和风官方枢纽站计算区域比例因子；
+// 2) 对低值区（PM10/NO2/O3 主导导致纯 PM2.5 换算偏低）提取非 PM2.5 本底正残差，单调还原 25..45 真实层次；
+// 3) 24 km 内冲突 WAQI 点让位于和风官方枢纽，单次插值自然融合（零人工圆形雾晕 + 省一遍全网计算）。
+export function fuseWaqiWithQWeatherStations(waqiStations, qwStations) {
     const cleaned = suppressStationOutliers(waqiStations, { official: false });
     if (!qwStations || qwStations.length === 0) return cleaned;
 
     const ratios = [];
+    const lowResiduals = [];
     const R_EST_SQ = 120 * 120;
     const INV_EST_SIG_SQ = 1 / (45 * 45);
     for (const q of qwStations) {
@@ -1341,14 +1401,26 @@ function fuseWaqiWithQWeatherStations(waqiStations, qwStations) {
         }
         if (wSum > 0.05) {
             const base = vSum / wSum;
-            const ratio = Math.min(2.2, Math.max(0.22, (q.aqi + 8) / (base + 8)));
+            // 用 +25 稳定偏置计算比例因子（防止极低 PM2.5 站把附近污染城市虚高翻倍），
+            // 再将乘法校正后低值区残留的 PM10/NO2/O3 非 PM2.5 本底正差值单独归入 lowResiduals。
+            const ratio = Math.min(2.0, Math.max(0.25, (q.aqi + 25) / (base + 25)));
             ratios.push({ lat: q.lat, lon: q.lon, ratio });
+            if (base < 48 && q.aqi < 85) {
+                const postRatio = base * (1 + (ratio - 1) * 0.85);
+                const lowRes = q.aqi > postRatio ? Math.min(24, q.aqi - postRatio) : 0;
+                lowResiduals.push({ lat: q.lat, lon: q.lon, lowRes });
+            }
         }
     }
 
     const sortedR = ratios.map(r => r.ratio).sort((a, b) => a - b);
-    const bgRatio = sortedR.length > 0 ? sortedR[sortedR.length >> 1] : 1;
+    const midR = sortedR.length >> 1;
+    const bgRatio = sortedR.length === 0 ? 1 : sortedR.length % 2 === 1 ? sortedR[midR] : 0.5 * (sortedR[midR - 1] + sortedR[midR]);
+    const sortedLow = lowResiduals.map(r => r.lowRes).sort((a, b) => a - b);
+    const midL = sortedLow.length >> 1;
+    const bgLowRes = sortedLow.length === 0 ? 0 : sortedLow.length % 2 === 1 ? sortedLow[midL] : 0.5 * (sortedLow[midL - 1] + sortedLow[midL]);
     const twoSigma2 = 2 * AQI_GRID_LIMITS.ASSIMILATION_SIGMA_KM * AQI_GRID_LIMITS.ASSIMILATION_SIGMA_KM;
+    const twoLowSigma2 = 2 * 320 * 320;
     const HUB_REPLACE_SQ = 24 * 24;
     const out = [];
 
@@ -1380,12 +1452,32 @@ function fuseWaqiWithQWeatherStations(waqiStations, qwStations) {
             wSum += w;
             rSum += w * rs.ratio;
         }
-        const localRatio = (rSum + 0.15 * bgRatio) / (wSum + 0.15);
+        const localRatio = (rSum + 0.06 * bgRatio) / (wSum + 0.06);
         const effRatio = 1 + (localRatio - 1) * 0.85;
+        let calibrated = st.aqi * effRatio;
+
+        if (lowResiduals.length > 0 && calibrated < 60) {
+            let lwSum = 0;
+            let lSum = 0;
+            for (let j = 0; j < lowResiduals.length; j++) {
+                const lr = lowResiduals[j];
+                const dy = (st.lat - lr.lat) * 110.574;
+                const dx = (st.lon - lr.lon) * kmPerDegLon;
+                const d2 = dx * dx + dy * dy;
+                if (d2 > twoLowSigma2 * 5) continue;
+                const w = Math.exp(-d2 / twoLowSigma2);
+                lwSum += w;
+                lSum += w * lr.lowRes;
+            }
+            const localLowRes = (lSum + 0.2 * bgLowRes) / (lwSum + 0.2);
+            const lowWeight = calibrated <= 25 ? 1 : (60 - calibrated) / 35;
+            calibrated += localLowRes * 0.85 * lowWeight;
+        }
+
         out.push({
             lat: st.lat,
             lon: st.lon,
-            aqi: Math.min(500, Math.max(0, st.aqi * effRatio)),
+            aqi: Math.min(500, Math.max(0, calibrated)),
         });
     }
 

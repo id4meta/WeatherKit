@@ -10,6 +10,7 @@ import {
     clearAqiGridCaches,
     computeCnAqiFromPollutants,
     fetchWaqiChinaStations,
+    fuseWaqiWithQWeatherStations,
     getActiveChinaGridCells,
     getGlobalChinaAqiGrid,
     interpolateStationsToFineGrid,
@@ -1073,4 +1074,79 @@ test("V8 cold-isolate 304/HIT-L2 skips DEM & 482KB grid body decoding and short-
     } finally {
         globalThis.fetch = origFetch;
     }
+});
+
+test("V9 low-AQI baseline calibration, tighter urban plume, and zero-mean organic micro-texture", async () => {
+    // 1. Low-AQI non-PM2.5 baseline restoration in fuseWaqiWithQWeatherStations:
+    // Clean NE WAQI stations (US 38..48 -> pure PM2.5 CN 9.8..12.4) calibrated against official QWeather Harbin CN-MEE = 36
+    // must recover realistic 26..36 range while preserving strict monotonicity and leaving polluted Beijing untouched.
+    const waqi = [
+        { lat: 45.82, lon: 126.55, aqi: 11.5 }, // Harbin (near hub, replaced by QW)
+        { lat: 46.58, lon: 125.05, aqi: 10.0 }, // Daqing (~140 km NW)
+        { lat: 47.34, lon: 123.95, aqi: 11.8 }, // Qiqihar (~260 km NW)
+        { lat: 46.80, lon: 130.32, aqi: 9.2 },  // Jiamusi (~305 km E)
+        { lat: 44.55, lon: 129.63, aqi: 12.6 }, // Mudanjiang (~275 km SE)
+        { lat: 39.92, lon: 116.42, aqi: 122.0 }, // Beijing hub
+        { lat: 39.13, lon: 117.20, aqi: 118.0 }, // Tianjin (~110 km SE of Beijing)
+    ];
+    const qw = [
+        { lat: 45.80, lon: 126.53, aqi: 36 },
+        { lat: 39.90, lon: 116.40, aqi: 130 },
+    ];
+    const fused = fuseWaqiWithQWeatherStations(waqi, qw);
+    const daqing = fused.find(s => Math.abs(s.lat - 46.58) < 0.05);
+    const qiqihar = fused.find(s => Math.abs(s.lat - 47.34) < 0.05);
+    const jiamusi = fused.find(s => Math.abs(s.lat - 46.80) < 0.05);
+    const tianjin = fused.find(s => Math.abs(s.lat - 39.13) < 0.05);
+    assert.ok(daqing && qiqihar && jiamusi && tianjin);
+    assert.ok(daqing.aqi >= 26 && daqing.aqi <= 38, `Daqing must recover from crushed 10 toward ~31, got ${daqing.aqi.toFixed(1)}`);
+    assert.ok(qiqihar.aqi > daqing.aqi, `Monotonicity must hold: Qiqihar (${qiqihar.aqi.toFixed(1)}) > Daqing (${daqing.aqi.toFixed(1)})`);
+    assert.ok(jiamusi.aqi < daqing.aqi, `Monotonicity must hold: Jiamusi (${jiamusi.aqi.toFixed(1)}) < Daqing (${daqing.aqi.toFixed(1)})`);
+    assert.ok(tianjin.aqi >= 120 && tianjin.aqi <= 136, `Polluted Tianjin must not be over-inflated by low-AQI residual, got ${tianjin.aqi.toFixed(1)}`);
+
+    // 2. Organic micro-texture across sparse uniform-AQI Heilongjiang plain:
+    // Must break dead-flat uniform color (std > 0.6) while remaining gentle (std < 3.5), zero-mean unbiased,
+    // station-locked (< 2 AQI error at station), and seamlessly continuous across tile boundaries.
+    const uniformNe = [
+        { lat: 45.80, lon: 126.53, aqi: 34 },
+        { lat: 47.35, lon: 123.95, aqi: 34 },
+        { lat: 46.80, lon: 130.35, aqi: 34 },
+        { lat: 49.20, lon: 127.50, aqi: 34 },
+        { lat: 43.88, lon: 125.32, aqi: 34 },
+    ];
+    const grid = interpolateStationsToFineGrid(uniformNe, { official: true });
+    const atHarbin = sampleGlobalAqiBicubic(grid, 45.80, 126.53);
+    assert.ok(Math.abs(atHarbin - 34) < 1.8, `Station anchor must stay tightly locked near 34, got ${atHarbin.toFixed(2)}`);
+
+    const samples = [];
+    for (let lat = 45.2; lat <= 48.8; lat += 0.15) {
+        for (let lon = 124.5; lon <= 129.5; lon += 0.2) {
+            samples.push(sampleGlobalAqiBicubic(grid, lat, lon));
+        }
+    }
+    const mean = samples.reduce((a, b) => a + b, 0) / samples.length;
+    const variance = samples.reduce((a, b) => a + (b - mean) * (b - mean), 0) / samples.length;
+    const std = Math.sqrt(variance);
+    const minVal = Math.min(...samples);
+    const maxVal = Math.max(...samples);
+    assert.ok(Math.abs(mean - 34) < 1.5, `Organic micro-texture must be near zero-mean around 34, got ${mean.toFixed(2)}`);
+    assert.ok(std >= 0.6 && std <= 3.5, `Organic micro-texture std must be gentle [0.6, 3.5], got ${std.toFixed(2)}`);
+    assert.ok(minVal >= 27 && maxVal <= 41, `Micro-texture must stay bounded [27, 41], got [${minVal.toFixed(1)}, ${maxVal.toFixed(1)}]`);
+
+    // 3. Adjacent z=5 tiles covering the textured NE grid must stay mathematically seamless (<= 1 byte)
+    const rowBytes = 512 * 2 + 1;
+    const tLeft = decodeGrayscale16Png((await renderAqiTilePng({ z: 5, x: 26, y: 11, size: 512, gridValues: grid })).png).raw;
+    const tRight = decodeGrayscale16Png((await renderAqiTilePng({ z: 5, x: 27, y: 11, size: 512, gridValues: grid })).png).raw;
+    let maxSeamDiff = 0;
+    let compared = 0;
+    for (let py = 0; py < 512; py++) {
+        const lOff = py * rowBytes + 1 + 511 * 2;
+        const rOff = py * rowBytes + 1;
+        if (tLeft[lOff] === AQI_TILE_LAND_ALPHA && tRight[rOff] === AQI_TILE_LAND_ALPHA) {
+            compared++;
+            maxSeamDiff = Math.max(maxSeamDiff, Math.abs(tLeft[lOff + 1] - tRight[rOff + 1]));
+        }
+    }
+    assert.ok(compared > 100);
+    assert.ok(maxSeamDiff <= 1, `V9 textured NE seam diff must be <= 1 byte, got ${maxSeamDiff}`);
 });
