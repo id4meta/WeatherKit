@@ -42,7 +42,7 @@ export const AQI_GRID_LIMITS = {
 
 const WAQI_MAP_BOUNDS_ENDPOINT = "https://api.waqi.info/v2/map/bounds/";
 const OPEN_METEO_ENDPOINT = "https://air-quality-api.open-meteo.com/v1/air-quality";
-const GLOBAL_GRID_CACHE_KEY = "https://cache.internal/weatherkit/aqi-grid/v3/cn-0p25-2";
+const GLOBAL_GRID_CACHE_KEY = "https://cache.internal/weatherkit/aqi-grid/v3/cn-0p25-3";
 
 // 4 象限覆盖中国全境（微重叠，按 uid 去重），规避单一大框在 WAQI 侧被聚类/限流截断，单次刷新仅需 4 个并发轻请求
 const WAQI_CHINA_QUADRANTS = [
@@ -486,7 +486,7 @@ export function interpolateStationsToFineGrid(stations) {
     const sLon = new Float64Array(n);
     const sAqi = new Float32Array(n);
 
-    // 2.0° 空间哈希桶（19×33 = 627 桶）
+    // 2.0° 空间哈希桶（仅用于加速精确圆形邻域查询，绝不引入桶边界截断）
     const B_STEP = 2.0;
     const B_ROWS = Math.ceil((AQI_GRID_SPEC.LAT_MAX - LAT_MIN + 2) / B_STEP) + 1;
     const B_COLS = Math.ceil((AQI_GRID_SPEC.LON_MAX - LON_MIN + 2) / B_STEP) + 1;
@@ -501,66 +501,70 @@ export function interpolateStationsToFineGrid(stations) {
         buckets[br * B_COLS + bc].push(i);
     }
 
+    // 1. 先在 1.5° 粗网格上构建 C∞ 连续全局平滑底场（仅 ~538 格，~3ms），彻底消除青藏/新疆稀疏区跳变与方格边
+    const coarseBg = new Float32Array(CAMS_COARSE_SPEC.ROWS * CAMS_COARSE_SPEC.COLS);
+    coarseBg.fill(-1);
+    const coarseCells = getActiveChinaGridCells();
+    for (let k = 0; k < coarseCells.length; k++) {
+        const cell = coarseCells[k];
+        const kmPerDegLon = 111.32 * Math.cos((cell.lat * Math.PI) / 180);
+        let gw = 0;
+        let gv = 0;
+        for (let si = 0; si < n; si++) {
+            const dy = (cell.lat - sLat[si]) * 110.574;
+            const dx = (cell.lon - sLon[si]) * kmPerDegLon;
+            const w = 1 / (dx * dx + dy * dy + 120 * 120);
+            gw += w;
+            gv += w * sAqi[si];
+        }
+        coarseBg[cell.idx] = gw > 0 ? Math.min(500, Math.max(0, gv / gw)) : 35;
+    }
+    const bgFine = upsampleCoarseToFineGrid(dilateCoarseGrid(coarseBg, 4));
+
+    // 2. 对每个 0.25° 陆地格执行严格圆形紧支撑（R = 220 km）高斯-IDW，并在半径末端平滑衰减归零、无缝衔接 bgFine
     const rawGrid = new Float32Array(ROWS * COLS);
     rawGrid.fill(-1);
-    const eps2 = 12 * 12; // 12 km 核半径：区县级锐利分辨率，同时抑制单站毛刺
-    const twoR2 = 2 * 75 * 75;
+    const R_LOCAL = 220;
+    const R_LOCAL_SQ = R_LOCAL * R_LOCAL;
+    const dLatDeg = R_LOCAL / 110.574;
+    const eps2 = 10 * 10; // 10 km 核半径：区县级锐利分辨率，同时抑制单站毛刺
+    const twoR2 = 2 * 65 * 65;
+    const priorW = 1 / (260 * 260); // 仅在无近距站点的无人区平滑接管
 
     for (let r = 0; r < ROWS; r++) {
         const lat = LAT_MIN + r * STEP;
         const kmPerDegLon = 111.32 * Math.cos((lat * Math.PI) / 180);
-        const br = Math.min(B_ROWS - 1, Math.max(0, Math.floor((lat - LAT_MIN) / B_STEP)));
+        const dLonDeg = R_LOCAL / Math.max(40, kmPerDegLon);
+        const br0 = Math.max(0, Math.floor((lat - dLatDeg - LAT_MIN) / B_STEP));
+        const br1 = Math.min(B_ROWS - 1, Math.floor((lat + dLatDeg - LAT_MIN) / B_STEP));
         const rowOff = r * COLS;
         for (let c = 0; c < COLS; c++) {
             const idx = rowOff + c;
             if (activeMask[idx] !== 1) continue;
             const lon = LON_MIN + c * STEP;
-            const bc = Math.min(B_COLS - 1, Math.max(0, Math.floor((lon - LON_MIN) / B_STEP)));
+            const bc0 = Math.max(0, Math.floor((lon - dLonDeg - LON_MIN) / B_STEP));
+            const bc1 = Math.min(B_COLS - 1, Math.floor((lon + dLonDeg - LON_MIN) / B_STEP));
 
             let wSum = 0;
             let vSum = 0;
-            let found = 0;
-            // 先搜 3×3 邻近 2° 桶（覆盖 ±220~440 km）；西部稀疏区自动扩大至 7×7 桶
-            for (const rad of [1, 3]) {
-                const br0 = Math.max(0, br - rad);
-                const br1 = Math.min(B_ROWS - 1, br + rad);
-                const bc0 = Math.max(0, bc - rad);
-                const bc1 = Math.min(B_COLS - 1, bc + rad);
-                const decay2 = rad === 1 ? twoR2 : 2 * 450 * 450;
-                for (let nbr = br0; nbr <= br1; nbr++) {
-                    const bRowOff = nbr * B_COLS;
-                    for (let nbc = bc0; nbc <= bc1; nbc++) {
-                        const list = buckets[bRowOff + nbc];
-                        for (let k = 0; k < list.length; k++) {
-                            const si = list[k];
-                            const dy = (lat - sLat[si]) * 110.574;
-                            const dx = (lon - sLon[si]) * kmPerDegLon;
-                            const d2 = dx * dx + dy * dy;
-                            if (d2 > decay2 * 4.5) continue;
-                            const w = Math.exp(-d2 / decay2) / (d2 + eps2);
-                            wSum += w;
-                            vSum += w * sAqi[si];
-                            found++;
-                        }
+            for (let nbr = br0; nbr <= br1; nbr++) {
+                const bRowOff = nbr * B_COLS;
+                for (let nbc = bc0; nbc <= bc1; nbc++) {
+                    const list = buckets[bRowOff + nbc];
+                    for (let k = 0; k < list.length; k++) {
+                        const si = list[k];
+                        const dy = (lat - sLat[si]) * 110.574;
+                        const dx = (lon - sLon[si]) * kmPerDegLon;
+                        const d2 = dx * dx + dy * dy;
+                        if (d2 >= R_LOCAL_SQ) continue;
+                        const t = 1 - d2 / R_LOCAL_SQ;
+                        const w = (t * t * Math.exp(-d2 / twoR2)) / (d2 + eps2);
+                        wSum += w;
+                        vSum += w * sAqi[si];
                     }
                 }
-                if (found >= 3 && wSum > 1e-12) break;
             }
-            if (wSum > 1e-12) {
-                rawGrid[idx] = Math.min(500, Math.max(0, vSum / wSum));
-            } else {
-                // 极端偏远无人区兜底全局 IDW
-                let gw = 0;
-                let gv = 0;
-                for (let si = 0; si < n; si++) {
-                    const dy = (lat - sLat[si]) * 110.574;
-                    const dx = (lon - sLon[si]) * kmPerDegLon;
-                    const w = 1 / (dx * dx + dy * dy + 100 * 100);
-                    gw += w;
-                    gv += w * sAqi[si];
-                }
-                rawGrid[idx] = gw > 0 ? Math.min(500, Math.max(0, gv / gw)) : 35;
-            }
+            rawGrid[idx] = Math.min(500, Math.max(0, (vSum + priorW * bgFine[idx]) / (wSum + priorW)));
         }
     }
 
