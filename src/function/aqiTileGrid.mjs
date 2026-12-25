@@ -54,7 +54,8 @@ export const AQI_GRID_LIMITS = {
 
 const WAQI_MAP_BOUNDS_ENDPOINT = "https://api.waqi.info/v2/map/bounds/";
 const OPEN_METEO_ENDPOINT = "https://air-quality-api.open-meteo.com/v1/air-quality";
-const GLOBAL_GRID_CACHE_KEY = "https://cache.internal/weatherkit/aqi-grid/v4/cn-0p125-1";
+const GLOBAL_GRID_CACHE_KEY = "https://cache.internal/weatherkit/aqi-grid/v4/cn-0p125-2";
+const QW_BUNDLE_CACHE_PREFIX = "https://cache.internal/weatherkit/aqi-cal-bundle/v4/";
 
 // 10 个按站点密度均衡切分的微重叠区块（按 uid 去重），避开 WAQI 单框返回上限，东部/中部地级市与区县站完整保留
 const WAQI_CHINA_REGIONS = [
@@ -70,7 +71,7 @@ const WAQI_CHINA_REGIONS = [
     "40.5,121.0,55.0,136.5", // 辽宁 + 吉林 + 黑龙江
 ];
 
-// 26 个覆盖全国主要城市群与省会盆地的和风 CN-MEE 官方校准站（消除华东/华中/西南/华北校准盲区）
+// 22 个覆盖全国主要城市群与省会盆地的和风 CN-MEE 官方校准站（单次聚合 Bundle 缓存，冷启动全链路子请求 ≤ 39 < CF 50 上限，绝不丢乌鲁木齐/拉萨）
 export const QWEATHER_CALIBRATION_STATIONS = [
     { name: "Beijing", lat: 39.9, lon: 116.4 },
     { name: "Shijiazhuang", lat: 38.04, lon: 114.51 },
@@ -79,7 +80,6 @@ export const QWEATHER_CALIBRATION_STATIONS = [
     { name: "Harbin", lat: 45.8, lon: 126.53 },
     { name: "Shanghai", lat: 31.23, lon: 121.47 },
     { name: "Nanjing", lat: 32.06, lon: 118.8 },
-    { name: "Hangzhou", lat: 30.27, lon: 120.15 },
     { name: "Hefei", lat: 31.82, lon: 117.23 },
     { name: "Fuzhou", lat: 26.07, lon: 119.3 },
     { name: "Nanchang", lat: 28.68, lon: 115.86 },
@@ -88,15 +88,12 @@ export const QWEATHER_CALIBRATION_STATIONS = [
     { name: "Wuhan", lat: 30.59, lon: 114.31 },
     { name: "Changsha", lat: 28.23, lon: 112.94 },
     { name: "Guangzhou", lat: 23.13, lon: 113.26 },
-    { name: "Nanning", lat: 22.82, lon: 108.37 },
     { name: "Haikou", lat: 20.04, lon: 110.2 },
     { name: "Chongqing", lat: 29.56, lon: 106.55 },
     { name: "Chengdu", lat: 30.57, lon: 104.07 },
-    { name: "Guiyang", lat: 26.65, lon: 106.63 },
     { name: "Kunming", lat: 25.04, lon: 102.71 },
     { name: "Lhasa", lat: 29.65, lon: 91.11 },
     { name: "Xian", lat: 34.34, lon: 108.94 },
-    { name: "Lanzhou", lat: 36.06, lon: 103.83 },
     { name: "Urumqi", lat: 43.83, lon: 87.62 },
 ];
 
@@ -310,30 +307,12 @@ function consumeQwHourlyQuota(nowMs) {
     return true;
 }
 
-function stationCacheKey(endpoint, lat, lon) {
-    return `https://cache.internal/weatherkit/aqi-cal-station/v2/${encodeURIComponent(endpoint)}/${lat.toFixed(2)},${lon.toFixed(2)}`;
+function qwBundleCacheKey(endpoint) {
+    return `${QW_BUNDLE_CACHE_PREFIX}${encodeURIComponent(endpoint)}`;
 }
 
-async function fetchSingleQWeatherStation({ endpoint, headers, breakerKey, lat, lon, cache, waitUntil, now }) {
+async function fetchSingleQWeatherStationDirect({ endpoint, headers, breakerKey, lat, lon, now }) {
     const nowMs = now();
-    const key = stationCacheKey(endpoint, lat, lon);
-    const l1 = stationL1.get(key);
-    if (l1 && nowMs < l1.cachedAt + AQI_GRID_LIMITS.HARD_TTL_MS) return l1.aqi;
-    if (cache) {
-        try {
-            const cached = await matchCacheWithTimeout(cache, new Request(key, { method: "GET" }));
-            if (cached) {
-                const parsed = await readCachedJsonWithTimeout(cached);
-                const cachedAt = Number(cached.headers?.get?.("X-Cached-At") || parsed?.cachedAt);
-                const aqi = Number(parsed?.aqi);
-                if (Number.isFinite(aqi) && aqi >= 0 && Number.isFinite(cachedAt) && nowMs < cachedAt + AQI_GRID_LIMITS.HARD_TTL_MS) {
-                    boundedMapSet(stationL1, key, { aqi, cachedAt }, MAX_STATION_L1);
-                    return aqi;
-                }
-            }
-        } catch {}
-    }
-
     const breakerUntil = qwBreaker.get(breakerKey);
     if (breakerUntil && nowMs < breakerUntil) return undefined;
     if (!consumeQwHourlyQuota(nowMs)) return undefined;
@@ -358,28 +337,7 @@ async function fetchSingleQWeatherStation({ endpoint, headers, breakerKey, lat, 
         const cnIdx = indexes.find(item => item?.code === "cn-mee") ?? indexes[0];
         const aqi = Number(cnIdx?.aqi);
         if (!Number.isFinite(aqi) || aqi < 0) return undefined;
-        const clamped = Math.min(500, Math.max(0, aqi));
-        const cachedAt = now();
-        boundedMapSet(stationL1, key, { aqi: clamped, cachedAt }, MAX_STATION_L1);
-        if (cache) {
-            const writeTask = putCacheWithTimeout(
-                cache,
-                new Request(key, { method: "GET" }),
-                new Response(JSON.stringify({ aqi: clamped, cachedAt }), {
-                    headers: {
-                        "Content-Type": "application/json; charset=utf-8",
-                        "Cache-Control": `public, max-age=${AQI_GRID_LIMITS.HARD_TTL_MS / 1000}`,
-                        "X-Cached-At": String(cachedAt),
-                    },
-                }),
-            );
-            if (typeof waitUntil === "function") {
-                try { waitUntil(writeTask); } catch { await writeTask; }
-            } else {
-                await writeTask;
-            }
-        }
-        return clamped;
+        return Math.min(500, Math.max(0, aqi));
     } catch (error) {
         console.warn("aqiGrid qweather station error:", sanitizeErrorMessage(error));
         return undefined;
@@ -390,27 +348,77 @@ async function fetchQWeatherCalibrationPoints({ qweatherHost, qweatherToken, cac
     const anchors = [];
     if (qweatherToken) {
         const endpoint = `https://${sanitizeQWeatherHost(qweatherHost)}`;
-        const headers = qweatherAuthHeaders(qweatherToken);
-        const breakerKey = `${endpoint}#${tokenShortHash(qweatherToken)}`;
-        const queue = [...QWEATHER_CALIBRATION_STATIONS];
-        const workers = Array.from({ length: Math.min(AQI_GRID_LIMITS.QWEATHER_CONCURRENCY, queue.length) }, async () => {
-            while (queue.length > 0) {
-                const st = queue.shift();
-                if (!st) break;
-                const aqi = await fetchSingleQWeatherStation({
-                    endpoint,
-                    headers,
-                    breakerKey,
-                    lat: st.lat,
-                    lon: st.lon,
-                    cache,
-                    waitUntil,
-                    now,
-                });
-                if (aqi !== undefined) anchors.push({ lat: st.lat, lon: st.lon, aqi });
+        const bundleKey = qwBundleCacheKey(endpoint);
+        const nowMs = now();
+        let bundledPts = null;
+
+        // 1. 先查聚合 Bundle L1（0 子请求）
+        const l1 = stationL1.get(bundleKey);
+        if (l1 && nowMs < l1.cachedAt + AQI_GRID_LIMITS.HARD_TTL_MS && Array.isArray(l1.points)) {
+            bundledPts = l1.points;
+        }
+        // 2. 再查聚合 Bundle L2（仅 1 次 cache.match，替代 22 次逐站 match！）
+        if (!bundledPts && cache) {
+            try {
+                const cached = await matchCacheWithTimeout(cache, new Request(bundleKey, { method: "GET" }));
+                if (cached) {
+                    const parsed = await readCachedJsonWithTimeout(cached);
+                    const cachedAt = Number(cached.headers?.get?.("X-Cached-At") || parsed?.cachedAt);
+                    if (Array.isArray(parsed?.points) && parsed.points.length > 0 && Number.isFinite(cachedAt) && nowMs < cachedAt + AQI_GRID_LIMITS.HARD_TTL_MS) {
+                        boundedMapSet(stationL1, bundleKey, { points: parsed.points, cachedAt }, MAX_STATION_L1);
+                        bundledPts = parsed.points;
+                    }
+                }
+            } catch {}
+        }
+
+        if (bundledPts) {
+            for (const p of bundledPts) anchors.push(p);
+        } else {
+            const headers = qweatherAuthHeaders(qweatherToken);
+            const breakerKey = `${endpoint}#${tokenShortHash(qweatherToken)}`;
+            const fetched = [];
+            const queue = [...QWEATHER_CALIBRATION_STATIONS];
+            const workers = Array.from({ length: Math.min(AQI_GRID_LIMITS.QWEATHER_CONCURRENCY, queue.length) }, async () => {
+                while (queue.length > 0) {
+                    const st = queue.shift();
+                    if (!st) break;
+                    const aqi = await fetchSingleQWeatherStationDirect({
+                        endpoint,
+                        headers,
+                        breakerKey,
+                        lat: st.lat,
+                        lon: st.lon,
+                        now,
+                    });
+                    if (aqi !== undefined) fetched.push({ lat: st.lat, lon: st.lon, aqi });
+                }
+            });
+            await Promise.all(workers);
+            for (const p of fetched) anchors.push(p);
+            if (fetched.length > 0) {
+                const cachedAt = now();
+                boundedMapSet(stationL1, bundleKey, { points: fetched, cachedAt }, MAX_STATION_L1);
+                if (cache) {
+                    const writeTask = putCacheWithTimeout(
+                        cache,
+                        new Request(bundleKey, { method: "GET" }),
+                        new Response(JSON.stringify({ points: fetched, cachedAt }), {
+                            headers: {
+                                "Content-Type": "application/json; charset=utf-8",
+                                "Cache-Control": `public, max-age=${AQI_GRID_LIMITS.HARD_TTL_MS / 1000}`,
+                                "X-Cached-At": String(cachedAt),
+                            },
+                        }),
+                    );
+                    if (typeof waitUntil === "function") {
+                        try { waitUntil(writeTask); } catch { await writeTask; }
+                    } else {
+                        await writeTask;
+                    }
+                }
             }
-        });
-        await Promise.all(workers);
+        }
     }
     const userPins = [];
     if (Array.isArray(extraPoints)) {
@@ -579,6 +587,11 @@ export function suppressStationOutliers(stations) {
                 out.push({ lat: st.lat, lon: st.lon, aqi: med * 0.65 });
                 continue;
             }
+            // 抑制 WAQI 混入的偏低未校准民间传感器（如黄/橙雾霾带内部单点报 20 形成绿麻点）
+            if (med > 65 && st.aqi < med - 45) {
+                out.push({ lat: st.lat, lon: st.lon, aqi: Math.max(st.aqi, med * 0.58) });
+                continue;
+            }
         }
         out.push(st);
     }
@@ -739,8 +752,8 @@ export function interpolateStationsToFineGrid(stations) {
 
     // 2. 三尺度各向同性高斯平滑（复用单块 scratch 缓冲区，降低 GC 压力）
     const scratch = new Float32Array(totalCells);
-    const SIGMA_FINE = 20;
-    const SIGMA_MED = 65;
+    const SIGMA_FINE = 28;
+    const SIGMA_MED = 72;
     const SIGMA_COARSE = 220;
 
     const wFine = isotropicGaussianBlur(wBase, ROWS, COLS, SIGMA_FINE, scratch);
@@ -771,12 +784,12 @@ export function interpolateStationsToFineGrid(stations) {
                 : globalMean;
 
             const nMed = wMed[idx] * scaleMed;
-            const cMed = nMed > 0 ? nMed / (nMed + 0.12) : 0;
+            const cMed = nMed > 0 ? nMed / (nMed + 0.16) : 0;
             const valMedRaw = wMed[idx] > 1e-9 ? vMed[idx] / wMed[idx] : valCoarse;
             const valRegional = cMed * valMedRaw + (1 - cMed) * valCoarse;
 
             const nFine = wFine[idx] * scaleFine;
-            const cFine = nFine > 0 ? nFine / (nFine + 0.1) : 0;
+            const cFine = nFine > 0 ? nFine / (nFine + 0.22) : 0;
             const valFineRaw = wFine[idx] > 1e-9 ? vFine[idx] / wFine[idx] : valRegional;
             const merged = cFine * valFineRaw + (1 - cFine) * valRegional;
 

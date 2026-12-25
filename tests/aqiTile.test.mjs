@@ -661,7 +661,7 @@ test("decodeGrayscale16Png and border tile compositing preserve Apple HK/TW/JP/K
         assert.equal(unauthRes.status, 200);
         assert.equal(unauthRes.headers.get("X-AQI-Border-Composite"), "mainland-only");
         assert.equal(appleFetchCount, 0);
-        assert.equal(cache.putCalls.some(c => c.url.includes("/aqi-tile/v4a/")), false);
+        assert.equal(cache.putCalls.some(c => c.url.includes("/aqi-tile/v4b/")), false);
 
         // Authenticated client -> composites Apple tile & caches
         const authRes = await handleAirQualityTileRequest(
@@ -671,7 +671,7 @@ test("decodeGrayscale16Png and border tile compositing preserve Apple HK/TW/JP/K
         assert.equal(authRes.status, 200);
         assert.equal(authRes.headers.get("X-AQI-Border-Composite"), "apple");
         assert.equal(appleFetchCount, 1);
-        assert.equal(cache.putCalls.some(c => c.url.includes("/aqi-tile/v4a/")), true);
+        assert.equal(cache.putCalls.some(c => c.url.includes("/aqi-tile/v4b/")), true);
     } finally {
         globalThis.fetch = origFetch;
     }
