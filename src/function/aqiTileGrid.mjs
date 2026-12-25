@@ -1576,9 +1576,10 @@ export async function getGlobalChinaAqiGrid({
                 timeoutMs: background ? AQI_GRID_LIMITS.CNEMC_BG_TIMEOUT_MS : AQI_GRID_LIMITS.CNEMC_TIMEOUT_MS,
                 tripBreakerOnTimeout: background,
             });
-        // 若后台 10s 探针仍失败或接口报 HTTP 错误，写入 2h 节点级 L2 熔断，后续 2h 零 CNEMC 阻塞
+        // 若后台 6s 探针仍失败或接口报 HTTP 错误，写入 2h 节点级 L2 熔断，后续 2h 零 CNEMC 阻塞；
+        // 后台分支本身已在 waitUntil 内，必须直接 await 落盘，防止外层 waitUntil 提前结束取消内嵌写入。
         if (!cnemcBlocked && cnemcStations.length < 400 && (background || (cnemcBreakerUntil && now() < cnemcBreakerUntil))) {
-            await markCnemcBlockedOnColo(cache, now(), waitUntil);
+            await markCnemcBlockedOnColo(cache, now(), background ? undefined : waitUntil);
         }
 
         // 仅当同行已写入高精 CNEMC 时才短路，避免降级 waqi+qw 拦截 CNEMC 升格
@@ -1667,7 +1668,7 @@ export async function getGlobalChinaAqiGrid({
         }
         const entry = { values, cachedAt: now(), source, stationCount };
         gridL1 = entry;
-        await writeGlobalGridToL2(cache, entry, waitUntil);
+        await writeGlobalGridToL2(cache, entry, background ? undefined : waitUntil);
 
         // 前台 CNEMC 仅因 2.8s 快返上限未完成且节点尚未熔断时，抢占 90s 单飞行锁后最多派发 1 次后台 10s 探测（成功升格 CNEMC，失败写 2h 熔断）
         if (!background && !cnemcBlocked && source !== "cnemc" && (!cnemcBreakerUntil || now() >= cnemcBreakerUntil) && typeof waitUntil === "function") {
