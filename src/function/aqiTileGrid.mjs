@@ -48,14 +48,14 @@ export const AQI_GRID_LIMITS = {
     BREAKER_TTL_MS: 10 * 60 * 1000,
     HOURLY_QW_SOFT_LIMIT: 180,
     ASSIMILATION_SIGMA_KM: 190,
-    PIN_NUDGE_SIGMA_KM: 45,
-    STATION_MAX_AGE_MS: 48 * 3600 * 1000,
+    PIN_NUDGE_SIGMA_KM: 42,
+    STATION_MAX_AGE_MS: 6 * 3600 * 1000,
 };
 
 const WAQI_MAP_BOUNDS_ENDPOINT = "https://api.waqi.info/v2/map/bounds/";
 const OPEN_METEO_ENDPOINT = "https://air-quality-api.open-meteo.com/v1/air-quality";
-const GLOBAL_GRID_CACHE_KEY = "https://cache.internal/weatherkit/aqi-grid/v4/cn-0p125-2";
-const QW_BUNDLE_CACHE_PREFIX = "https://cache.internal/weatherkit/aqi-cal-bundle/v4/";
+const GLOBAL_GRID_CACHE_KEY = "https://cache.internal/weatherkit/aqi-grid/v4/cn-0p125-3";
+const QW_BUNDLE_CACHE_PREFIX = "https://cache.internal/weatherkit/aqi-cal-bundle/v4c/";
 
 // 10 个按站点密度均衡切分的微重叠区块（按 uid 去重），避开 WAQI 单框返回上限，东部/中部地级市与区县站完整保留
 const WAQI_CHINA_REGIONS = [
@@ -71,11 +71,12 @@ const WAQI_CHINA_REGIONS = [
     "40.5,121.0,55.0,136.5", // 辽宁 + 吉林 + 黑龙江
 ];
 
-// 22 个覆盖全国主要城市群与省会盆地的和风 CN-MEE 官方校准站（单次聚合 Bundle 缓存，冷启动全链路子请求 ≤ 39 < CF 50 上限，绝不丢乌鲁木齐/拉萨）
+// 27 个覆盖全国主要城市群与西北/新疆多盆地的和风 CN-MEE 官方校准站（单次聚合 Bundle 缓存，冷启动全链路子请求 ≤ 45 < CF 50 上限）
 export const QWEATHER_CALIBRATION_STATIONS = [
     { name: "Beijing", lat: 39.9, lon: 116.4 },
     { name: "Shijiazhuang", lat: 38.04, lon: 114.51 },
     { name: "Taiyuan", lat: 37.87, lon: 112.55 },
+    { name: "Hohhot", lat: 40.84, lon: 111.75 },
     { name: "Shenyang", lat: 41.8, lon: 123.43 },
     { name: "Harbin", lat: 45.8, lon: 126.53 },
     { name: "Shanghai", lat: 31.23, lon: 121.47 },
@@ -94,7 +95,11 @@ export const QWEATHER_CALIBRATION_STATIONS = [
     { name: "Kunming", lat: 25.04, lon: 102.71 },
     { name: "Lhasa", lat: 29.65, lon: 91.11 },
     { name: "Xian", lat: 34.34, lon: 108.94 },
+    { name: "Lanzhou", lat: 36.06, lon: 103.83 },
     { name: "Urumqi", lat: 43.83, lon: 87.62 },
+    { name: "Bole", lat: 44.9, lon: 82.07 },
+    { name: "Yining", lat: 43.91, lon: 81.33 },
+    { name: "Kashgar", lat: 39.47, lon: 75.99 },
 ];
 
 // 中国 HJ 633-2012 空气质量分指数（IAQI）标准分段断点（浓度单位 µg/m³）
@@ -453,7 +458,8 @@ export async function fetchWaqiChinaStations({ waqiToken, now = Date.now }) {
 
     await Promise.all(
         WAQI_CHINA_REGIONS.map(async bounds => {
-            const url = `${WAQI_MAP_BOUNDS_ENDPOINT}?latlng=${bounds}&networks=all&token=${encodeURIComponent(token)}`;
+            // 仅拉取官方国控站（networks=official），杜绝低温大雾下民间光学传感器 3~5 倍虚高漂移
+            const url = `${WAQI_MAP_BOUNDS_ENDPOINT}?latlng=${bounds}&networks=official&token=${encodeURIComponent(token)}`;
             try {
                 const res = await fetchWithTimeoutCompat({ url }, AQI_GRID_LIMITS.WAQI_TIMEOUT_MS);
                 const status = Number(res?.statusCode ?? res?.status);
@@ -495,7 +501,11 @@ export async function fetchWaqiChinaStations({ waqiToken, now = Date.now }) {
                     if (!isInHighResMainlandChina(lat, lon)) continue;
                     const rawTime = st.station?.time ?? st.time;
                     if (!sampleTime && typeof rawTime === "string") sampleTime = rawTime.slice(0, 32);
-                    const stTime = rawTime ? Date.parse(rawTime) : Number.NaN;
+                    // WAQI 偶尔返回无时区后缀的中国本地时间（如 "2026-12-25 13:00:00"），在 Workers(UTC) 环境下按 +08:00 归一化，避免误判 8h 过期
+                    const normTime = typeof rawTime === "string"
+                        ? (/[zZ]|[+-]\d{2}:?\d{2}$/.test(rawTime.trim()) ? rawTime.trim() : `${rawTime.trim().replace(" ", "T")}+08:00`)
+                        : "";
+                    const stTime = normTime ? Date.parse(normTime) : Number.NaN;
                     if (Number.isFinite(stTime) && Math.abs(nowMs - stTime) > AQI_GRID_LIMITS.STATION_MAX_AGE_MS) {
                         stale++;
                         continue;
@@ -546,9 +556,11 @@ export function suppressStationOutliers(stations) {
 
     const R_TIGHT_SQ = 85 * 85;
     const R_WIDE_SQ = 140 * 140;
+    const R_SPARSE_SQ = 420 * 420;
     const out = [];
     const tightVals = [];
     const wideVals = [];
+    const sparseVals = [];
     for (let i = 0; i < n; i++) {
         const st = stations[i];
         const kmPerDegLon = 111.32 * Math.cos((st.lat * Math.PI) / 180);
@@ -556,9 +568,10 @@ export function suppressStationOutliers(stations) {
         const bc = Math.min(B_COLS - 1, Math.max(0, Math.floor((st.lon - LON_MIN) / B_STEP)));
         tightVals.length = 0;
         wideVals.length = 0;
-        for (let nbr = Math.max(0, br - 1); nbr <= Math.min(B_ROWS - 1, br + 1); nbr++) {
+        sparseVals.length = 0;
+        for (let nbr = Math.max(0, br - 3); nbr <= Math.min(B_ROWS - 1, br + 3); nbr++) {
             const bRow = nbr * B_COLS;
-            for (let nbc = Math.max(0, bc - 1); nbc <= Math.min(B_COLS - 1, bc + 1); nbc++) {
+            for (let nbc = Math.max(0, bc - 3); nbc <= Math.min(B_COLS - 1, bc + 3); nbc++) {
                 const list = buckets[bRow + nbc];
                 for (let k = 0; k < list.length; k++) {
                     const j = list[k];
@@ -566,19 +579,24 @@ export function suppressStationOutliers(stations) {
                     const dy = (st.lat - stations[j].lat) * 110.574;
                     const dx = (st.lon - stations[j].lon) * kmPerDegLon;
                     const d2 = dx * dx + dy * dy;
-                    if (d2 <= R_WIDE_SQ) {
-                        wideVals.push(stations[j].aqi);
-                        if (d2 <= R_TIGHT_SQ) tightVals.push(stations[j].aqi);
+                    if (d2 <= R_SPARSE_SQ) {
+                        sparseVals.push(stations[j].aqi);
+                        if (d2 <= R_WIDE_SQ) {
+                            wideVals.push(stations[j].aqi);
+                            if (d2 <= R_TIGHT_SQ) tightVals.push(stations[j].aqi);
+                        }
                     }
                 }
             }
         }
-        const nbrVals = tightVals.length >= 4 ? tightVals : wideVals;
-        if (nbrVals.length >= 4) {
+        const isSparse = tightVals.length < 4 && wideVals.length < 4;
+        const nbrVals = tightVals.length >= 4 ? tightVals : wideVals.length >= 4 ? wideVals : sparseVals;
+        const minNbrs = isSparse ? 2 : 4;
+        if (nbrVals.length >= minNbrs) {
             nbrVals.sort((a, b) => a - b);
             const med = nbrVals[nbrVals.length >> 1];
-            const highCap = med + Math.max(55, med * 0.65);
-            if (st.aqi > med + 115) continue; // 极端漂移坏点直接剔除
+            const highCap = med + Math.max(isSparse ? 65 : 55, med * (isSparse ? 0.7 : 0.65));
+            if (st.aqi > med + 115) continue; // 极端漂移坏点直接剔除（含西部稀疏区孤立坏站）
             if (st.aqi > highCap) {
                 out.push({ lat: st.lat, lon: st.lon, aqi: highCap });
                 continue;
@@ -587,8 +605,8 @@ export function suppressStationOutliers(stations) {
                 out.push({ lat: st.lat, lon: st.lon, aqi: med * 0.65 });
                 continue;
             }
-            // 抑制 WAQI 混入的偏低未校准民间传感器（如黄/橙雾霾带内部单点报 20 形成绿麻点）
-            if (med > 65 && st.aqi < med - 45) {
+            // 抑制 WAQI 混入的偏低未校准传感器（如黄/橙雾霾带内部单点报 20 形成绿麻点）
+            if (!isSparse && med > 65 && st.aqi < med - 45) {
                 out.push({ lat: st.lat, lon: st.lon, aqi: Math.max(st.aqi, med * 0.58) });
                 continue;
             }
@@ -919,7 +937,8 @@ function assimilateWithSmoothRatio(fineGrid, stations, strength = 0.85) {
     for (const st of stations) {
         const base = sampleGlobalAqiBicubic(fineGrid, st.lat, st.lon);
         if (!Number.isFinite(base)) continue;
-        const ratio = Math.min(2.2, Math.max(0.38, (st.aqi + 8) / (base + 8)));
+        // 放宽下界至 0.22，确保和风官方低值（如 53）可充分拉回 WAQI 异常高估（如 200+）
+        const ratio = Math.min(2.2, Math.max(0.22, (st.aqi + 8) / (base + 8)));
         ratios.push({ lat: st.lat, lon: st.lon, ratio });
     }
     if (ratios.length === 0) return fineGrid;
@@ -987,15 +1006,15 @@ function assimilateWithSmoothRatio(fineGrid, stations, strength = 0.85) {
 }
 
 /**
- * 用户实时定位/卡片实测点局部残差微调（σ = 45 km）：确保地图颜色与用户天气卡片气泡数字精准对齐，不破坏远处场形。
+ * 局部残差微调（默认 σ = 42 km，最大修正 ±220）：确保和风官方校准城与用户天气卡片气泡在地图上精准对齐，不破坏远处场形。
  * @param {Float32Array} fineGrid
- * @param {Array<{ lat: number, lon: number, aqi: number }>} userPins
+ * @param {Array<{ lat: number, lon: number, aqi: number }>} points
+ * @param {{ sigmaKm?: number, strength?: number, maxDelta?: number }} [opts]
  * @returns {Float32Array}
  */
-function nudgeUserPinSnapshots(fineGrid, userPins) {
-    if (!userPins || userPins.length === 0) return fineGrid;
+export function nudgeUserPinSnapshots(fineGrid, points, { sigmaKm = AQI_GRID_LIMITS.PIN_NUDGE_SIGMA_KM, strength = 0.92, maxDelta = 220 } = {}) {
+    if (!points || points.length === 0) return fineGrid;
     const { LAT_MIN, LON_MIN, STEP, ROWS, COLS } = AQI_GRID_SPEC;
-    const sigmaKm = AQI_GRID_LIMITS.PIN_NUDGE_SIGMA_KM;
     const twoSigma2 = 2 * sigmaKm * sigmaKm;
     const maxDistKm = sigmaKm * 3.2;
     const maxDistSq = maxDistKm * maxDistKm;
@@ -1003,10 +1022,10 @@ function nudgeUserPinSnapshots(fineGrid, userPins) {
     const out = new Float32Array(fineGrid);
 
     const deltas = [];
-    for (const pin of userPins) {
+    for (const pin of points) {
         const cur = sampleGlobalAqiBicubic(fineGrid, pin.lat, pin.lon);
         if (!Number.isFinite(cur)) continue;
-        const diff = Math.max(-65, Math.min(65, (pin.aqi - cur) * 0.85));
+        const diff = Math.max(-maxDelta, Math.min(maxDelta, (pin.aqi - cur) * strength));
         if (Math.abs(diff) < 1.5) continue;
         deltas.push({ lat: pin.lat, lon: pin.lon, diff });
     }
@@ -1036,6 +1055,29 @@ function nudgeUserPinSnapshots(fineGrid, userPins) {
         }
     }
     return out;
+}
+
+// 将和风官方站补充到 WAQI 空白区（55 km 内无 WAQI 站的区域，如博乐、喀什、拉萨），避免跨山脉硬外推
+function mergeGapFillingAnchors(waqiStations, anchors) {
+    if (!anchors || anchors.length === 0) return waqiStations;
+    const merged = waqiStations.slice();
+    const R2 = 55 * 55;
+    for (const anc of anchors) {
+        const kmPerDegLon = 111.32 * Math.cos((anc.lat * Math.PI) / 180);
+        let hasNearby = false;
+        for (let i = 0; i < waqiStations.length; i++) {
+            const st = waqiStations[i];
+            const dy = (st.lat - anc.lat) * 110.574;
+            if (Math.abs(dy) > 55) continue;
+            const dx = (st.lon - anc.lon) * kmPerDegLon;
+            if (dx * dx + dy * dy <= R2) {
+                hasNearby = true;
+                break;
+            }
+        }
+        if (!hasNearby) merged.push({ lat: anc.lat, lon: anc.lon, aqi: anc.aqi });
+    }
+    return merged;
 }
 
 function upsampleCoarseToFineGrid(coarseValues) {
@@ -1190,9 +1232,13 @@ export async function getGlobalChinaAqiGrid({
         let stationCount = 0;
 
         if (waqiStations.length >= 40) {
-            const baseFine = interpolateStationsToFineGrid(waqiStations);
-            const calibrated = qwStations.length > 0 ? assimilateWithSmoothRatio(baseFine, qwStations, 0.85) : baseFine;
-            values = userPins.length > 0 ? nudgeUserPinSnapshots(calibrated, userPins) : calibrated;
+            const filledStations = mergeGapFillingAnchors(waqiStations, qwStations);
+            const baseFine = interpolateStationsToFineGrid(filledStations);
+            const ratioCalibrated = qwStations.length > 0 ? assimilateWithSmoothRatio(baseFine, qwStations, 0.85) : baseFine;
+            const anchorAligned = qwStations.length > 0
+                ? nudgeUserPinSnapshots(ratioCalibrated, qwStations, { sigmaKm: 55, strength: 0.8, maxDelta: 180 })
+                : ratioCalibrated;
+            values = userPins.length > 0 ? nudgeUserPinSnapshots(anchorAligned, userPins) : anchorAligned;
             source = qwStations.length > 0 ? "waqi+qw" : "waqi";
             stationCount = waqiStations.length;
         } else {

@@ -661,7 +661,7 @@ test("decodeGrayscale16Png and border tile compositing preserve Apple HK/TW/JP/K
         assert.equal(unauthRes.status, 200);
         assert.equal(unauthRes.headers.get("X-AQI-Border-Composite"), "mainland-only");
         assert.equal(appleFetchCount, 0);
-        assert.equal(cache.putCalls.some(c => c.url.includes("/aqi-tile/v4b/")), false);
+        assert.equal(cache.putCalls.some(c => c.url.includes("/aqi-tile/v4c/")), false);
 
         // Authenticated client -> composites Apple tile & caches
         const authRes = await handleAirQualityTileRequest(
@@ -671,7 +671,61 @@ test("decodeGrayscale16Png and border tile compositing preserve Apple HK/TW/JP/K
         assert.equal(authRes.status, 200);
         assert.equal(authRes.headers.get("X-AQI-Border-Composite"), "apple");
         assert.equal(appleFetchCount, 1);
-        assert.equal(cache.putCalls.some(c => c.url.includes("/aqi-tile/v4b/")), true);
+        assert.equal(cache.putCalls.some(c => c.url.includes("/aqi-tile/v4c/")), true);
+    } finally {
+        globalThis.fetch = origFetch;
+    }
+});
+
+test("sparse Xinjiang outlier suppression + official QWeather gap-filling aligns Bole (53) despite distant Yining spike", async () => {
+    clearAqiGridCaches();
+    clearAqiTileL1Cache();
+    const origFetch = globalThis.fetch;
+    const cache = createMockCache();
+    const now = () => Date.parse("2026-12-25T07:30:00+08:00");
+    // Build normal China stations + sparse NW Xinjiang stations where ONE broken station near Yining reports US 350,
+    // Bole (44.90, 82.07) has NO fresh WAQI station (only a 12h stale one), while Karamay/Urumqi/Kuitun report clean air (~US 85 -> CN ~40)
+    const mockStations = buildMockWaqiStations(120).filter(s => !(s.lat > 41 && s.lon < 90));
+    mockStations.push(
+        { uid: 800001, lat: 43.91, lon: 81.33, aqi: "350", station: { name: "Yining-Spike", time: "2026-12-25 07:00:00" } },
+        { uid: 800002, lat: 45.58, lon: 84.89, aqi: "80", station: { name: "Karamay", time: "2026-12-25 07:00:00" } },
+        { uid: 800003, lat: 44.43, lon: 84.90, aqi: "85", station: { name: "Kuitun", time: "2026-12-25T07:00:00+08:00" } },
+        { uid: 800004, lat: 43.83, lon: 87.62, aqi: "95", station: { name: "Urumqi", time: "2026-12-25T07:00:00+08:00" } },
+        { uid: 800005, lat: 44.90, lon: 82.07, aqi: "290", station: { name: "Bole-Stale-12h", time: "2026-12-24T19:00:00+08:00" } },
+    );
+    let sawOfficialParam = false;
+    globalThis.fetch = async url => {
+        const href = String(url);
+        if (href.startsWith("https://api.waqi.info/v2/map/bounds/")) {
+            if (href.includes("networks=official")) sawOfficialParam = true;
+            return new Response(JSON.stringify({ status: "ok", data: mockStations }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ indexes: [{ code: "cn-mee", aqi: 53 }] }), { status: 200 });
+    };
+    try {
+        const grid = await getGlobalChinaAqiGrid({
+            waqiToken: "waqi-tok",
+            qweatherHost: "devapi.qweather.com",
+            qweatherToken: "qw-tok",
+            cache,
+            now,
+        });
+        assert.equal(sawOfficialParam, true, "must request WAQI networks=official");
+        assert.equal(grid.source, "waqi+qw", "fresh stations including naive +08:00 times must stay active");
+        const boleVal = sampleGlobalAqiBicubic(grid.values, 44.873, 82.09);
+        assert.ok(boleVal >= 35 && boleVal <= 70, `Bole must align near QWeather 53 (not 200+ spike), got ${boleVal.toFixed(1)}`);
+
+        // Verify live user-pin nudge overrides an already-cached tile when user taps a city card
+        const tileUrl = "https://w.example/api/v1/mapOverlay/airQuality?x=373&y=183&z=9&scale=1&country=CN&colorFormat=agr";
+        const env = { WAQI_TOKEN: "waqi-tok", QWEATHER_TOKEN: "qw-tok", QWEATHER_HOST: "devapi.qweather.com" };
+        const resBefore = await handleAirQualityTileRequest(createMockHonoContext(tileUrl, { env }), { cache, now, extraPoints: [] });
+        assert.equal(resBefore.status, 200);
+        const resAfterPin = await handleAirQualityTileRequest(
+            createMockHonoContext(tileUrl, { env }),
+            { cache, now, extraPoints: [{ lat: 44.873, lon: 82.09, aqi: 22 }] },
+        );
+        assert.equal(resAfterPin.status, 200);
+        assert.ok(Number(resAfterPin.headers.get("X-WeatherMap-Min-Value")) < 35, "live user pin must update cached tile locally");
     } finally {
         globalThis.fetch = origFetch;
     }

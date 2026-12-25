@@ -1,7 +1,7 @@
 import HonoWorkerAdapter from "../class/HonoWorkerAdapter.mjs";
 import { resolveCredentials } from "./credentials.mjs";
-import { crc32, decodeGrayscale16Png, rasterizeMainlandLandMask, renderAqiTilePng } from "./aqiTilePng.mjs";
-import { getGlobalChinaAqiGrid } from "./aqiTileGrid.mjs";
+import { crc32, decodeGrayscale16Png, rasterizeMainlandLandMask, renderAqiTilePng, tileBounds } from "./aqiTilePng.mjs";
+import { getGlobalChinaAqiGrid, nudgeUserPinSnapshots } from "./aqiTileGrid.mjs";
 import { getRegisteredAqiSnapshots, isWorkersRuntime, matchCacheWithTimeout, putCacheWithTimeout, readCachedArrayBufferWithTimeout } from "./runtimeGuards.mjs";
 import { sanitizeErrorMessage } from "./sanitizeLog.mjs";
 
@@ -50,7 +50,28 @@ function tileL1Set(key, entry) {
 }
 
 function tileCacheKey(z, x, y, size) {
-    return `https://cache.internal/weatherkit/aqi-tile/v4b/${z}/${x}/${y}?size=${size}&country=CN&colorFormat=agr`;
+    return `https://cache.internal/weatherkit/aqi-tile/v4c/${z}/${x}/${y}?size=${size}&country=CN&colorFormat=agr`;
+}
+
+function collectNearbyPins(pins, z, x, y) {
+    if (!Array.isArray(pins) || pins.length === 0) return { nearby: [], sig: "" };
+    const { west, east, south, north } = tileBounds(z, x, y);
+    const padLat = 1.4;
+    const padLon = 1.8;
+    const nearby = [];
+    for (let i = 0; i < pins.length; i++) {
+        const p = pins[i];
+        if (!p || !Number.isFinite(p.lat) || !Number.isFinite(p.lon) || !Number.isFinite(p.aqi)) continue;
+        if (p.lat >= south - padLat && p.lat <= north + padLat && p.lon >= west - padLon && p.lon <= east + padLon) {
+            nearby.push(p);
+        }
+    }
+    if (nearby.length === 0) return { nearby, sig: "" };
+    const sig = nearby
+        .map(p => `${p.lat.toFixed(1)},${p.lon.toFixed(1)}:${Math.round(p.aqi)}`)
+        .sort()
+        .join("|");
+    return { nearby, sig };
 }
 
 function buildEtag(z, x, y, png) {
@@ -269,10 +290,13 @@ export async function handleAirQualityTileRequest(c, { cache = globalThis.caches
 
     const cacheKey = tileCacheKey(params.z, params.x, params.y, params.size);
     const nowMs = now();
+    const activeExtraPoints = Array.isArray(extraPoints) ? extraPoints : getRegisteredAqiSnapshots(nowMs);
+    const { nearby: nearbyPins, sig: pinSig } = collectNearbyPins(activeExtraPoints, params.z, params.x, params.y);
 
-    // 1. 先查 L1 内存瓦片缓存（命中后无需光栅化，CPU < 1ms）
+    // 1. 先查 L1 内存瓦片缓存（若附近有最新用户卡片 AQI 且与缓存签名不一致，则实时叠加微调以确保地图与卡片数字同步）
     const l1Hit = tileL1Get(cacheKey, nowMs);
-    if (l1Hit && nowMs < l1Hit.cachedAt + SOFT_TTL_MS) {
+    const l1PinMatch = !pinSig || l1Hit?.pinSig === pinSig;
+    if (l1Hit && l1PinMatch && nowMs < l1Hit.cachedAt + SOFT_TTL_MS) {
         return buildPngResponse(l1Hit, { nowMs, cacheStatus: "HIT-L1", ifNoneMatch, method });
     }
 
@@ -295,7 +319,7 @@ export async function handleAirQualityTileRequest(c, { cache = globalThis.caches
                 waitUntil,
                 cache,
                 now,
-                extraPoints: Array.isArray(extraPoints) ? extraPoints : getRegisteredAqiSnapshots(now()),
+                extraPoints: activeExtraPoints,
             }),
             isBorderTile && hasAppleAuth
                 ? fetchAppleOverlayPixels(url, reqHeaders, params.size)
@@ -303,12 +327,17 @@ export async function handleAirQualityTileRequest(c, { cache = globalThis.caches
         ]);
         if (!gridEntry) return null;
 
+        // 即使复用已有全局缓存网格，也实时叠加附近的用户卡片点微调（<0.5ms CPU，零上游子请求）
+        const effectiveGridValues = nearbyPins.length > 0
+            ? nudgeUserPinSnapshots(gridEntry.values, nearbyPins)
+            : gridEntry.values;
+
         const rendered = await renderAqiTilePng({
             z: params.z,
             x: params.x,
             y: params.y,
             size: params.size,
-            gridValues: gridEntry.values,
+            gridValues: effectiveGridValues,
             landMask,
             applePixels,
         });
@@ -322,6 +351,7 @@ export async function handleAirQualityTileRequest(c, { cache = globalThis.caches
             source: gridEntry.source,
             stationCount: gridEntry.stationCount || 0,
             borderComposite,
+            pinSig,
             cachedAt: now(),
         };
         // 跨境瓦片仅在带 Apple 鉴权（真实客户端）时写共享缓存，防止无鉴权探针把合成好的港澳台/邻国缓存覆写为纯大陆
@@ -354,21 +384,23 @@ export async function handleAirQualityTileRequest(c, { cache = globalThis.caches
     };
 
     // L1 过期但未超硬 TTL：SWR 立即返回旧瓦片并后台刷新
-    if (l1Hit && typeof waitUntil === "function") {
+    if (l1Hit && l1PinMatch && typeof waitUntil === "function") {
         waitUntil(generateWithSingleflight().catch(() => {}));
         return buildPngResponse(l1Hit, { nowMs, cacheStatus: "STALE-L1", ifNoneMatch, method });
     }
 
-    // 3. L2 Edge Cache 命中
-    const l2Hit = await readTileFromL2(cache, cacheKey, nowMs);
-    if (l2Hit) {
-        tileL1Set(cacheKey, l2Hit);
-        if (nowMs < l2Hit.cachedAt + SOFT_TTL_MS) {
-            return buildPngResponse(l2Hit, { nowMs, cacheStatus: "HIT-L2", ifNoneMatch, method });
-        }
-        if (typeof waitUntil === "function") {
-            waitUntil(generateWithSingleflight().catch(() => {}));
-            return buildPngResponse(l2Hit, { nowMs, cacheStatus: "STALE-L2", ifNoneMatch, method });
+    // 3. L2 Edge Cache 命中（若附近无新用户卡片点，直接返回 L2）
+    if (!pinSig) {
+        const l2Hit = await readTileFromL2(cache, cacheKey, nowMs);
+        if (l2Hit) {
+            tileL1Set(cacheKey, l2Hit);
+            if (nowMs < l2Hit.cachedAt + SOFT_TTL_MS) {
+                return buildPngResponse(l2Hit, { nowMs, cacheStatus: "HIT-L2", ifNoneMatch, method });
+            }
+            if (typeof waitUntil === "function") {
+                waitUntil(generateWithSingleflight().catch(() => {}));
+                return buildPngResponse(l2Hit, { nowMs, cacheStatus: "STALE-L2", ifNoneMatch, method });
+            }
         }
     }
 
