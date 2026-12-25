@@ -37,7 +37,7 @@ test("setENV memoization ignores persistent Caches and Configs keys but honors S
 
     // 仅 Caches/Configs 键存在：仍命中快速路径，零读取 database。
     globalThis.$persistentStore = {
-        read: key => (key === "@iRingo.WeatherKit.Caches" || key === "@iRingo.WeatherKit.Configs" ? JSON.stringify({ stale: true }) : null),
+        read: key => (key === "iRingo" ? JSON.stringify({ WeatherKit: { Caches: { stale: true }, Configs: { stale: true } } }) : null),
         write: () => true,
     };
     const second = setENV("iRingo", "WeatherKit", counted);
@@ -47,7 +47,7 @@ test("setENV memoization ignores persistent Caches and Configs keys but honors S
 
     // Settings 键存在：绕过快速路径，重新解析。
     globalThis.$persistentStore = {
-        read: key => (key === "@iRingo.WeatherKit.Settings" ? JSON.stringify({ LogLevel: "DEBUG" }) : null),
+        read: key => (key === "iRingo" ? JSON.stringify({ WeatherKit: { Settings: { LogLevel: "DEBUG" } } }) : null),
         write: () => true,
     };
     setENV("iRingo", "WeatherKit", counted);

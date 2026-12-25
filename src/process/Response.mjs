@@ -1396,17 +1396,23 @@ function sanitizeResponseMetadata(body, patch) {
         const effective = patch?.[key] ?? body?.[key];
         let itemChanged = sanitizeResponseObject(effective);
         if (key === "airQuality" && effective?.metadata && typeof effective.metadata === "object" && effective.metadata.temporarilyUnavailable !== true) {
-            if (effective.metadata.providerName === "和风天气") {
-                effective.metadata.providerName = PROJECT_ATTRIBUTION_NAME;
-                itemChanged = true;
-            }
-            if (effective.metadata.attributionUrl !== PROJECT_ATTRIBUTION_URL) {
-                effective.metadata.attributionUrl = PROJECT_ATTRIBUTION_URL;
-                itemChanged = true;
-            }
-            if ("attributionURL" in effective.metadata) {
-                if (effective.metadata.attributionURL !== undefined) itemChanged = true;
-                delete effective.metadata.attributionURL;
+            const isProjectOrCnThirdPartyAq =
+                Boolean(patch && "airQuality" in patch) ||
+                effective.metadata.providerName === "和风天气" ||
+                effective.metadata.providerName === PROJECT_ATTRIBUTION_NAME;
+            if (isProjectOrCnThirdPartyAq) {
+                if (effective.metadata.providerName === "和风天气") {
+                    effective.metadata.providerName = PROJECT_ATTRIBUTION_NAME;
+                    itemChanged = true;
+                }
+                if (effective.metadata.attributionUrl !== PROJECT_ATTRIBUTION_URL) {
+                    effective.metadata.attributionUrl = PROJECT_ATTRIBUTION_URL;
+                    itemChanged = true;
+                }
+                if ("attributionURL" in effective.metadata) {
+                    if (effective.metadata.attributionURL !== undefined) itemChanged = true;
+                    delete effective.metadata.attributionURL;
+                }
             }
         }
         if (itemChanged) {
@@ -1723,11 +1729,19 @@ export async function InjectAirQuality(airQuality, Settings, Caches, enviroments
     if (enviroments?.__injectBudget?.expired) return originalAirQuality;
 
     // Step4. 计算昨日对比是否需要重算；若未知则注入昨日对比结果（独立 800ms 超时，避免慢对比拖垮实时 AQI）
+    const indexInjected =
+        needInjectIndex &&
+        injectedIndex?.metadata &&
+        injectedIndex.metadata.temporarilyUnavailable !== true &&
+        Number.isFinite(injectedIndex.index) &&
+        injectedIndex.index >= 0 &&
+        Number.isFinite(injectedIndex.categoryIndex) &&
+        injectedIndex.categoryIndex > 0;
     const COMPARISON_TIMEOUT_MS = 800;
     const weatherKitComparison = airQuality?.previousDayComparison ?? AirQuality.Config.CompareCategoryIndexes.UNKNOWN;
-    const previousDayComparison = needInjectIndex && Settings?.AirQuality?.Comparison?.ReplaceWhenCurrentChange ? AirQuality.Config.CompareCategoryIndexes.UNKNOWN : weatherKitComparison;
+    const previousDayComparison = indexInjected && Settings?.AirQuality?.Comparison?.ReplaceWhenCurrentChange ? AirQuality.Config.CompareCategoryIndexes.UNKNOWN : weatherKitComparison;
     const needInjectComparison = previousDayComparison === AirQuality.Config.CompareCategoryIndexes.UNKNOWN;
-    const currentIndexProvider = needInjectIndex ? Settings?.AirQuality?.Current?.Index?.Provider : "WeatherKit";
+    const currentIndexProvider = indexInjected ? Settings?.AirQuality?.Current?.Index?.Provider : "WeatherKit";
     const runComparisonWithTimeout = () => {
         let timeoutId;
         const timeoutPromise = new Promise(resolve => {
@@ -1748,14 +1762,6 @@ export async function InjectAirQuality(airQuality, Settings, Caches, enviroments
     // 静默回落防线：污染物、指数、昨日对比均未实际注入成功（且无单位修复）时
     // 原样返回入参引用，调用方据引用相等判定未替换并走回落短 TTL/截断，
     // 不得用仅改 metadata 文案的新对象冒充注入成功。
-    const indexInjected =
-        needInjectIndex &&
-        injectedIndex?.metadata &&
-        injectedIndex.metadata.temporarilyUnavailable !== true &&
-        Number.isFinite(injectedIndex.index) &&
-        injectedIndex.index >= 0 &&
-        Number.isFinite(injectedIndex.categoryIndex) &&
-        injectedIndex.categoryIndex > 0;
     const comparisonInjected =
         needInjectComparison &&
         injectedComparison?.previousDayComparison !== undefined &&

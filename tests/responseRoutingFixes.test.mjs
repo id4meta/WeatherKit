@@ -122,6 +122,7 @@ test("P0-5 v2 injectors preserve Apple data on provider throw or temporarilyUnav
     t.mock.method(ColorfulClouds.prototype, "Daily", async () => ({ ...unavailable, days: [] }));
     t.mock.method(ColorfulClouds.prototype, "ForecastHourly", async () => ({ ...unavailable, hours: [] }));
     t.mock.method(ColorfulClouds.prototype, "Minutely", async () => ({ ...unavailable, minutes: [], summary: [] }));
+    globalThis.$argument.WeatherAlerts = { Provider: "QWeatherWeb" };
     t.mock.method(QWeather.prototype, "WeatherAlertWeb", async () => ({ metadata: { providerName: "和风天气", temporarilyUnavailable: true }, alerts: [] }));
 
     const input = { status: 200, headers: { "Content-Type": "application/vnd.apple.flatbuffer" }, bodyBytes: new Uint8Array([1, 2, 3]) };
@@ -304,7 +305,7 @@ test("P1-2 prewarm only fetches products the request actually injects", async t 
 test("P1-5 macOS gcc fallback does not rewrite stripped invalid CN", async () => {
     globalThis.$argument = { LogLevel: "OFF" };
     globalThis.$persistentStore = {
-        read: key => (key === "@iRingo.Location.Caches" ? { pep: { gcc: "CN" } } : null),
+        read: key => (key === "iRingo" ? JSON.stringify({ Location: { Caches: { pep: { gcc: "CN" } } } }) : null),
         write: () => true,
     };
     const macHeaders = { "User-Agent": "WeatherKit_Weather_macOS_Version_27.3" };
@@ -365,7 +366,7 @@ test("P1-4 setENV skips memoization when persistent Settings key exists", () => 
     setENV("iRingo", "WeatherKit", counted);
     assert.equal(reads, memoizedReads, "default environment must hit the memo fast path");
     globalThis.$persistentStore = {
-        read: key => (key === "@iRingo.WeatherKit.Settings" ? JSON.stringify({ LogLevel: "DEBUG" }) : null),
+        read: key => (key === "iRingo" ? JSON.stringify({ WeatherKit: { Settings: { LogLevel: "DEBUG" } } }) : null),
         write: () => true,
     };
     setENV("iRingo", "WeatherKit", counted);

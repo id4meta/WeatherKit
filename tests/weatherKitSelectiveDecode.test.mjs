@@ -6,7 +6,7 @@ globalThis.$environment = { "surge-version": "test" };
 globalThis.$persistentStore = { read: () => null, write: () => true };
 globalThis.$argument = { LogLevel: "OFF", Storage: "database" };
 
-const [{ default: WeatherKit2 }, { FlatBufferRootProcessor }, { WK2 }, { Response }, { Response: ResponseDev }, { Console }, { default: database }] = await Promise.all([
+const [{ default: WeatherKit2 }, { FlatBufferRootProcessor }, { WK2 }, { Response }, { Response: ResponseDev }, { Console }, { default: database }, { default: QWeather }, { default: ColorfulClouds }] = await Promise.all([
     import("../src/class/WeatherKit2.mjs"),
     import("@nsnanocat/flatbuffer-root"),
     import("@nsringo/weatherkit"),
@@ -14,6 +14,8 @@ const [{ default: WeatherKit2 }, { FlatBufferRootProcessor }, { WK2 }, { Respons
     import("../src/process/Response.dev.mjs"),
     import("@nsnanocat/util"),
     import("../src/function/database.mjs"),
+    import("../src/class/QWeather.mjs"),
+    import("../src/class/ColorfulClouds.mjs"),
 ]);
 
 const supportedRootDataSets = Object.getOwnPropertyNames(WK2.Weather.prototype).filter(dataSet => !["constructor", "__init"].includes(dataSet));
@@ -290,7 +292,7 @@ test("response skips requested roots disabled by the user settings", async () =>
     assert.equal(requestCount, 0);
 });
 
-test("response does not expand a partial request to all configured roots", async () => {
+test("response does not expand a partial request to all configured roots", async t => {
     const originalArgument = globalThis.$argument;
     const originalDecode = WeatherKit2.decode;
     let decodedRootNames;
@@ -300,6 +302,7 @@ test("response does not expand a partial request to all configured roots", async
         Storage: "Argument",
         Weather: { Replace: [] },
     };
+    t.mock.method(QWeather.prototype, "CurrentAirQuality", async () => ({ metadata: { providerName: "和风天气", temporarilyUnavailable: true } }));
     WeatherKit2.decode = (byteBuffer, rootNames) => {
         decodedRootNames = rootNames;
         return originalDecode.call(WeatherKit2, byteBuffer, rootNames);
@@ -416,6 +419,7 @@ test("response preserves the user-supplied QWeather Alert API path", async () =>
             const expectedDetailsUrl = "https://weatherkit.apple.com/alertDetails/index.html?ids=31.23,121.47&lang=zh-CN&party=QWeather";
             const expectedEndTime = originalDecoded.weatherAlerts.alerts[0].expireTime;
             for (const handler of [Response, ResponseDev]) {
+                QWeather.clearWeatherAlertCache();
                 const request = {
                     headers: {},
                     url: "https://weatherkit.apple.com/api/v2/weather/zh-Hans-CN/31.23/121.47?timezone=Asia%2FShanghai&country=CN&dataSets=weatherAlerts",
@@ -475,6 +479,7 @@ test("response selects ColorfulClouds v2.6 alerts explicitly", async () => {
 
     try {
         for (const handler of [Response, ResponseDev]) {
+            ColorfulClouds.clearL1Cache();
             const originalBytes = createWeatherAlertRoot("国家预警信息发布中心");
             const response = await runResponseHandler(
                 handler,
@@ -527,6 +532,7 @@ test("response derives QWeather HTML alerts and the internal details URL from th
             const originalDecoded = WeatherKit2.decode(new ByteBuffer(originalBytes), ["weatherAlerts"]);
             const expectedEndTime = originalDecoded.weatherAlerts.alerts[0].expireTime;
             for (const handler of [Response, ResponseDev]) {
+                QWeather.clearAlertPageL1Cache();
                 const request = {
                     headers: {},
                     url: "https://weatherkit.apple.com/api/v2/weather/zh-Hans-CN/31.23/121.47?timezone=Asia%2FShanghai&country=CN&dataSets=weatherAlerts",

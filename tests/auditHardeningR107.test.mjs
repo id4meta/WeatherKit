@@ -164,7 +164,7 @@ test("setENV array platforms detect a single-platform persistent override", () =
     });
     globalThis.$argument = {};
     globalThis.$persistentStore = {
-        read: key => (key === "@iRingo.WeatherKit.Settings" ? JSON.stringify({ WeatherKit: { Settings: { LogLevel: "DEBUG" } } }) : null),
+        read: key => (key === "iRingo" ? JSON.stringify({ WeatherKit: { Settings: { LogLevel: "DEBUG" } } }) : null),
         write: () => true,
     };
     setENV("iRingo", ["WeatherKit", "Default"], counted);

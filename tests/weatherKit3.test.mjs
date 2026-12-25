@@ -36,6 +36,7 @@ beforeEach(() => {
         LogLevel: "OFF",
         Storage: "Argument",
         DataSets: ["airQuality", "currentWeather", "forecastNextHour", "weatherAlerts"],
+        WeatherAlerts: { Provider: "QWeatherWeb" },
         AirQuality: {
             Current: { Index: { Provider: "ColorfulCloudsUS", Replace: ["EPA_NowCast"] }, Pollutants: { Provider: "ColorfulClouds", Units: { Replace: [] } } },
             Comparison: { ReplaceWhenCurrentChange: true, Yesterday: { IndexProvider: "ColorfulCloudsUS" } },
@@ -388,6 +389,7 @@ test("WK3 skips a failed AQ slot but still merges alerts", async t => {
 });
 
 test("WK3 含未知枚举的注入产品在包级 codec 处整产品拒收", async t => {
+    globalThis.$argument.DataSets = ["forecastNextHour"];
     t.mock.method(ColorfulClouds.prototype, "Minutely", async () => ({
         ...structuredClone(nextHourReplacement),
         condition: [{ startTime: 2000000060, endTime: 2000000180, forecastToken: "NOT_A_TOKEN", beginCondition: "RAIN", endCondition: "RAIN", parameters: [] }],
