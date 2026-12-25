@@ -1676,6 +1676,7 @@ export async function getGlobalChinaAqiGrid({
     now = Date.now,
     extraPoints = [],
     skipInitialL2Read = false,
+    prewarmMode = false,
 } = {}) {
     const nowMs = now();
 
@@ -1859,8 +1860,9 @@ export async function getGlobalChinaAqiGrid({
         setGridL1(entry);
         await writeGlobalGridToL2(cache, entry, background ? undefined : waitUntil);
 
-        // 前台 CNEMC 仅因 2.2s 快返上限未完成且节点尚未熔断时，抢占 90s 单飞行锁后最多派发 1 次后台 6s 探测（成功升格 CNEMC，失败写 2h 熔断）
-        if (!background && !cnemcBlocked && source !== "cnemc" && (!cnemcBreakerUntil || now() >= cnemcBreakerUntil) && typeof waitUntil === "function") {
+        // 前台 CNEMC 仅因快返上限未完成且节点尚未熔断、且不存在在途 pendingCnemcTask 时，
+        // 抢占 90s 单飞行锁后最多派发 1 次后台 6s 探测（prewarmMode 本身已在后台，禁止二次嵌套探测）
+        if (!background && !prewarmMode && !pendingCnemcTask && !cnemcBlocked && source !== "cnemc" && (!cnemcBreakerUntil || now() >= cnemcBreakerUntil) && typeof waitUntil === "function") {
             const gotSlot = await claimCnemcBgProbeSlot(cache, now(), waitUntil);
             if (gotSlot) {
                 waitUntil(buildFreshGrid({ background: true }).catch(() => {}));

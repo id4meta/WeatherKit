@@ -35,6 +35,7 @@ async function deflateZlib(raw) {
     const cs = new CompressionStream("deflate");
     const writer = cs.writable.getWriter();
     const writePromise = writer.write(raw).then(() => writer.close());
+    writePromise.catch(() => {});
     const reader = cs.readable.getReader();
     const chunks = [];
     let total = 0;
@@ -54,21 +55,26 @@ async function deflateZlib(raw) {
     return out;
 }
 
-async function inflateZlib(compressed) {
+async function inflateZlib(compressed, maxBytes = 0) {
     if (typeof DecompressionStream !== "function") {
         return null;
     }
     const ds = new DecompressionStream("deflate");
     const writer = ds.writable.getWriter();
     const writePromise = writer.write(compressed).then(() => writer.close());
+    writePromise.catch(() => {});
     const reader = ds.readable.getReader();
     const chunks = [];
     let total = 0;
     while (true) {
         const { done, value } = await reader.read();
         if (done) break;
-        chunks.push(value);
         total += value.byteLength;
+        if (maxBytes > 0 && total > maxBytes) {
+            try { await reader.cancel(); } catch {}
+            return null;
+        }
+        chunks.push(value);
     }
     await writePromise;
     const out = new Uint8Array(total);
@@ -116,7 +122,18 @@ export async function decodeGrayscale16Png(pngBytes, expectedSize) {
             height = dv.getUint32(dataStart + 4, false);
             bitDepth = pngBytes[dataStart + 8];
             colorType = pngBytes[dataStart + 9];
-            if (width !== expectedSize || height !== expectedSize || bitDepth !== 16 || colorType !== 0) {
+            const compressionMethod = pngBytes[dataStart + 10];
+            const filterMethod = pngBytes[dataStart + 11];
+            const interlaceMethod = pngBytes[dataStart + 12];
+            if (
+                width !== expectedSize ||
+                height !== expectedSize ||
+                bitDepth !== 16 ||
+                colorType !== 0 ||
+                compressionMethod !== 0 ||
+                filterMethod !== 0 ||
+                interlaceMethod !== 0
+            ) {
                 return null;
             }
         } else if (c0 === 73 && c1 === 68 && c2 === 65 && c3 === 84) {
@@ -140,9 +157,14 @@ export async function decodeGrayscale16Png(pngBytes, expectedSize) {
         }
     }
 
-    const raw = await inflateZlib(compressed);
     const stride = width * 2;
     const expectedRaw = height * (stride + 1);
+    let raw;
+    try {
+        raw = await inflateZlib(compressed, expectedRaw + 65536);
+    } catch {
+        return null;
+    }
     if (!raw || raw.byteLength < expectedRaw) return null;
 
     const pixels = new Uint8Array(height * stride);

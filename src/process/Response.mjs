@@ -16,6 +16,7 @@ import setENV from "../function/setENV.mjs";
 import { resolveCredentials } from "../function/credentials.mjs";
 import { formatCoordBucket } from "../function/sanitizeLog.mjs";
 import { appendAlertSignature } from "../runtime/authMiddleware.mjs";
+import { isWorkersRuntime } from "../function/runtimeGuards.mjs";
 /***************** Processing *****************/
 // 改写响应体后移除旧正文长度、编码与缓存验证头：苹果 CN 原始响应不含
 // 逐分钟产品，其 Cache-Control/ETag 若原样透传，可能阻断客户端在逐分钟
@@ -411,7 +412,7 @@ export async function Response($request, $response) {
                                     const originalDataSetRefs = Object.fromEntries(dataSets.map(name => [name, body?.[name]]));
                                     const providerParameters = { ...parameters, weatherKitLanguage: body.weatherAlerts?.metadata?.language };
                                     let matchEnum;
-                                    if (Settings?.LogLevel === "DEBUG" || Settings?.LogLevel === "ALL") {
+                                    if (!isWorkersRuntime() && (Settings?.LogLevel === "DEBUG" || Settings?.LogLevel === "ALL")) {
                                         matchEnum = new (await import("../class/MatchEnum.mjs")).default(body, parameters.version, $request);
                                         await matchEnum.init();
                                     }
@@ -431,8 +432,8 @@ export async function Response($request, $response) {
                                         dataSets.map(dataSet => ({ dataSet, run: async () => {
                                             switch (dataSet) {
                                                 case "airQuality": {
-                                                    if (Settings?.LogLevel === "DEBUG" || Settings?.LogLevel === "ALL") {
-                                                        matchEnum.airQuality();
+                                                    if (matchEnum) {
+                                                        try { matchEnum.airQuality(); } catch {}
                                                     }
                                                     try {
                                                         const airQualityResult = await InjectAirQuality(body.airQuality, Settings, Caches, enviroments);
@@ -443,9 +444,11 @@ export async function Response($request, $response) {
                                                     break;
                                                 }
                                                 case "currentWeather": {
-                                                    if (Settings?.LogLevel === "DEBUG" || Settings?.LogLevel === "ALL") {
-                                                        matchEnum.weatherCondition();
-                                                        matchEnum.pressureTrend();
+                                                    if (matchEnum) {
+                                                        try {
+                                                            matchEnum.weatherCondition();
+                                                            matchEnum.pressureTrend();
+                                                        } catch {}
                                                     }
                                                     try {
                                                         const currentWeatherResult = await InjectCurrentWeather(body.currentWeather, Settings, enviroments);
@@ -475,9 +478,11 @@ export async function Response($request, $response) {
                                                 }
                                                 case "forecastNextHour": {
                                                     if (Console.logLevel === "DEBUG" || Console.logLevel === "ALL") Console.debug(`body.forecastNextHour: ${JSON.stringify(body?.forecastNextHour, null, 2)}`);
-                                                    if (Settings?.LogLevel === "DEBUG" || Settings?.LogLevel === "ALL") {
-                                                        matchEnum.conditionType();
-                                                        matchEnum.forecastToken();
+                                                    if (matchEnum) {
+                                                        try {
+                                                            matchEnum.conditionType();
+                                                            matchEnum.forecastToken();
+                                                        } catch {}
                                                     }
                                                     try {
                                                         const forecastNextHourResult = await InjectForecastNextHour(body.forecastNextHour, Settings, enviroments);
@@ -488,20 +493,22 @@ export async function Response($request, $response) {
                                                     break;
                                                 }
                                                 case "news": {
-                                                    if (Settings?.LogLevel === "DEBUG" || Settings?.LogLevel === "ALL") {
-                                                        matchEnum.placementType();
+                                                    if (matchEnum) {
+                                                        try { matchEnum.placementType(); } catch {}
                                                     }
                                                     if (Console.logLevel === "DEBUG" || Console.logLevel === "ALL") Console.debug(`body.news: ${JSON.stringify(body?.news, null, 2)}`);
                                                     break;
                                                 }
                                                 case "weatherAlerts": {
-                                                    if (Settings?.LogLevel === "DEBUG" || Settings?.LogLevel === "ALL") {
-                                                        matchEnum.severity();
-                                                        matchEnum.significanceType();
-                                                        matchEnum.urgency();
-                                                        matchEnum.certainty();
-                                                        matchEnum.importanceType();
-                                                        matchEnum.responseType();
+                                                    if (matchEnum) {
+                                                        try {
+                                                            matchEnum.severity();
+                                                            matchEnum.significanceType();
+                                                            matchEnum.urgency();
+                                                            matchEnum.certainty();
+                                                            matchEnum.importanceType();
+                                                            matchEnum.responseType();
+                                                        } catch {}
                                                     }
                                                     try {
                                                         const alertsCopy = Array.isArray(body.weatherAlerts?.alerts) && body.weatherAlerts.alerts.length > 0 ? cloneWeatherAlerts(body.weatherAlerts) : body.weatherAlerts;
@@ -575,7 +582,7 @@ export async function Response($request, $response) {
                                     const failed = new Set(failures.map(failure => failure.name));
                                     const providerParameters = { ...parameters, weatherKitLanguage: body.weatherAlerts?.metadata?.language };
                                     let matchEnum;
-                                    if (Settings?.LogLevel === "DEBUG" || Settings?.LogLevel === "ALL") {
+                                    if (!isWorkersRuntime() && (Settings?.LogLevel === "DEBUG" || Settings?.LogLevel === "ALL")) {
                                         matchEnum = new (await import("../class/MatchEnum.mjs")).default(body, parameters.version, $request);
                                         await matchEnum.init();
                                     }
@@ -633,8 +640,8 @@ export async function Response($request, $response) {
                                                     break;
                                                 }
                                                 case "airQuality": {
-                                                    if (Settings?.LogLevel === "DEBUG" || Settings?.LogLevel === "ALL") {
-                                                        matchEnum.airQuality();
+                                                    if (matchEnum) {
+                                                        try { matchEnum.airQuality(); } catch {}
                                                     }
                                                     try {
                                                         const airQualityResult = await InjectAirQuality(body.airQuality, Settings, Caches, enviroments);
@@ -649,21 +656,25 @@ export async function Response($request, $response) {
                                                 }
                                                 case "forecastNextHour": {
                                                     if (Console.logLevel === "DEBUG" || Console.logLevel === "ALL") Console.debug(`body.forecastNextHour: ${JSON.stringify(body?.forecastNextHour, null, 2)}`);
-                                                    if (Settings?.LogLevel === "DEBUG" || Settings?.LogLevel === "ALL") {
-                                                        matchEnum.conditionType();
-                                                        matchEnum.forecastToken();
+                                                    if (matchEnum) {
+                                                        try {
+                                                            matchEnum.conditionType();
+                                                            matchEnum.forecastToken();
+                                                        } catch {}
                                                     }
                                                     await replaceWeather("forecastNextHour", InjectForecastNextHour);
                                                     break;
                                                 }
                                                 case "weatherAlerts": {
-                                                    if (Settings?.LogLevel === "DEBUG" || Settings?.LogLevel === "ALL") {
-                                                        matchEnum.severity();
-                                                        matchEnum.significanceType();
-                                                        matchEnum.urgency();
-                                                        matchEnum.certainty();
-                                                        matchEnum.importanceType();
-                                                        matchEnum.responseType();
+                                                    if (matchEnum) {
+                                                        try {
+                                                            matchEnum.severity();
+                                                            matchEnum.significanceType();
+                                                            matchEnum.urgency();
+                                                            matchEnum.certainty();
+                                                            matchEnum.importanceType();
+                                                            matchEnum.responseType();
+                                                        } catch {}
                                                     }
                                                     await replaceWeather("weatherAlerts", InjectWeatherAlerts);
                                                     break;

@@ -390,7 +390,7 @@ test("response maps configured dataSets to FlatBuffer root names before decoding
 });
 
 test("response preserves the user-supplied QWeather Alert API path", async () => {
-    const expectedAttributionUrl = "https://developer.qweather.com/attribution.html";
+    const expectedAttributionUrl = "https://developer.apple.com/weatherkit/data-source-attribution/";
     const expectedOnsetTime = Math.trunc(new Date(qWeatherHighTemperatureAlert.onsetTime).getTime() / 1000);
     const originalArgument = globalThis.$argument;
     const originalHttpClient = globalThis.$httpClient;
@@ -433,7 +433,7 @@ test("response preserves the user-supplied QWeather Alert API path", async () =>
                 assert.equal(decoded.weatherAlerts.metadata.readTime, originalDecoded.weatherAlerts.metadata.readTime, providerName);
                 assert.equal(decoded.weatherAlerts.metadata.reportedTime, originalDecoded.weatherAlerts.metadata.reportedTime, providerName);
                 assert.equal(decoded.weatherAlerts.alerts[0].detailsUrl, originalDecoded.weatherAlerts.alerts[0].detailsUrl, providerName);
-                assert.equal(decoded.weatherAlerts.alerts[0].attributionUrl, originalDecoded.weatherAlerts.alerts[0].attributionUrl, providerName);
+                assert.equal(decoded.weatherAlerts.alerts[0].attributionUrl, expectedAttributionUrl, providerName);
                 assert.equal(decoded.weatherAlerts.alerts[0].areaId, qWeatherHighTemperatureAlert.areaId, providerName);
                 assert.equal(decoded.weatherAlerts.alerts[0].areaName, qWeatherHighTemperatureAlert.areaName, providerName);
                 assert.equal(decoded.weatherAlerts.alerts[0].description, "高温橙色预警", providerName);
@@ -490,7 +490,7 @@ test("response selects ColorfulClouds v2.6 alerts explicitly", async () => {
             const decoded = WeatherKit2.decode(new ByteBuffer(new Uint8Array(response.body)), ["weatherAlerts"]);
 
             assert.equal(sourceUrl.toString(), "https://api.caiyunapp.com/v2.6/colorful-token/121.47,31.23/realtime?lang=zh_CN&alert=true");
-            assert.equal(decoded.weatherAlerts.metadata.attributionUrl, "https://www.caiyunapp.com/h5");
+            assert.equal(decoded.weatherAlerts.metadata.attributionUrl, "https://developer.apple.com/weatherkit/data-source-attribution/");
             assert.equal(decoded.weatherAlerts.detailsUrl, "https://weatherkit.apple.com/alertDetails/index.html?ids=31.23,121.47&lang=zh-CN&party=ColorfulClouds");
             assert.equal(decoded.weatherAlerts.alerts[0].description, "高温橙色预警");
         }
@@ -502,7 +502,7 @@ test("response selects ColorfulClouds v2.6 alerts explicitly", async () => {
 
 test("response derives QWeather HTML alerts and the internal details URL from the FlatBuffer severe-weather URL", async () => {
     const expectedDetailsUrl = "https://weatherkit.apple.com/alertDetails/index.html?ids=jian'an-101180407&lang=zh-CN&party=qweather";
-    const expectedAttributionUrl = "https://www.qweather.com/severe-weather/jian'an-101180407.html?from=AppleWeatherService";
+    const expectedAttributionUrl = "https://developer.apple.com/weatherkit/data-source-attribution/";
     const expectedOnsetTime = Math.trunc(new Date("2026-08-02T17:48:00+08:00").getTime() / 1000);
     const originalArgument = globalThis.$argument;
     const originalHttpClient = globalThis.$httpClient;
@@ -543,7 +543,7 @@ test("response derives QWeather HTML alerts and the internal details URL from th
                 assert.equal(decoded.weatherAlerts.metadata.readTime, originalDecoded.weatherAlerts.metadata.readTime, providerName);
                 assert.equal(decoded.weatherAlerts.metadata.reportedTime, originalDecoded.weatherAlerts.metadata.reportedTime, providerName);
                 assert.equal(decoded.weatherAlerts.alerts[0].detailsUrl, originalDecoded.weatherAlerts.alerts[0].detailsUrl, providerName);
-                assert.equal(decoded.weatherAlerts.alerts[0].attributionUrl, originalDecoded.weatherAlerts.alerts[0].attributionUrl, providerName);
+                assert.equal(decoded.weatherAlerts.alerts[0].attributionUrl, expectedAttributionUrl, providerName);
                 assert.equal(decoded.weatherAlerts.alerts[0].areaId, "101180407", providerName);
                 assert.equal(decoded.weatherAlerts.alerts[0].areaName, "建邺", providerName);
                 assert.equal(decoded.weatherAlerts.alerts[0].description, "高温橙色预警", providerName);
@@ -597,7 +597,10 @@ test("response preserves the original WeatherAlert slot when WeatherKit is selec
             );
             const decoded = WeatherKit2.decode(new ByteBuffer(new Uint8Array(response.body)), ["weatherAlerts"]);
 
-            assert.deepEqual(decoded.weatherAlerts, originalDecoded.weatherAlerts);
+            const expectedSanitized = structuredClone(originalDecoded.weatherAlerts);
+            expectedSanitized.metadata.attributionUrl = "https://developer.apple.com/weatherkit/data-source-attribution/";
+            expectedSanitized.alerts[0].attributionUrl = "https://developer.apple.com/weatherkit/data-source-attribution/";
+            assert.deepEqual(decoded.weatherAlerts, expectedSanitized);
         }
     } finally {
         globalThis.$argument = originalArgument;

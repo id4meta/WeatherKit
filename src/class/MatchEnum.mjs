@@ -31,12 +31,22 @@ export default class MatchEnum {
         }
     }
 
+    #notify(title, subtitle, body) {
+        if (typeof $notification !== "undefined" && typeof $notification?.post === "function") {
+            $notification.post(title, subtitle, body);
+        } else {
+            Console.warn(`MatchEnum[${title}]`, body);
+        }
+    }
+
     async init() {
-        if (this.request.headers.Accept) this.request.headers.Accept = "application/json";
-        if (this.request.headers.accept) this.request.headers.accept = "application/json";
+        const headers = { ...(this.request?.headers ?? {}) };
+        if ("Accept" in headers) headers.Accept = "application/json";
+        if ("accept" in headers) headers.accept = "application/json";
+        const jsonRequest = { ...this.request, headers };
 
         try {
-            this.json = await fetch(this.request).then(res => JSON.parse(res?.body ?? "{}"));
+            this.json = await fetch(jsonRequest).then(res => JSON.parse(res?.body ?? "{}"));
         } catch (error) {
             Console.error("初始化过程中发生错误:", error);
         }
@@ -49,14 +59,14 @@ export default class MatchEnum {
         const protoValue = this.proto?.airQuality?.previousDayComparison;
         const protoEnumIndex = this.enumTypes.ComparisonTrend[protoValue];
         if (jsonValue !== protoValue) {
-            $notification.post("ComparisonTrend", "", `reportedTime: ${jsonTime}-${protoTime}\njson: ${jsonValue}\nproto: ${protoEnumIndex}-${protoValue}`);
+            this.#notify("ComparisonTrend", "", `reportedTime: ${jsonTime}-${protoTime}\njson: ${jsonValue}\nproto: ${protoEnumIndex}-${protoValue}`);
         }
         this.json?.airQuality?.pollutants?.forEach(pollutant => {
             const jsonValue = pollutant?.pollutantType;
             const protoEnumIndex = this.enumTypes.PollutantType[pollutant?.pollutantType];
             const protoValue = this.enumTypes.PollutantType[protoEnumIndex];
             if (jsonValue !== protoValue) {
-                $notification.post("PollutantType", "", `json: ${jsonValue}\nproto: ${protoEnumIndex}-${protoValue}`);
+                this.#notify("PollutantType", "", `json: ${jsonValue}\nproto: ${protoEnumIndex}-${protoValue}`);
             }
         });
         this.json?.airQuality?.pollutants?.forEach(pollutant => {
@@ -64,7 +74,7 @@ export default class MatchEnum {
             const protoEnumIndex = this.enumTypes.UnitType[pollutant?.units];
             const protoValue = this.enumTypes.UnitType[protoEnumIndex];
             if (jsonValue !== protoValue) {
-                $notification.post("UnitType", "", `json: ${jsonValue}\nproto: ${protoEnumIndex}-${protoValue}`);
+                this.#notify("UnitType", "", `json: ${jsonValue}\nproto: ${protoEnumIndex}-${protoValue}`);
             }
         });
     }
@@ -76,7 +86,7 @@ export default class MatchEnum {
         const protoValue = this.proto?.currentWeather?.conditionCode;
         const protoEnumIndex = this.enumTypes.WeatherCondition[protoValue];
         if (jsonValue !== protoValue) {
-            $notification.post("WeatherCondition", "", `reportedTime: ${jsonTime}-${protoTime}\njson: ${jsonValue}\nproto: ${protoEnumIndex}-${protoValue}`);
+            this.#notify("WeatherCondition", "", `reportedTime: ${jsonTime}-${protoTime}\njson: ${jsonValue}\nproto: ${protoEnumIndex}-${protoValue}`);
         }
     }
 
@@ -87,7 +97,7 @@ export default class MatchEnum {
         const protoValue = this.proto?.currentWeather?.pressureTrend;
         const protoEnumIndex = this.enumTypes.PressureTrend[protoValue];
         if (jsonValue !== protoValue) {
-            $notification.post("PressureTrend", "", `reportedTime: ${jsonTime}-${protoTime}\njson: ${jsonValue}\nproto: ${protoEnumIndex}-${protoValue}`);
+            this.#notify("PressureTrend", "", `reportedTime: ${jsonTime}-${protoTime}\njson: ${jsonValue}\nproto: ${protoEnumIndex}-${protoValue}`);
         }
     }
 
@@ -99,7 +109,7 @@ export default class MatchEnum {
             const protoValue = protoCondition?.beginCondition;
             const protoEnumIndex = this.enumTypes.ConditionType[protoValue];
             if (jsonValue !== protoValue) {
-                $notification.post("ConditionType", "", `startTime: ${jsonStartTime}\njson: ${jsonValue}\nproto: ${protoEnumIndex}-${protoValue}`);
+                this.#notify("ConditionType", "", `startTime: ${jsonStartTime}\njson: ${jsonValue}\nproto: ${protoEnumIndex}-${protoValue}`);
             }
         });
     }
@@ -112,7 +122,7 @@ export default class MatchEnum {
             const protoValue = protoCondition?.forecastToken;
             const protoEnumIndex = this.enumTypes.ForecastToken[protoValue];
             if (jsonValue !== protoValue) {
-                $notification.post("ForecastToken", "", `startTime: ${jsonStartTime}\njson: ${jsonValue}\nproto: ${protoEnumIndex}-${protoValue}`);
+                this.#notify("ForecastToken", "", `startTime: ${jsonStartTime}\njson: ${jsonValue}\nproto: ${protoEnumIndex}-${protoValue}`);
             }
         });
     }
@@ -123,7 +133,7 @@ export default class MatchEnum {
             const protoValue = this.proto?.weatherAlerts?.alerts?.[i]?.severity;
             const protoEnumIndex = this.enumTypes.Severity[protoValue];
             if (jsonValue !== protoValue) {
-                $notification.post("Severity", "", `json[${i}]: ${jsonValue}\nproto: ${protoEnumIndex}-${protoValue}`);
+                this.#notify("Severity", "", `json[${i}]: ${jsonValue}\nproto: ${protoEnumIndex}-${protoValue}`);
             }
         });
     }
@@ -134,7 +144,7 @@ export default class MatchEnum {
             const protoValue = this.proto?.weatherAlerts?.alerts?.[i]?.significance;
             const protoEnumIndex = this.enumTypes.SignificanceType[protoValue];
             if (jsonValue !== protoValue) {
-                $notification.post("SignificanceType", "", `json[${i}]: ${jsonValue}\nproto: ${protoEnumIndex}-${protoValue}`);
+                this.#notify("SignificanceType", "", `json[${i}]: ${jsonValue}\nproto: ${protoEnumIndex}-${protoValue}`);
             }
         });
     }
@@ -145,7 +155,7 @@ export default class MatchEnum {
             const protoValue = this.proto?.weatherAlerts?.alerts?.[i]?.urgency;
             const protoEnumIndex = this.enumTypes.Urgency[protoValue];
             if (jsonValue !== protoValue) {
-                $notification.post("Urgency", "", `json[${i}]: ${jsonValue}\nproto: ${protoEnumIndex}-${protoValue}`);
+                this.#notify("Urgency", "", `json[${i}]: ${jsonValue}\nproto: ${protoEnumIndex}-${protoValue}`);
             }
         });
     }
@@ -156,7 +166,7 @@ export default class MatchEnum {
             const protoValue = this.proto?.weatherAlerts?.alerts?.[i]?.certainty;
             const protoEnumIndex = this.enumTypes.Certainty[protoValue];
             if (jsonValue !== protoValue) {
-                $notification.post("Certainty", "", `json[${i}]: ${jsonValue}\nproto: ${protoEnumIndex}-${protoValue}`);
+                this.#notify("Certainty", "", `json[${i}]: ${jsonValue}\nproto: ${protoEnumIndex}-${protoValue}`);
             }
         });
     }
@@ -167,7 +177,7 @@ export default class MatchEnum {
             const protoValue = this.proto?.weatherAlerts?.alerts?.[i]?.importance;
             const protoEnumIndex = this.enumTypes.ImportanceType[protoValue];
             if (jsonValue !== protoValue) {
-                $notification.post("ImportanceType", "", `json[${i}]: ${jsonValue}\nproto: ${protoEnumIndex}-${protoValue}`);
+                this.#notify("ImportanceType", "", `json[${i}]: ${jsonValue}\nproto: ${protoEnumIndex}-${protoValue}`);
             }
         });
     }
@@ -179,7 +189,7 @@ export default class MatchEnum {
                 const protoValue = this.proto?.weatherAlerts?.alerts?.[i]?.responses?.[j];
                 const protoEnumIndex = this.enumTypes.ResponseType[protoValue];
                 if (jsonValue !== protoValue) {
-                    $notification.post("ResponseType", "", `json[${i}][${j}]: ${jsonValue}\nproto: ${protoEnumIndex}-${protoValue}`);
+                    this.#notify("ResponseType", "", `json[${i}][${j}]: ${jsonValue}\nproto: ${protoEnumIndex}-${protoValue}`);
                 }
             });
         });
@@ -205,7 +215,7 @@ export default class MatchEnum {
                 const protoEnumIndex = this.enumTypes.PlacementType[protoValue];
                 if (jsonValue !== protoValue) {
                     const headline = jsonHeadlines[0] ?? jsonArticleIds[0] ?? "";
-                    $notification.post("PlacementType", "", `article: ${headline}\njson[${i}]: ${jsonValue}\nproto[${protoIndex}]: ${protoEnumIndex}-${protoValue}`);
+                    this.#notify("PlacementType", "", `article: ${headline}\njson[${i}]: ${jsonValue}\nproto[${protoIndex}]: ${protoEnumIndex}-${protoValue}`);
                 }
             }
         });

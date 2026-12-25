@@ -16,6 +16,7 @@ import setENV from "../function/setENV.mjs";
 import { resolveCredentials } from "../function/credentials.mjs";
 import { formatCoordBucket } from "../function/sanitizeLog.mjs";
 import { appendAlertSignature } from "../runtime/authMiddleware.mjs";
+import { isWorkersRuntime } from "../function/runtimeGuards.mjs";
 /***************** Processing *****************/
 // 改写响应体后移除旧正文长度、编码与缓存验证头：苹果 CN 原始响应不含
 // 逐分钟产品，其 Cache-Control/ETag 若原样透传，可能阻断客户端在逐分钟
@@ -263,7 +264,7 @@ export async function Response($request, $response) {
                                     const enviroments = {
                                         colorfulClouds: prefetchedColorfulCloudsView($request, providerParameters, Settings),
                                         get qWeather() {
-                                            return (this._qWeather ??= new QWeather(providerParameters, credentials.qweatherToken, credentials.qweatherHost, $request?._waitUntil));
+                                            return (this._qWeather ??= prefetchedQWeatherView($request, providerParameters, Settings));
                                         },
                                         waqiParameters: parameters,
                                         country: parameters.country,
@@ -411,7 +412,7 @@ export async function Response($request, $response) {
                                     const originalDataSetRefs = Object.fromEntries(dataSets.map(name => [name, body?.[name]]));
                                     const providerParameters = { ...parameters, weatherKitLanguage: body.weatherAlerts?.metadata?.language };
                                     let matchEnum;
-                                    if (Settings?.LogLevel === "DEBUG" || Settings?.LogLevel === "ALL") {
+                                    if (!isWorkersRuntime() && (Settings?.LogLevel === "DEBUG" || Settings?.LogLevel === "ALL")) {
                                         matchEnum = new (await import("../class/MatchEnum.mjs")).default(body, parameters.version, $request);
                                         await matchEnum.init();
                                     }
@@ -419,7 +420,7 @@ export async function Response($request, $response) {
                                     const enviroments = {
                                         colorfulClouds: prefetchedColorfulCloudsView($request, providerParameters, Settings),
                                         get qWeather() {
-                                            return (this._qWeather ??= new QWeather(providerParameters, credentials.qweatherToken, credentials.qweatherHost, $request?._waitUntil));
+                                            return (this._qWeather ??= prefetchedQWeatherView($request, providerParameters, Settings));
                                         },
                                         waqiParameters: parameters,
                                         country: parameters.country,
@@ -431,8 +432,8 @@ export async function Response($request, $response) {
                                         dataSets.map(dataSet => ({ dataSet, run: async () => {
                                             switch (dataSet) {
                                                 case "airQuality": {
-                                                    if (Settings?.LogLevel === "DEBUG" || Settings?.LogLevel === "ALL") {
-                                                        matchEnum.airQuality();
+                                                    if (matchEnum) {
+                                                        try { matchEnum.airQuality(); } catch {}
                                                     }
                                                     try {
                                                         const airQualityResult = await InjectAirQuality(body.airQuality, Settings, Caches, enviroments);
@@ -443,9 +444,11 @@ export async function Response($request, $response) {
                                                     break;
                                                 }
                                                 case "currentWeather": {
-                                                    if (Settings?.LogLevel === "DEBUG" || Settings?.LogLevel === "ALL") {
-                                                        matchEnum.weatherCondition();
-                                                        matchEnum.pressureTrend();
+                                                    if (matchEnum) {
+                                                        try {
+                                                            matchEnum.weatherCondition();
+                                                            matchEnum.pressureTrend();
+                                                        } catch {}
                                                     }
                                                     try {
                                                         const currentWeatherResult = await InjectCurrentWeather(body.currentWeather, Settings, enviroments);
@@ -475,9 +478,11 @@ export async function Response($request, $response) {
                                                 }
                                                 case "forecastNextHour": {
                                                     if (Console.logLevel === "DEBUG" || Console.logLevel === "ALL") Console.debug(`body.forecastNextHour: ${JSON.stringify(body?.forecastNextHour, null, 2)}`);
-                                                    if (Settings?.LogLevel === "DEBUG" || Settings?.LogLevel === "ALL") {
-                                                        matchEnum.conditionType();
-                                                        matchEnum.forecastToken();
+                                                    if (matchEnum) {
+                                                        try {
+                                                            matchEnum.conditionType();
+                                                            matchEnum.forecastToken();
+                                                        } catch {}
                                                     }
                                                     try {
                                                         const forecastNextHourResult = await InjectForecastNextHour(body.forecastNextHour, Settings, enviroments);
@@ -488,20 +493,22 @@ export async function Response($request, $response) {
                                                     break;
                                                 }
                                                 case "news": {
-                                                    if (Settings?.LogLevel === "DEBUG" || Settings?.LogLevel === "ALL") {
-                                                        matchEnum.placementType();
+                                                    if (matchEnum) {
+                                                        try { matchEnum.placementType(); } catch {}
                                                     }
                                                     if (Console.logLevel === "DEBUG" || Console.logLevel === "ALL") Console.debug(`body.news: ${JSON.stringify(body?.news, null, 2)}`);
                                                     break;
                                                 }
                                                 case "weatherAlerts": {
-                                                    if (Settings?.LogLevel === "DEBUG" || Settings?.LogLevel === "ALL") {
-                                                        matchEnum.severity();
-                                                        matchEnum.significanceType();
-                                                        matchEnum.urgency();
-                                                        matchEnum.certainty();
-                                                        matchEnum.importanceType();
-                                                        matchEnum.responseType();
+                                                    if (matchEnum) {
+                                                        try {
+                                                            matchEnum.severity();
+                                                            matchEnum.significanceType();
+                                                            matchEnum.urgency();
+                                                            matchEnum.certainty();
+                                                            matchEnum.importanceType();
+                                                            matchEnum.responseType();
+                                                        } catch {}
                                                     }
                                                     try {
                                                         const alertsCopy = Array.isArray(body.weatherAlerts?.alerts) && body.weatherAlerts.alerts.length > 0 ? cloneWeatherAlerts(body.weatherAlerts) : body.weatherAlerts;
@@ -575,7 +582,7 @@ export async function Response($request, $response) {
                                     const failed = new Set(failures.map(failure => failure.name));
                                     const providerParameters = { ...parameters, weatherKitLanguage: body.weatherAlerts?.metadata?.language };
                                     let matchEnum;
-                                    if (Settings?.LogLevel === "DEBUG" || Settings?.LogLevel === "ALL") {
+                                    if (!isWorkersRuntime() && (Settings?.LogLevel === "DEBUG" || Settings?.LogLevel === "ALL")) {
                                         matchEnum = new (await import("../class/MatchEnum.mjs")).default(body, parameters.version, $request);
                                         await matchEnum.init();
                                     }
@@ -583,7 +590,7 @@ export async function Response($request, $response) {
                                     const enviroments = {
                                         colorfulClouds: prefetchedColorfulCloudsView($request, providerParameters, Settings),
                                         get qWeather() {
-                                            return (this._qWeather ??= new QWeather(providerParameters, credentials.qweatherToken, credentials.qweatherHost, $request?._waitUntil));
+                                            return (this._qWeather ??= prefetchedQWeatherView($request, providerParameters, Settings));
                                         },
                                         waqiParameters: parameters,
                                         country: parameters.country,
@@ -633,8 +640,8 @@ export async function Response($request, $response) {
                                                     break;
                                                 }
                                                 case "airQuality": {
-                                                    if (Settings?.LogLevel === "DEBUG" || Settings?.LogLevel === "ALL") {
-                                                        matchEnum.airQuality();
+                                                    if (matchEnum) {
+                                                        try { matchEnum.airQuality(); } catch {}
                                                     }
                                                     try {
                                                         const airQualityResult = await InjectAirQuality(body.airQuality, Settings, Caches, enviroments);
@@ -649,21 +656,25 @@ export async function Response($request, $response) {
                                                 }
                                                 case "forecastNextHour": {
                                                     if (Console.logLevel === "DEBUG" || Console.logLevel === "ALL") Console.debug(`body.forecastNextHour: ${JSON.stringify(body?.forecastNextHour, null, 2)}`);
-                                                    if (Settings?.LogLevel === "DEBUG" || Settings?.LogLevel === "ALL") {
-                                                        matchEnum.conditionType();
-                                                        matchEnum.forecastToken();
+                                                    if (matchEnum) {
+                                                        try {
+                                                            matchEnum.conditionType();
+                                                            matchEnum.forecastToken();
+                                                        } catch {}
                                                     }
                                                     await replaceWeather("forecastNextHour", InjectForecastNextHour);
                                                     break;
                                                 }
                                                 case "weatherAlerts": {
-                                                    if (Settings?.LogLevel === "DEBUG" || Settings?.LogLevel === "ALL") {
-                                                        matchEnum.severity();
-                                                        matchEnum.significanceType();
-                                                        matchEnum.urgency();
-                                                        matchEnum.certainty();
-                                                        matchEnum.importanceType();
-                                                        matchEnum.responseType();
+                                                    if (matchEnum) {
+                                                        try {
+                                                            matchEnum.severity();
+                                                            matchEnum.significanceType();
+                                                            matchEnum.urgency();
+                                                            matchEnum.certainty();
+                                                            matchEnum.importanceType();
+                                                            matchEnum.responseType();
+                                                        } catch {}
                                                     }
                                                     await replaceWeather("weatherAlerts", InjectWeatherAlerts);
                                                     break;
@@ -792,6 +803,16 @@ function prefetchedColorfulCloudsView($request, providerParameters, Settings) {
     }
     const credentials = resolveCredentials(Settings, $request?._runtimeEnv);
     return new ColorfulClouds(providerParameters, credentials.caiyunToken, $request?._waitUntil);
+}
+
+function prefetchedQWeatherView($request, providerParameters, Settings) {
+    const prefetched = $request?._prefetchedQWeather;
+    if (prefetched) {
+        if (providerParameters.weatherKitLanguage) prefetched.weatherKitLanguage = providerParameters.weatherKitLanguage;
+        return prefetched;
+    }
+    const credentials = resolveCredentials(Settings, $request?._runtimeEnv);
+    return new QWeather(providerParameters, credentials.qweatherToken, credentials.qweatherHost, $request?._waitUntil);
 }
 
 // weatherAlerts 两层浅拷贝替代 structuredClone：注入只改写顶层字段、
@@ -1274,6 +1295,8 @@ function logCurrentSyncDiag({ dataSets, country, parameters, enviroments, cwBefo
 
 
 const APPLE_ATTRIBUTION_URL = "https://developer.apple.com/weatherkit/data-source-attribution/";
+const PROJECT_ATTRIBUTION_NAME = "AeroMetric";
+const PROJECT_ATTRIBUTION_URL = "https://github.com/id4meta/WeatherKit";
 const THIRD_PARTY_ATTRIBUTION_PATTERN = /qweather\.com|caiyunapp\.com/i;
 const NO_RAIN_CONDITIONS = new Set(["CLEAR", "MOSTLY_CLEAR", "PARTLY_CLOUDY", "MOSTLY_CLOUDY", "CLOUDY", "OVERCAST", "HAZE", "FOGGY", "WINDY", "BREEZY", "SMOKY", "BLOWING_DUST", "DUST", "HOT", "FRIGID"]);
 const PRECIP_SUMMARY_CONDITIONS = new Set([
@@ -1371,7 +1394,22 @@ function sanitizeResponseMetadata(body, patch) {
     let changed = false;
     for (const key of new Set([...Object.keys(body), ...(patch ? Object.keys(patch) : [])])) {
         const effective = patch?.[key] ?? body?.[key];
-        if (sanitizeResponseObject(effective)) {
+        let itemChanged = sanitizeResponseObject(effective);
+        if (key === "airQuality" && effective?.metadata && typeof effective.metadata === "object" && effective.metadata.temporarilyUnavailable !== true) {
+            if (effective.metadata.providerName === "和风天气") {
+                effective.metadata.providerName = PROJECT_ATTRIBUTION_NAME;
+                itemChanged = true;
+            }
+            if (effective.metadata.attributionUrl !== PROJECT_ATTRIBUTION_URL) {
+                effective.metadata.attributionUrl = PROJECT_ATTRIBUTION_URL;
+                itemChanged = true;
+            }
+            if ("attributionURL" in effective.metadata) {
+                if (effective.metadata.attributionURL !== undefined) itemChanged = true;
+                delete effective.metadata.attributionURL;
+            }
+        }
+        if (itemChanged) {
             changed = true;
             if (patch && effective !== patch[key]) patch[key] = effective;
         }
@@ -1614,7 +1652,8 @@ export async function InjectAirQuality(airQuality, Settings, Caches, enviroments
     const indexPromise = canParallelIndex
         ? InjectIndex(airQuality, Settings, enviroments).then(value => ({ value }), error => ({ error }))
         : undefined;
-    // 昨日对比数据不依赖今日指数值：当需要对比时与今日污染物/指数并行预热并直接复用同一 Promise（省 150–450ms 且零重复调用）。
+    // 昨日对比数据不依赖今日指数值：优先直接复用 Hono +0ms 请求级预热 Promise（即便 Apple 原厂缺失 airQuality 亦零重复拉取），
+    // 未从 Hono 预热时再于 Step2 与今日污染物/指数并行发起（省 150–450ms 且零重复调用）。
     const weatherKitComparisonEarly = airQuality?.previousDayComparison ?? AirQuality.Config.CompareCategoryIndexes.UNKNOWN;
     const willLikelyNeedComparison =
         Boolean(airQuality?.metadata) &&
@@ -1664,6 +1703,7 @@ export async function InjectAirQuality(airQuality, Settings, Caches, enviroments
     // 海域/空 AQ 短路：原始苹果 airQuality 缺失且彩云未成功注入污染物时，
     // 直接原样返回，跳过 InjectIndex、InjectComparison 与对象拼接。
     if (!airQuality?.metadata && !needPollutants) {
+        Console.warn("InjectAirQuality", `fallback (missing upstream & no pollutants): provider=${Settings?.AirQuality?.Current?.Pollutants?.Provider ?? "none"} country=${enviroments?.country ?? "-"}`);
         return airQuality;
     }
 
@@ -1680,12 +1720,30 @@ export async function InjectAirQuality(airQuality, Settings, Caches, enviroments
         injectedIndex = await InjectIndex(injectedPollutants, Settings, enviroments);
     }
 
-    // Step4. 计算昨日对比是否需要重算；若未知则注入昨日对比结果
+    if (enviroments?.__injectBudget?.expired) return originalAirQuality;
+
+    // Step4. 计算昨日对比是否需要重算；若未知则注入昨日对比结果（独立 800ms 超时，避免慢对比拖垮实时 AQI）
+    const COMPARISON_TIMEOUT_MS = 800;
     const weatherKitComparison = airQuality?.previousDayComparison ?? AirQuality.Config.CompareCategoryIndexes.UNKNOWN;
     const previousDayComparison = needInjectIndex && Settings?.AirQuality?.Comparison?.ReplaceWhenCurrentChange ? AirQuality.Config.CompareCategoryIndexes.UNKNOWN : weatherKitComparison;
     const needInjectComparison = previousDayComparison === AirQuality.Config.CompareCategoryIndexes.UNKNOWN;
     const currentIndexProvider = needInjectIndex ? Settings?.AirQuality?.Current?.Index?.Provider : "WeatherKit";
-    const injectedComparison = needInjectComparison ? await InjectComparison(injectedIndex, currentIndexProvider, Settings, Caches, enviroments, prefetchedYesterday) : { ...injectedIndex, previousDayComparison: weatherKitComparison };
+    const runComparisonWithTimeout = () => {
+        let timeoutId;
+        const timeoutPromise = new Promise(resolve => {
+            timeoutId = setTimeout(() => {
+                Console.warn("InjectAirQuality", `InjectComparison timed out after ${COMPARISON_TIMEOUT_MS}ms, keeping Apple comparison`);
+                resolve({ ...injectedIndex, previousDayComparison: weatherKitComparison });
+            }, COMPARISON_TIMEOUT_MS);
+        });
+        const task = InjectComparison(injectedIndex, currentIndexProvider, Settings, Caches, enviroments, prefetchedYesterday).catch(error => {
+            Console.warn("InjectAirQuality", `InjectComparison failed, keeping Apple comparison: ${error?.name ?? "Error"}`);
+            return { ...injectedIndex, previousDayComparison: weatherKitComparison };
+        });
+        return Promise.race([task, timeoutPromise]).finally(() => clearTimeout(timeoutId));
+    };
+    const injectedComparison = needInjectComparison ? await runComparisonWithTimeout() : { ...injectedIndex, previousDayComparison: weatherKitComparison };
+    if (enviroments?.__injectBudget?.expired) return originalAirQuality;
 
     // 静默回落防线：污染物、指数、昨日对比均未实际注入成功（且无单位修复）时
     // 原样返回入参引用，调用方据引用相等判定未替换并走回落短 TTL/截断，
@@ -1703,7 +1761,10 @@ export async function InjectAirQuality(airQuality, Settings, Caches, enviroments
         injectedComparison?.previousDayComparison !== undefined &&
         injectedComparison.previousDayComparison !== AirQuality.Config.CompareCategoryIndexes.UNKNOWN &&
         injectedComparison.previousDayComparison !== weatherKitComparison;
-    if (!needPollutants && !indexInjected && !comparisonInjected && !unitsFixed) return originalAirQuality;
+    if (!needPollutants && !indexInjected && !comparisonInjected && !unitsFixed) {
+        Console.warn("InjectAirQuality", `fallback to Apple upstream: indexProvider=${indexProvider ?? "none"} country=${enviroments?.country ?? "-"}`);
+        return originalAirQuality;
+    }
 
     // Step5. 生成单行来源文案：只显示数据源名，不再换行堆叠
     const weatherKitMetadata = airQuality?.metadata;
@@ -1728,21 +1789,33 @@ export async function InjectAirQuality(airQuality, Settings, Caches, enviroments
         delete injectedIndexSpread.primaryPollutant;
         delete injectedIndexSpread.isSignificant;
     }
-    // 原厂空壳 metadata（temporarilyUnavailable=true）不沿用：优先有效注入 metadata，
-    // 避免空壳的 expireTime/标记残留；providerName/attributionUrl 随后统一覆盖。
-    const originalUnavailable = airQuality?.metadata?.temporarilyUnavailable === true;
+    // 原厂缺失或空壳 metadata（temporarilyUnavailable=true）不沿用：优先有效注入 metadata，
+    // 避免缺失经纬度或空壳的 expireTime/标记残留；providerName/attributionUrl 随后统一覆盖。
+    const originalMissingOrUnavailable = !airQuality?.metadata || airQuality.metadata.temporarilyUnavailable === true;
     const validInjectedMetadata =
         (injectedIndex?.metadata && injectedIndex.metadata.temporarilyUnavailable !== true ? injectedIndex.metadata : undefined)
         ?? (injectedPollutants?.metadata && injectedPollutants.metadata.temporarilyUnavailable !== true ? injectedPollutants.metadata : undefined);
-    const baseMetadata = originalUnavailable ? (validInjectedMetadata ?? airQuality.metadata) : (airQuality?.metadata ?? injectedPollutants?.metadata);
+    const injectedFreshness = validInjectedMetadata
+        ? {
+            expireTime: validInjectedMetadata.expireTime,
+            readTime: validInjectedMetadata.readTime,
+            reportedTime: validInjectedMetadata.reportedTime,
+            ...(airQuality?.metadata?.sourceType === undefined ? { sourceType: validInjectedMetadata.sourceType } : {}),
+            ...(airQuality?.metadata?.latitude === undefined ? { latitude: validInjectedMetadata.latitude } : {}),
+            ...(airQuality?.metadata?.longitude === undefined ? { longitude: validInjectedMetadata.longitude } : {}),
+        }
+        : undefined;
+    const baseMetadata = originalMissingOrUnavailable
+        ? (validInjectedMetadata ?? airQuality?.metadata ?? injectedPollutants?.metadata)
+        : (injectedFreshness ? mergeDefinedFields(airQuality.metadata, injectedFreshness) : airQuality.metadata);
     airQuality = {
         ...airQuality,
         ...injectedIndexSpread,
         metadata: {
             ...baseMetadata,
-            providerName,
-            // 不下发任何第三方图标或第三方官网归属链接：归属链接统一为苹果官方地址
-            attributionUrl: APPLE_ATTRIBUTION_URL,
+            providerName: PROJECT_ATTRIBUTION_NAME,
+            // 不下发任何第三方图标或第三方官网归属链接：归属名称与链接统一指向本项目 GitHub 仓库
+            attributionUrl: PROJECT_ATTRIBUTION_URL,
         },
         pollutants: AirQuality.ConvertPollutants({ ...airQuality, metadata: { ...baseMetadata, providerName } }, injectedPollutants, needInjectIndex, injectedIndex, Settings) ?? [],
         previousDayComparison: injectedComparison?.previousDayComparison ?? AirQuality.Config.CompareCategoryIndexes.UNKNOWN,

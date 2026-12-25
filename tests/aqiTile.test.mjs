@@ -1345,3 +1345,53 @@ test("V10.1 cold-start prewarm skips warm L2/L1 with zero fetches and Hono paral
     assert.ok(respSrc.includes("getPrefetchedYesterdayAirQuality") && respDevSrc.includes("getPrefetchedYesterdayAirQuality"), "Response & Response.dev must reuse Hono per-request yesterday AQ prefetch");
     assert.ok(qwSrc.includes("prefetchYesterdayAirQuality(") && qwSrc.includes("getPrefetchedYesterdayAirQuality()"));
 });
+
+test("Audit hardening: PNG IHDR interlace/zlib guards, prewarm GET+200 gate, MatchEnum Workers guard, and Response.dev sync", async () => {
+    // 1. Reject interlaced / invalid compression / invalid filter / corrupt zlib PNG safely without unhandledRejection
+    const size = 4;
+    const rawScanlines = new Uint8Array(size * (size * 2 + 1));
+    const validPng = await encodeGrayscale16Png(rawScanlines, size, size);
+    const decodedValid = await decodeRuntimeGrayscale16Png(validPng, size);
+    assert.ok(decodedValid instanceof Uint8Array && decodedValid.byteLength === size * size * 2);
+
+    // Mutate IHDR interlaceMethod (offset 8 sig + 8 chunk hdr + 12 = 28) to Adam7 (1)
+    const interlacedPng = validPng.slice();
+    interlacedPng[28] = 1;
+    assert.equal(await decodeRuntimeGrayscale16Png(interlacedPng, size), null, "interlaced Adam7 PNG must be rejected");
+
+    // Mutate IHDR compressionMethod (offset 26) and filterMethod (offset 27)
+    const badCompPng = validPng.slice();
+    badCompPng[26] = 1;
+    assert.equal(await decodeRuntimeGrayscale16Png(badCompPng, size), null, "non-zero compressionMethod must be rejected");
+
+    const badFilterPng = validPng.slice();
+    badFilterPng[27] = 1;
+    assert.equal(await decodeRuntimeGrayscale16Png(badFilterPng, size), null, "non-zero filterMethod must be rejected");
+
+    // Corrupt IDAT payload (after 8 sig + 25 IHDR chunk + 8 IDAT hdr = offset 41)
+    const corruptZlibPng = validPng.slice();
+    if (corruptZlibPng.length > 46) {
+        corruptZlibPng[41] ^= 0xff;
+        corruptZlibPng[42] ^= 0xff;
+    }
+    assert.equal(await decodeRuntimeGrayscale16Png(corruptZlibPng, size), null, "corrupt zlib stream must return null cleanly");
+
+    // 2. Source contracts for Hono prewarm gate, aqiTileGrid duplicate-probe guard, MatchEnum Workers guard, QWeather CN-MEE strict filter & Response.dev sync
+    const [honoSrc, handlerSrc, gridSrc, respSrc, respDevSrc, matchEnumSrc, qwSrc] = await Promise.all([
+        readFile(new URL("../src/Hono.js", import.meta.url), "utf8"),
+        readFile(new URL("../src/function/aqiTileHandler.mjs", import.meta.url), "utf8"),
+        readFile(new URL("../src/function/aqiTileGrid.mjs", import.meta.url), "utf8"),
+        readFile(new URL("../src/process/Response.mjs", import.meta.url), "utf8"),
+        readFile(new URL("../src/process/Response.dev.mjs", import.meta.url), "utf8"),
+        readFile(new URL("../src/class/MatchEnum.mjs", import.meta.url), "utf8"),
+        readFile(new URL("../src/class/QWeather.mjs", import.meta.url), "utf8"),
+    ]);
+    assert.ok(honoSrc.includes('$request.method === "GET" && ds.has("airQuality")'), "Hono must only prewarm AQI grid for GET requests");
+    assert.ok(honoSrc.includes("finalResponseStatus === 200") && honoSrc.includes("prewarmChinaAqiGridInBackground({ env: c.env })"), "Hono must gate prewarm on 200 status and avoid nested waitUntil");
+    assert.ok(handlerSrc.includes("prewarmMode: true") && handlerSrc.includes("waitUntil: undefined"), "prewarmChinaAqiGridInBackground must run in prewarmMode without nested waitUntil");
+    assert.ok(gridSrc.includes("!prewarmMode && !pendingCnemcTask"), "aqiTileGrid must not spawn duplicate background CNEMC probe when pendingCnemcTask is active or in prewarmMode");
+    assert.ok(respSrc.includes("!isWorkersRuntime() && (Settings?.LogLevel === \"DEBUG\" || Settings?.LogLevel === \"ALL\")"), "Response must disable MatchEnum in Workers runtime");
+    assert.equal(respDevSrc, respSrc, "Response.dev.mjs must stay byte-identical with Response.mjs");
+    assert.ok(!matchEnumSrc.includes("this.request.headers.Accept =") && matchEnumSrc.includes('typeof $notification !== "undefined"'), "MatchEnum must not mutate request headers or crash without $notification");
+    assert.ok(qwSrc.includes('item?.code === "cn-mee" || item?.code === "cn-mee-1h"') && !qwSrc.includes('?? indexes[0]'), "QWeather snapshot export must strictly require CN-MEE scale");
+});

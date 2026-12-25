@@ -70,6 +70,16 @@ const alertPageL1Set = (key, value, ttlMs) => {
 // 解析为副本，调用方改写不污染缓存。失败结果不写入任一层。
 const MAX_HISTORICAL_AIR_L1 = 64;
 const HISTORICAL_AIR_TTL_MS = 6 * 60 * 60 * 1000;
+const MAX_BREAKER_ENTRIES = 32;
+const setBoundedBreaker = (map, key, expiresAt) => {
+    if (map.has(key)) map.delete(key);
+    map.set(key, expiresAt);
+    while (map.size > MAX_BREAKER_ENTRIES) {
+        const oldest = map.keys().next().value;
+        if (oldest === undefined) break;
+        map.delete(oldest);
+    }
+};
 const HISTORICAL_AIR_BREAKER_TTL_MS = 10 * 60 * 1000;
 const historicalAirL1 = new Map();
 const historicalAirInflight = new Map();
@@ -216,7 +226,7 @@ export default class QWeather {
             try {
                 const body = JSON.parse(entry.text);
                 const indexes = Array.isArray(body?.indexes) ? body.indexes : [];
-                const cnIdx = indexes.find(item => item?.code === "cn-mee") ?? indexes[0];
+                const cnIdx = indexes.find(item => item?.code === "cn-mee" || item?.code === "cn-mee-1h");
                 const aqi = Number(cnIdx?.aqi);
                 if (Number.isFinite(aqi) && aqi >= 0 && aqi <= 500) {
                     points.push({ lat, lon, aqi });
@@ -1365,7 +1375,7 @@ export default class QWeather {
             const response = await QWeather.#FetchWithTimeout(request, 3500);
             const status = Number(response?.statusCode ?? response?.status);
             if (status === 429 || status === 403) {
-                airCurrentBreaker.set(this.breakerKey, Date.now() + AIR_CURRENT_BREAKER_TTL_MS);
+                setBoundedBreaker(airCurrentBreaker, this.breakerKey, Date.now() + AIR_CURRENT_BREAKER_TTL_MS);
                 Console.warn("AirQualityCurrent", `Upstream ${status}, circuit breaker open for 10 minutes`);
                 return undefined;
             }
@@ -1376,7 +1386,7 @@ export default class QWeather {
             const body = JSON.parse(response?.body ?? "{}");
             const bodyStatus = Number(body?.error?.status);
             if (bodyStatus === 429 || bodyStatus === 403) {
-                airCurrentBreaker.set(this.breakerKey, Date.now() + AIR_CURRENT_BREAKER_TTL_MS);
+                setBoundedBreaker(airCurrentBreaker, this.breakerKey, Date.now() + AIR_CURRENT_BREAKER_TTL_MS);
                 Console.warn("AirQualityCurrent", `Upstream ${bodyStatus}, circuit breaker open for 10 minutes`);
                 return undefined;
             }
@@ -1797,7 +1807,7 @@ export default class QWeather {
             const response = await QWeather.#FetchWithTimeout(request, 3500);
             const status = Number(response?.statusCode ?? response?.status);
             if (status === 403 || status === 429) {
-                historicalAirBreaker.set(this.breakerKey, Date.now() + HISTORICAL_AIR_BREAKER_TTL_MS);
+                setBoundedBreaker(historicalAirBreaker, this.breakerKey, Date.now() + HISTORICAL_AIR_BREAKER_TTL_MS);
                 Console.warn("HistoricalAir", `Upstream ${status}, circuit breaker open for 10 minutes`);
                 return undefined;
             }
@@ -1838,7 +1848,7 @@ export default class QWeather {
                 }
                 case "403":
                 case "429":
-                    historicalAirBreaker.set(this.breakerKey, Date.now() + HISTORICAL_AIR_BREAKER_TTL_MS);
+                    setBoundedBreaker(historicalAirBreaker, this.breakerKey, Date.now() + HISTORICAL_AIR_BREAKER_TTL_MS);
                     Console.warn("HistoricalAir", `Upstream code ${body.code}, circuit breaker open for 10 minutes`);
                     return undefined;
                 case "204":

@@ -588,10 +588,11 @@ export async function prewarmChinaAqiGridInBackground({ env, cache = globalThis.
         waqiToken: credentials.waqiToken,
         qweatherHost: credentials.qweatherHost,
         qweatherToken: credentials.qweatherToken,
-        waitUntil,
+        waitUntil: undefined,
         cache,
         now,
         skipInitialL2Read: !peeked,
+        prewarmMode: true,
     });
     return "rebuilt";
 }

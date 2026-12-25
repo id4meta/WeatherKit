@@ -182,6 +182,9 @@ test("P1-6 pollutant-only airQuality with failed index is marked temporarilyUnav
         if (aqCalls === 1) return { metadata: { providerName: "和风天气", temporarilyUnavailable: false }, pollutants };
         return { metadata: { providerName: "和风天气", temporarilyUnavailable: true } };
     });
+    t.mock.method(QWeather, "GetLocationsGrid", async () => ({}));
+    t.mock.method(QWeather, "GetLocationInfo", () => ({ id: "loc-1" }));
+    t.mock.method(QWeather.prototype, "YesterdayAirQuality", async () => ({ metadata: { providerName: "和风天气", temporarilyUnavailable: true } }));
     t.mock.method(ColorfulClouds.prototype, "YesterdayAirQuality", async () => ({ metadata: { providerName: "彩云天气", temporarilyUnavailable: true } }));
 
     const input = { status: 200, headers: { "Content-Type": "application/vnd.apple.flatbuffer" }, bodyBytes: new Uint8Array([1, 2, 3]) };

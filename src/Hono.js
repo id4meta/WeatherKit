@@ -199,7 +199,7 @@ const app = new Hono()
                                 (comparisonProvider === "QWeather" || (comparisonProvider === "Calculate" && (!pollutantsProviderName || pollutantsProviderName === "QWeather")));
                             const needQWeatherPrefetch = needQWeatherAQ || needLocationsGrid;
                             const needColorfulCloudsPrefetch = needWeather || needRealtime || needMinutely || needYesterdayAQ;
-                            if (ds.has("airQuality") && isWorkersRuntime() && typeof waitUntil === "function" && globalThis.caches?.default) {
+                            if ($request.method === "GET" && ds.has("airQuality") && isWorkersRuntime() && typeof waitUntil === "function" && globalThis.caches?.default) {
                                 shouldPrewarmAqiGrid = true;
                             }
                             if (needQWeatherPrefetch || needColorfulCloudsPrefetch) {
@@ -269,11 +269,12 @@ const app = new Hono()
                 const { Response } = await (responseModulePromise ?? import("./process/Response.mjs"));
                 $response = await Response($request, $response);
                 // 主天气响应就绪后再在 waitUntil 后台静默预热 AQI 全局网格（零阻塞、零 CPU 抢占），
-                // 使 3–5 秒后 Apple 天气自动加载的空气质量小地图直接命中 L2 秒出。
-                if (shouldPrewarmAqiGrid && waitUntil) {
+                // 仅 GET 且 200 成功响应触发；不向内层透传 waitUntil，避免嵌套 waitUntil 与重复后台探测。
+                const finalResponseStatus = $response?.status ?? $response?.statusCode ?? 200;
+                if (shouldPrewarmAqiGrid && finalResponseStatus === 200 && waitUntil) {
                     waitUntil(
                         (aqiTileHandlerPromise ??= import("./function/aqiTileHandler.mjs"))
-                            .then(({ prewarmChinaAqiGridInBackground }) => prewarmChinaAqiGridInBackground({ env: c.env, waitUntil }))
+                            .then(({ prewarmChinaAqiGridInBackground }) => prewarmChinaAqiGridInBackground({ env: c.env }))
                             .catch(() => {}),
                     );
                 }
