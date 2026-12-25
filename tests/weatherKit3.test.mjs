@@ -36,6 +36,7 @@ beforeEach(() => {
         LogLevel: "OFF",
         Storage: "Argument",
         DataSets: ["airQuality", "currentWeather", "forecastNextHour", "weatherAlerts"],
+        Weather: { Replace: [] },
         WeatherAlerts: { Provider: "QWeatherWeb" },
         AirQuality: {
             Current: { Index: { Provider: "ColorfulCloudsUS", Replace: ["EPA_NowCast"] }, Pollutants: { Provider: "ColorfulClouds", Units: { Replace: [] } } },
@@ -378,6 +379,7 @@ test("WK3 returns the original bytes when nothing changed", async t => {
 });
 
 test("WK3 skips a failed AQ slot but still merges alerts", async t => {
+    globalThis.$argument.DataSets = ["airQuality", "weatherAlerts"];
     t.mock.method(ColorfulClouds.prototype, "CurrentAirQuality", async () => assert.fail("failed AQ must not be injected"));
     t.mock.method(QWeather.prototype, "WeatherAlertWeb", async () => ({
         metadata: { providerName: "和风天气", temporarilyUnavailable: false },
