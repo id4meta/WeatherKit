@@ -549,7 +549,7 @@ test("handleAirQualityTileRequest handles V3 WAQI render, L1/L2/304/HEAD, passth
         assert.equal(missRes.headers.get("X-AQI-Tile-Cache"), "MISS");
         assert.equal(missRes.headers.get("X-AQI-Grid-Source"), "waqi+qw");
         assert.equal(Number(missRes.headers.get("X-AQI-Station-Count")), mockStations.length);
-        assert.ok(missRes.headers.get("Cache-Control")?.includes("max-age=600"));
+        assert.ok(missRes.headers.get("Cache-Control")?.includes("max-age=180"));
         const etag = missRes.headers.get("ETag");
         assert.ok(etag?.startsWith('"wk-aqi4-13-6745-3103-'));
         const pngBytes = new Uint8Array(await missRes.arrayBuffer());
@@ -667,7 +667,7 @@ test("decodeGrayscale16Png and border tile compositing preserve Apple HK/TW/JP/K
         assert.equal(unauthRes.status, 200);
         assert.equal(unauthRes.headers.get("X-AQI-Border-Composite"), "mainland-only");
         assert.equal(appleFetchCount, 0);
-        assert.equal(cache.putCalls.some(c => c.url.includes("/aqi-tile/v5/")), false);
+        assert.equal(cache.putCalls.some(c => c.url.includes("/aqi-tile/v5b/")), false);
 
         // Authenticated client -> composites Apple tile & caches
         const authRes = await handleAirQualityTileRequest(
@@ -677,7 +677,7 @@ test("decodeGrayscale16Png and border tile compositing preserve Apple HK/TW/JP/K
         assert.equal(authRes.status, 200);
         assert.equal(authRes.headers.get("X-AQI-Border-Composite"), "apple");
         assert.equal(appleFetchCount, 1);
-        assert.equal(cache.putCalls.some(c => c.url.includes("/aqi-tile/v5/")), true);
+        assert.equal(cache.putCalls.some(c => c.url.includes("/aqi-tile/v5b/")), true);
     } finally {
         globalThis.fetch = origFetch;
     }

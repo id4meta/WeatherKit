@@ -38,15 +38,17 @@ const ASSIM_COARSE_SPEC = {
 };
 
 export const AQI_GRID_LIMITS = {
-    SOFT_TTL_MS: 1800 * 1000, // 30 min
-    HARD_TTL_MS: 3600 * 1000, // 60 min
-    CNEMC_TIMEOUT_MS: 6500,
+    SOFT_TTL_MS: 2400 * 1000, // 40 min（CNEMC 每小时发布一次，后台 SWR 无感刷新）
+    HARD_TTL_MS: 5400 * 1000, // 90 min
+    DEGRADED_SOFT_TTL_MS: 180 * 1000, // 3 min（降级底场快速自愈，避免长期滞留）
+    DEGRADED_HARD_TTL_MS: 300 * 1000, // 5 min
+    CNEMC_TIMEOUT_MS: 14000,
     WAQI_TIMEOUT_MS: 5000,
     OPEN_METEO_BATCH_SIZE: 180,
     OPEN_METEO_TIMEOUT_MS: 4500,
     QWEATHER_TIMEOUT_MS: 2500,
     QWEATHER_CONCURRENCY: 6,
-    BREAKER_TTL_MS: 10 * 60 * 1000,
+    BREAKER_TTL_MS: 5 * 60 * 1000,
     HOURLY_QW_SOFT_LIMIT: 180,
     ASSIMILATION_SIGMA_KM: 190,
     PIN_NUDGE_SIGMA_KM: 42,
@@ -56,7 +58,7 @@ export const AQI_GRID_LIMITS = {
 const CNEMC_LIVE_ENDPOINT = "https://air.cnemc.cn:18007/HourChangesPublish/GetAllAQIPublishLive";
 const WAQI_MAP_BOUNDS_ENDPOINT = "https://api.waqi.info/v2/map/bounds/";
 const OPEN_METEO_ENDPOINT = "https://air-quality-api.open-meteo.com/v1/air-quality";
-const GLOBAL_GRID_CACHE_KEY = "https://cache.internal/weatherkit/aqi-grid/v5/cn-0p125-1";
+const GLOBAL_GRID_CACHE_KEY = "https://cache.internal/weatherkit/aqi-grid/v5/cn-0p125-2";
 const QW_BUNDLE_CACHE_PREFIX = "https://cache.internal/weatherkit/aqi-cal-bundle/v4c/";
 
 // 10 个按站点密度均衡切分的微重叠区块（按 uid 去重），避开 WAQI 单框返回上限，东部/中部地级市与区县站完整保留
@@ -1261,14 +1263,16 @@ async function readGlobalGridFromL2(cache, nowMs) {
         const cached = await matchCacheWithTimeout(cache, new Request(GLOBAL_GRID_CACHE_KEY, { method: "GET" }));
         if (!cached || cached.status !== 200) return null;
         const cachedAt = Number(cached.headers?.get?.("X-Cached-At"));
-        if (!Number.isFinite(cachedAt) || nowMs >= cachedAt + AQI_GRID_LIMITS.HARD_TTL_MS) return null;
+        const source = cached.headers?.get?.("X-Grid-Source") || "waqi";
+        const hardTtlMs = source === "cnemc" ? AQI_GRID_LIMITS.HARD_TTL_MS : AQI_GRID_LIMITS.DEGRADED_HARD_TTL_MS;
+        if (!Number.isFinite(cachedAt) || nowMs >= cachedAt + hardTtlMs) return null;
         const buf = await readCachedArrayBufferWithTimeout(cached);
         const values = decodeFineGridBinary(buf);
         if (!values) return null;
         return {
             values,
             cachedAt,
-            source: cached.headers?.get?.("X-Grid-Source") || "waqi",
+            source,
             stationCount: Number(cached.headers?.get?.("X-Station-Count")) || 0,
         };
     } catch {
@@ -1279,6 +1283,9 @@ async function readGlobalGridFromL2(cache, nowMs) {
 async function writeGlobalGridToL2(cache, entry, waitUntil) {
     if (!cache) return;
     const bytes = encodeFineGridBinary(entry.values);
+    const ttlSec = entry.source === "cnemc"
+        ? AQI_GRID_LIMITS.HARD_TTL_MS / 1000
+        : AQI_GRID_LIMITS.DEGRADED_HARD_TTL_MS / 1000;
     const task = putCacheWithTimeout(
         cache,
         new Request(GLOBAL_GRID_CACHE_KEY, { method: "GET" }),
@@ -1286,7 +1293,7 @@ async function writeGlobalGridToL2(cache, entry, waitUntil) {
             status: 200,
             headers: {
                 "Content-Type": "application/octet-stream",
-                "Cache-Control": `public, max-age=${AQI_GRID_LIMITS.HARD_TTL_MS / 1000}`,
+                "Cache-Control": `public, max-age=${ttlSec}`,
                 "X-Cached-At": String(entry.cachedAt),
                 "X-Grid-Source": entry.source,
                 "X-Station-Count": String(entry.stationCount || 0),
@@ -1345,6 +1352,13 @@ export async function getGlobalChinaAqiGrid({
             source = "cnemc";
             stationCount = cnemcStations.length;
         } else {
+            // 并发防降级短路：CNEMC 偶发超时时，先查 L2 是否有同行已写入的 CNEMC 网格，命中则直接复用并省掉 11 次 Tier2 子请求
+            const earlyPeerL2 = await readGlobalGridFromL2(cache, now());
+            if (earlyPeerL2 && earlyPeerL2.source === "cnemc" && now() < earlyPeerL2.cachedAt + AQI_GRID_LIMITS.HARD_TTL_MS) {
+                gridL1 = earlyPeerL2;
+                return earlyPeerL2;
+            }
+
             // Tier 2（降级）：WAQI 官方国控站 + 27 城和风 CN-MEE 官方同化
             const hasWaqi = typeof waqiToken === "string" && waqiToken.trim().length > 0;
             const [waqiStations, qwResult] = await Promise.all([
@@ -1393,6 +1407,14 @@ export async function getGlobalChinaAqiGrid({
         }
 
         if (!values) return null;
+        // 若 CNEMC 偶发超时触发降级，先复查 L2 是否有同行已写入的新鲜 CNEMC 网格，防止降级底场反盖高精 CNEMC 造成跨瓦片拼缝
+        if (source !== "cnemc") {
+            const peerL2 = await readGlobalGridFromL2(cache, now());
+            if (peerL2 && peerL2.source === "cnemc" && now() < peerL2.cachedAt + AQI_GRID_LIMITS.HARD_TTL_MS) {
+                gridL1 = peerL2;
+                return peerL2;
+            }
+        }
         const entry = { values, cachedAt: now(), source, stationCount };
         gridL1 = entry;
         await writeGlobalGridToL2(cache, entry, waitUntil);
@@ -1412,18 +1434,23 @@ export async function getGlobalChinaAqiGrid({
     };
 
     // 1. L1 命中
-    if (gridL1 && nowMs < gridL1.cachedAt + AQI_GRID_LIMITS.HARD_TTL_MS) {
-        if (nowMs >= gridL1.cachedAt + AQI_GRID_LIMITS.SOFT_TTL_MS && typeof waitUntil === "function") {
-            waitUntil(runBuild().catch(() => {}));
+    if (gridL1) {
+        const l1Hard = gridL1.source === "cnemc" ? AQI_GRID_LIMITS.HARD_TTL_MS : AQI_GRID_LIMITS.DEGRADED_HARD_TTL_MS;
+        const l1Soft = gridL1.source === "cnemc" ? AQI_GRID_LIMITS.SOFT_TTL_MS : AQI_GRID_LIMITS.DEGRADED_SOFT_TTL_MS;
+        if (nowMs < gridL1.cachedAt + l1Hard) {
+            if (nowMs >= gridL1.cachedAt + l1Soft && typeof waitUntil === "function") {
+                waitUntil(runBuild().catch(() => {}));
+            }
+            return gridL1;
         }
-        return gridL1;
     }
 
     // 2. L2 Edge Cache 命中
     const l2 = await readGlobalGridFromL2(cache, nowMs);
     if (l2) {
         gridL1 = l2;
-        if (nowMs >= l2.cachedAt + AQI_GRID_LIMITS.SOFT_TTL_MS && typeof waitUntil === "function") {
+        const l2Soft = l2.source === "cnemc" ? AQI_GRID_LIMITS.SOFT_TTL_MS : AQI_GRID_LIMITS.DEGRADED_SOFT_TTL_MS;
+        if (nowMs >= l2.cachedAt + l2Soft && typeof waitUntil === "function") {
             waitUntil(runBuild().catch(() => {}));
         }
         return l2;

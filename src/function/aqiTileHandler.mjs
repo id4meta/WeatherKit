@@ -11,11 +11,23 @@ const APPLE_COMPOSITE_TIMEOUT_MS = 2000;
 export const AQI_TILE_CACHE_TTL = {
     SOFT_SECONDS: 1200, // 20 min
     HARD_SECONDS: 3600, // 60 min
+    DEGRADED_SOFT_SECONDS: 180, // 3 min（降级瓦片快速自愈）
+    DEGRADED_HARD_SECONDS: 300, // 5 min
     MAX_L1_TILES: 48,
 };
 
 const SOFT_TTL_MS = AQI_TILE_CACHE_TTL.SOFT_SECONDS * 1000;
 const HARD_TTL_MS = AQI_TILE_CACHE_TTL.HARD_SECONDS * 1000;
+const DEGRADED_SOFT_TTL_MS = AQI_TILE_CACHE_TTL.DEGRADED_SOFT_SECONDS * 1000;
+const DEGRADED_HARD_TTL_MS = AQI_TILE_CACHE_TTL.DEGRADED_HARD_SECONDS * 1000;
+
+function entrySoftTtlMs(entry) {
+    return entry?.source && entry.source !== "cnemc" ? DEGRADED_SOFT_TTL_MS : SOFT_TTL_MS;
+}
+
+function entryHardTtlMs(entry) {
+    return entry?.source && entry.source !== "cnemc" ? DEGRADED_HARD_TTL_MS : HARD_TTL_MS;
+}
 
 const tileL1 = new Map();
 const tileInflight = new Map();
@@ -28,7 +40,7 @@ export function clearAqiTileL1Cache() {
 function tileL1Get(key, nowMs) {
     const entry = tileL1.get(key);
     if (!entry) return undefined;
-    if (nowMs >= entry.cachedAt + HARD_TTL_MS) {
+    if (nowMs >= entry.cachedAt + entryHardTtlMs(entry)) {
         tileL1.delete(key);
         return undefined;
     }
@@ -50,7 +62,7 @@ function tileL1Set(key, entry) {
 }
 
 function tileCacheKey(z, x, y, size) {
-    return `https://cache.internal/weatherkit/aqi-tile/v5/${z}/${x}/${y}?size=${size}&country=CN&colorFormat=agr`;
+    return `https://cache.internal/weatherkit/aqi-tile/v5b/${z}/${x}/${y}?size=${size}&country=CN&colorFormat=agr`;
 }
 
 function collectNearbyPins(pins, z, x, y) {
@@ -88,9 +100,11 @@ function hasAuthorizationHeader(reqHeaders) {
 
 function buildPngResponse(entry, { nowMs, cacheStatus, ifNoneMatch, method = "GET" }) {
     const isHead = String(method).toUpperCase() === "HEAD";
+    const isDegraded = Boolean(entry.source && entry.source !== "cnemc");
+    const softSec = isDegraded ? AQI_TILE_CACHE_TTL.DEGRADED_SOFT_SECONDS : AQI_TILE_CACHE_TTL.SOFT_SECONDS;
     const ageSec = Math.max(0, Math.floor((nowMs - entry.cachedAt) / 1000));
-    const sMaxAge = Math.min(AQI_TILE_CACHE_TTL.SOFT_SECONDS, Math.max(60, AQI_TILE_CACHE_TTL.SOFT_SECONDS - ageSec));
-    const clientMaxAge = Math.min(600, sMaxAge);
+    const sMaxAge = Math.min(softSec, Math.max(60, softSec - ageSec));
+    const clientMaxAge = Math.min(isDegraded ? 180 : 600, sMaxAge);
     if (ifNoneMatch && ifNoneMatch.includes(entry.etag)) {
         return new Response(null, {
             status: 304,
@@ -190,14 +204,15 @@ async function readTileFromL2(cache, key, nowMs) {
         const cached = await matchCacheWithTimeout(cache, new Request(key, { method: "GET" }));
         if (!cached || cached.status !== 200) return undefined;
         const cachedAt = Number(cached.headers.get("X-Cached-At"));
-        if (!Number.isFinite(cachedAt) || nowMs >= cachedAt + HARD_TTL_MS) return undefined;
+        const source = cached.headers.get("X-AQI-Grid-Source") || "";
+        const hardTtlMs = source && source !== "cnemc" ? DEGRADED_HARD_TTL_MS : HARD_TTL_MS;
+        if (!Number.isFinite(cachedAt) || nowMs >= cachedAt + hardTtlMs) return undefined;
         const buf = await readCachedArrayBufferWithTimeout(cached);
         if (!buf || buf.byteLength < 32) return undefined;
         const png = new Uint8Array(buf);
         const minAqi = Number(cached.headers.get("X-WeatherMap-Min-Value"));
         const maxAqi = Number(cached.headers.get("X-WeatherMap-Max-Value"));
         const etag = cached.headers.get("ETag") || `"wk-aqi4-l2"`;
-        const source = cached.headers.get("X-AQI-Grid-Source") || "";
         const stationCount = Number(cached.headers.get("X-AQI-Station-Count")) || 0;
         const borderComposite = cached.headers.get("X-AQI-Border-Composite") || "";
         return {
@@ -217,6 +232,8 @@ async function readTileFromL2(cache, key, nowMs) {
 
 async function writeTileToL2(cache, key, entry) {
     if (!cache) return;
+    const isDegraded = entry.source && entry.source !== "cnemc";
+    const ttlSec = isDegraded ? 300 : AQI_TILE_CACHE_TTL.HARD_SECONDS;
     await putCacheWithTimeout(
         cache,
         new Request(key, { method: "GET" }),
@@ -224,7 +241,7 @@ async function writeTileToL2(cache, key, entry) {
             status: 200,
             headers: {
                 "Content-Type": "image/png",
-                "Cache-Control": `public, max-age=${AQI_TILE_CACHE_TTL.HARD_SECONDS}`,
+                "Cache-Control": `public, max-age=${ttlSec}`,
                 ETag: entry.etag,
                 "X-WeatherMap-Min-Value": entry.minAqi.toFixed(2),
                 "X-WeatherMap-Max-Value": entry.maxAqi.toFixed(2),
@@ -296,7 +313,7 @@ export async function handleAirQualityTileRequest(c, { cache = globalThis.caches
     // 1. 先查 L1 内存瓦片缓存（若附近有最新用户卡片 AQI 且与缓存签名不一致，则实时叠加微调以确保地图与卡片数字同步）
     const l1Hit = tileL1Get(cacheKey, nowMs);
     const l1PinMatch = !pinSig || l1Hit?.pinSig === pinSig;
-    if (l1Hit && l1PinMatch && nowMs < l1Hit.cachedAt + SOFT_TTL_MS) {
+    if (l1Hit && l1PinMatch && nowMs < l1Hit.cachedAt + entrySoftTtlMs(l1Hit)) {
         return buildPngResponse(l1Hit, { nowMs, cacheStatus: "HIT-L1", ifNoneMatch, method });
     }
 
@@ -394,7 +411,7 @@ export async function handleAirQualityTileRequest(c, { cache = globalThis.caches
         const l2Hit = await readTileFromL2(cache, cacheKey, nowMs);
         if (l2Hit) {
             tileL1Set(cacheKey, l2Hit);
-            if (nowMs < l2Hit.cachedAt + SOFT_TTL_MS) {
+            if (nowMs < l2Hit.cachedAt + entrySoftTtlMs(l2Hit)) {
                 return buildPngResponse(l2Hit, { nowMs, cacheStatus: "HIT-L2", ifNoneMatch, method });
             }
             if (typeof waitUntil === "function") {
