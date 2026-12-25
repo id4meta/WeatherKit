@@ -14,9 +14,10 @@ import {
     interpolateStationsToFineGrid,
     QWEATHER_CALIBRATION_STATIONS,
     sampleGlobalAqiBicubic,
+    suppressStationOutliers,
     usAqiToCnAqi,
 } from "../src/function/aqiTileGrid.mjs";
-import { aqiToAgrValueByte, crc32, rasterizeMainlandLandMask, renderAqiTilePng, tileBounds } from "../src/function/aqiTilePng.mjs";
+import { AQI_TILE_LAND_ALPHA, aqiToAgrValueByte, crc32, rasterizeMainlandLandMask, renderAqiTilePng, tileBounds } from "../src/function/aqiTilePng.mjs";
 import { clearAqiTileL1Cache, handleAirQualityTileRequest, parseAirQualityTileParams } from "../src/function/aqiTileHandler.mjs";
 import { registerAqiSnapshotProvider } from "../src/function/runtimeGuards.mjs";
 import { checkAccess } from "../src/runtime/authMiddleware.mjs";
@@ -182,13 +183,26 @@ test("aqiToAgrValueByte, usAqiToCnAqi, and computeCnAqiFromPollutants follow Chi
     assert.equal(aqiToAgrValueByte(650), 255);
     assert.equal(aqiToAgrValueByte(Number.NaN), 0);
 
-    // US EPA PM2.5 -> China HJ 633-2012 PM2.5 exact checks
+    // 2024 US EPA PM2.5 -> China HJ 633-2012 PM2.5 exact checks
     assert.equal(usAqiToCnAqi(0), 0);
-    assert.ok(Math.abs(usAqiToCnAqi(50) - 17.14) < 0.5);
+    assert.ok(Math.abs(usAqiToCnAqi(50) - 12.86) < 0.5);
     assert.ok(Math.abs(usAqiToCnAqi(100) - 50.5) < 0.5);
     assert.ok(Math.abs(usAqiToCnAqi(150) - 75.5) < 0.5);
-    assert.ok(Math.abs(usAqiToCnAqi(200) - 200.4) < 1.0);
+    assert.ok(Math.abs(usAqiToCnAqi(200) - 164.86) < 1.0);
     assert.equal(Math.round(usAqiToCnAqi(500)), 500);
+
+    // Spatial median outlier suppression drops broken 380+ sensor while preserving regional clusters
+    const cluster = [
+        { lat: 31.8, lon: 117.2, aqi: 380 }, // isolated spike
+        { lat: 31.9, lon: 117.3, aqi: 62 },
+        { lat: 31.7, lon: 117.1, aqi: 58 },
+        { lat: 32.0, lon: 117.4, aqi: 65 },
+        { lat: 31.6, lon: 117.0, aqi: 60 },
+        { lat: 31.85, lon: 117.05, aqi: 64 },
+    ];
+    const cleaned = suppressStationOutliers(cluster);
+    assert.equal(cleaned.length, 5, "extreme +115 outlier station must be dropped");
+    assert.ok(cleaned.every(s => s.aqi < 100));
 
     assert.equal(Math.round(computeCnAqiFromPollutants({ pm2_5: 35, pm10: 20 })), 50);
     assert.equal(Math.round(computeCnAqiFromPollutants({ pm2_5: 75, pm10: 50 })), 100);
@@ -245,7 +259,7 @@ test("renderAqiTilePng guarantees valid 16-bit PNG and mathematically seamless a
     for (let py = 0; py < 512; py++) {
         const lOff = py * rowBytes + 1 + 511 * 2;
         const rOff = py * rowBytes + 1 + 0 * 2;
-        if (decL4.raw[lOff] === 255 && decR4.raw[rOff] === 255) {
+        if (decL4.raw[lOff] === AQI_TILE_LAND_ALPHA && decR4.raw[rOff] === AQI_TILE_LAND_ALPHA) {
             comparedZ4++;
             maxValDiffZ4 = Math.max(maxValDiffZ4, Math.abs(decL4.raw[lOff + 1] - decR4.raw[rOff + 1]));
         }
@@ -259,8 +273,8 @@ test("renderAqiTilePng guarantees valid 16-bit PNG and mathematically seamless a
     for (let py = 0; py < 512; py++) {
         const lOff = py * rowBytes + 1 + 511 * 2;
         const rOff = py * rowBytes + 1 + 0 * 2;
-        assert.equal(leftZ13[lOff], 255);
-        assert.equal(rightZ13[rOff], 255);
+        assert.equal(leftZ13[lOff], AQI_TILE_LAND_ALPHA);
+        assert.equal(rightZ13[rOff], AQI_TILE_LAND_ALPHA);
         maxValDiffZ13 = Math.max(maxValDiffZ13, Math.abs(leftZ13[lOff + 1] - rightZ13[rOff + 1]));
     }
     assert.ok(maxValDiffZ13 <= 1, `z=13 seam diff must be <= 1 byte, got ${maxValDiffZ13}`);
@@ -319,8 +333,8 @@ test("WAQI 4-quadrant station ingestion + 0.25-deg spatial-hash gridding preserv
         assert.ok(dt < 300, `0.25-deg gridding of ${fetched.length} stations must stay fast, took ${dt.toFixed(1)}ms`);
         const bjRaw = sampleGlobalAqiBicubic(fine, 39.9, 116.4);
         const shRaw = sampleGlobalAqiBicubic(fine, 31.23, 121.47);
-        assert.ok(bjRaw > 110 && bjRaw < 155, `Beijing US 175 -> CN ~130, got ${bjRaw.toFixed(1)}`);
-        assert.ok(shRaw > 15 && shRaw < 40, `Shanghai US 65 -> CN ~26, got ${shRaw.toFixed(1)}`);
+        assert.ok(bjRaw > 95 && bjRaw < 140, `Beijing US 175 (2024 EPA) -> CN ~119, got ${bjRaw.toFixed(1)}`);
+        assert.ok(shRaw > 15 && shRaw < 40, `Shanghai US 65 -> CN ~24, got ${shRaw.toFixed(1)}`);
 
         // 3. Full getGlobalChinaAqiGrid uses waqi+qw without touching Open-Meteo, writes 77.6KB binary L2
         waqiCalls = 0;

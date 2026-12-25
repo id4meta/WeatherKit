@@ -307,6 +307,9 @@ export function rasterizeMainlandLandMask(z, x, y, size = 512) {
  * @param {{ z: number, x: number, y: number, size?: number, gridValues: Float32Array, landMask?: ReturnType<typeof rasterizeMainlandLandMask> }} input
  * @returns {Promise<{ png: Uint8Array, minAqi: number, maxAqi: number, nonZeroPixels: number }>}
  */
+// 陆地叠加不透明度上限（216/255 ≈ 85%）：保留清晰色彩的同时让底图高德道路、水系与地名更通透，避免厚重荧光油漆感
+export const AQI_TILE_LAND_ALPHA = 216;
+
 export async function renderAqiTilePng({ z, x, y, size = 512, gridValues, landMask }) {
     if (!gridValues || gridValues.length === 0) {
         throw new Error("Global AQI gridValues are required for rendering");
@@ -317,8 +320,8 @@ export async function renderAqiTilePng({ z, x, y, size = 512, gridValues, landMa
         throw new Error("Tile has no Mainland China land pixels");
     }
 
-    // 在规则子网格上用 Catmull-Rom 双三次采样全局 0.25° 网格：z<=5 用 129×129 无混叠保留 25km 级城市纹理，z>=6 用 65×65（严格跨瓦片零接缝）
-    const valGridSize = z <= 5 ? 129 : 65;
+    // 在规则子网格上用 Catmull-Rom 双三次采样全局 0.15° 网格：z<=6 用 129×129 无混叠保留区县级城市纹理，z>=7 用 65×65（严格跨瓦片零接缝）
+    const valGridSize = z <= 6 ? 129 : 65;
     const cells = valGridSize - 1;
     const step = 1 / cells;
     const dLon = (bounds.east - bounds.west) * step;
@@ -375,7 +378,7 @@ export async function renderAqiTilePng({ z, x, y, size = 512, gridValues, landMa
             const dithered = vFloat + BAYER_4X4[bayerRow | (px & 3)];
             const vByte = dithered >= 254.5 ? 255 : dithered <= 0 ? 0 : (dithered + 0.5) | 0;
             const p = rowOff + 1 + (px << 1);
-            raw[p] = a;
+            raw[p] = a === 255 ? AQI_TILE_LAND_ALPHA : ((a * AQI_TILE_LAND_ALPHA + 127) / 255) | 0;
             raw[p + 1] = vByte;
             nonZeroPixels++;
         }

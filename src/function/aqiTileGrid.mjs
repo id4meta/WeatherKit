@@ -3,18 +3,18 @@ import { sanitizeQWeatherHost } from "./credentials.mjs";
 import { fetchWithTimeoutCompat, isWorkersRuntime, matchCacheWithTimeout, putCacheWithTimeout, readCachedArrayBufferWithTimeout, readCachedJsonWithTimeout } from "./runtimeGuards.mjs";
 import { sanitizeErrorMessage } from "./sanitizeLog.mjs";
 
-// V3 超清全局统一 0.25°（~25 km）中国大陆 AQI 规则网格（151×257 = 38,807 格，二进制缓存仅 77.6 KB）：
-// - 配置 WAQI_TOKEN 时：4 象限并发 1 轮拉取全中国 1,000+ 生态环境部真实国控站（区县级精度），精确换算为国标 HJ 633-2012 并由和风实测站校准；
-// - 未配置 WAQI_TOKEN 或 WAQI 异常时：自动降级为 Open-Meteo CAMS 物理底场 + 和风平滑比例同化（消除 CAMS 冬季偏高假紫斑），双源皆异常时退至纯和风全局场；
-// - 全缩放 z=0..31 共用同一份全局 0.25° 2D 网格，数学保证跨瓦片绝对零接缝。
+// V3.5 锐利高清全局统一 0.15°（~15 km）中国大陆 AQI 规则网格（251×428 = 107,428 格，二进制缓存 ~215 KB）：
+// - 配置 WAQI_TOKEN 时：4 象限并发拉取全中国大陆国控站，按 2024 US EPA 断点精确反演换算国标 HJ 633-2012、邻域中位数去异常漂移点，再以 28 km 锐利核 + 和风 CN-MEE 校准成图；
+// - 未配置 WAQI_TOKEN 或 WAQI 异常时：自动降级为 Open-Meteo CAMS 物理底场 + 和风平滑比例同化；
+// - 全缩放 z=0..31 共用同一份全局 0.15° 2D 网格，数学保证跨瓦片绝对零接缝。
 export const AQI_GRID_SPEC = {
     LAT_MIN: 17.5,
     LAT_MAX: 55.0,
     LON_MIN: 72.5,
-    LON_MAX: 136.5,
-    STEP: 0.25,
-    ROWS: 151, // (55.0 - 17.5) / 0.25 + 1
-    COLS: 257, // (136.5 - 72.5) / 0.25 + 1
+    LON_MAX: 136.55,
+    STEP: 0.15,
+    ROWS: 251, // (55.0 - 17.5) / 0.15 + 1
+    COLS: 428, // (136.55 - 72.5) / 0.15 + 1
 };
 
 // CAMS 降级粗网格参数（1.5°），插值升采样回全局 0.25° 网格统一渲染
@@ -36,13 +36,13 @@ export const AQI_GRID_LIMITS = {
     QWEATHER_CONCURRENCY: 6,
     BREAKER_TTL_MS: 10 * 60 * 1000,
     HOURLY_QW_SOFT_LIMIT: 120,
-    ASSIMILATION_SIGMA_KM: 320,
+    ASSIMILATION_SIGMA_KM: 240,
     STATION_MAX_AGE_MS: 48 * 3600 * 1000,
 };
 
 const WAQI_MAP_BOUNDS_ENDPOINT = "https://api.waqi.info/v2/map/bounds/";
 const OPEN_METEO_ENDPOINT = "https://air-quality-api.open-meteo.com/v1/air-quality";
-const GLOBAL_GRID_CACHE_KEY = "https://cache.internal/weatherkit/aqi-grid/v3/cn-0p25-4";
+const GLOBAL_GRID_CACHE_KEY = "https://cache.internal/weatherkit/aqi-grid/v3/cn-0p15-5";
 
 // 4 象限覆盖中国全境（微重叠，按 uid 去重），规避单一大框在 WAQI 侧被聚类/限流截断，单次刷新仅需 4 个并发轻请求
 const WAQI_CHINA_QUADRANTS = [
@@ -82,15 +82,15 @@ const HJ633_BREAKPOINTS = {
     co: [[0, 0], [5000, 50], [10000, 100], [35000, 150], [60000, 200], [90000, 300], [120000, 400], [150000, 500]],
 };
 
-// US EPA PM2.5 分段断点（WAQI 地图默认采用 US EPA 标度：[µg/m³, US-AQI]）
+// 2024 US EPA PM2.5 分段断点（WAQI 已切换 2024 新标度：[µg/m³, US-AQI]，旧版 150.4 会把 150~200 区间虚高成紫斑）
 const US_EPA_PM25_BREAKPOINTS = [
     [0, 0],
-    [12.0, 50],
+    [9.0, 50],
     [35.4, 100],
     [55.4, 150],
-    [150.4, 200],
-    [250.4, 300],
-    [350.4, 400],
+    [125.4, 200],
+    [225.4, 300],
+    [325.4, 400],
     [500.4, 500],
 ];
 
@@ -475,15 +475,76 @@ export async function fetchWaqiChinaStations({ waqiToken, now = Date.now }) {
 }
 
 /**
- * 使用 2° 空间哈希桶 + 局部高斯-IDW 将 1,000+ 监测站极速光栅化到 0.25°（151×257）全局超清网格（约 8~15ms CPU）。
- * 既保留地级市/区县级精细污染纹理，又通过单次轻平滑抑制个别异常传感器噪点。
+ * 邻域中位数异常值抑制：自动压平 WAQI 混入的漂移民间传感器（单点虚高 300+ 或掉零坏点），同时完整保留多站一致的真实区域重污染。
+ * @param {Array<{ lat: number, lon: number, aqi: number }>} stations
+ * @returns {Array<{ lat: number, lon: number, aqi: number }>}
+ */
+export function suppressStationOutliers(stations) {
+    const n = stations.length;
+    if (n < 6) return stations;
+    const { LAT_MIN, LON_MIN } = AQI_GRID_SPEC;
+    const B_STEP = 2.0;
+    const B_ROWS = Math.ceil((AQI_GRID_SPEC.LAT_MAX - LAT_MIN + 2) / B_STEP) + 1;
+    const B_COLS = Math.ceil((AQI_GRID_SPEC.LON_MAX - LON_MIN + 2) / B_STEP) + 1;
+    const buckets = Array.from({ length: B_ROWS * B_COLS }, () => []);
+    for (let i = 0; i < n; i++) {
+        const br = Math.min(B_ROWS - 1, Math.max(0, Math.floor((stations[i].lat - LAT_MIN) / B_STEP)));
+        const bc = Math.min(B_COLS - 1, Math.max(0, Math.floor((stations[i].lon - LON_MIN) / B_STEP)));
+        buckets[br * B_COLS + bc].push(i);
+    }
+
+    const R_SQ = 130 * 130;
+    const out = [];
+    const nbrVals = [];
+    for (let i = 0; i < n; i++) {
+        const st = stations[i];
+        const kmPerDegLon = 111.32 * Math.cos((st.lat * Math.PI) / 180);
+        const br = Math.min(B_ROWS - 1, Math.max(0, Math.floor((st.lat - LAT_MIN) / B_STEP)));
+        const bc = Math.min(B_COLS - 1, Math.max(0, Math.floor((st.lon - LON_MIN) / B_STEP)));
+        nbrVals.length = 0;
+        for (let nbr = Math.max(0, br - 1); nbr <= Math.min(B_ROWS - 1, br + 1); nbr++) {
+            const bRow = nbr * B_COLS;
+            for (let nbc = Math.max(0, bc - 1); nbc <= Math.min(B_COLS - 1, bc + 1); nbc++) {
+                const list = buckets[bRow + nbc];
+                for (let k = 0; k < list.length; k++) {
+                    const j = list[k];
+                    if (j === i) continue;
+                    const dy = (st.lat - stations[j].lat) * 110.574;
+                    const dx = (st.lon - stations[j].lon) * kmPerDegLon;
+                    if (dx * dx + dy * dy <= R_SQ) nbrVals.push(stations[j].aqi);
+                }
+            }
+        }
+        if (nbrVals.length >= 4) {
+            nbrVals.sort((a, b) => a - b);
+            const med = nbrVals[nbrVals.length >> 1];
+            const highCap = med + Math.max(45, med * 0.55);
+            if (st.aqi > med + 115) continue; // 极端漂移坏点直接剔除
+            if (st.aqi > highCap) {
+                out.push({ lat: st.lat, lon: st.lon, aqi: highCap });
+                continue;
+            }
+            if (st.aqi < 8 && med > 55) {
+                out.push({ lat: st.lat, lon: st.lon, aqi: med * 0.65 });
+                continue;
+            }
+        }
+        out.push(st);
+    }
+    return out;
+}
+
+/**
+ * 使用 2° 空间哈希桶 + 精确圆形紧支撑高斯-IDW 将国控监测站光栅化到 0.15°（251×428）全局锐利超清网格。
+ * 去除二次 3×3 糊化，保留地级市/区县级清晰层次，并在青藏/新疆稀疏区无缝衔接 C∞ 全局平滑底场。
  * @param {Array<{ lat: number, lon: number, aqi: number }>} stations
  * @returns {Float32Array}
  */
 export function interpolateStationsToFineGrid(stations) {
+    const cleaned = suppressStationOutliers(stations);
     const { LAT_MIN, LON_MIN, STEP, ROWS, COLS } = AQI_GRID_SPEC;
     const activeMask = getFineActiveMask();
-    const n = stations.length;
+    const n = cleaned.length;
     const sLat = new Float64Array(n);
     const sLon = new Float64Array(n);
     const sAqi = new Float32Array(n);
@@ -495,15 +556,15 @@ export function interpolateStationsToFineGrid(stations) {
     const buckets = Array.from({ length: B_ROWS * B_COLS }, () => []);
 
     for (let i = 0; i < n; i++) {
-        sLat[i] = stations[i].lat;
-        sLon[i] = stations[i].lon;
-        sAqi[i] = stations[i].aqi;
+        sLat[i] = cleaned[i].lat;
+        sLon[i] = cleaned[i].lon;
+        sAqi[i] = cleaned[i].aqi;
         const br = Math.min(B_ROWS - 1, Math.max(0, Math.floor((sLat[i] - LAT_MIN) / B_STEP)));
         const bc = Math.min(B_COLS - 1, Math.max(0, Math.floor((sLon[i] - LON_MIN) / B_STEP)));
         buckets[br * B_COLS + bc].push(i);
     }
 
-    // 1. 先在 1.5° 粗网格上构建 C∞ 连续全局平滑底场（仅 ~538 格，~3ms），彻底消除青藏/新疆稀疏区跳变与方格边
+    // 1. 先在 1.5° 粗网格上构建 C∞ 连续全局平滑底场（仅 ~538 格），彻底消除青藏/新疆稀疏区跳变与方格边
     const coarseBg = new Float32Array(CAMS_COARSE_SPEC.ROWS * CAMS_COARSE_SPEC.COLS);
     coarseBg.fill(-1);
     const coarseCells = getActiveChinaGridCells();
@@ -524,15 +585,15 @@ export function interpolateStationsToFineGrid(stations) {
     }
     const bgFine = upsampleCoarseToFineGrid(dilateCoarseGrid(coarseBg, 4));
 
-    // 2. 对每个 0.25° 陆地格执行严格圆形紧支撑（R = 220 km）高斯-IDW，并在半径末端平滑衰减归零、无缝衔接 bgFine
+    // 2. 对每个 0.15° 陆地格执行严格圆形紧支撑（R = 160 km）锐利高斯-IDW（σ = 28 km，无二次模糊）
     const rawGrid = new Float32Array(ROWS * COLS);
     rawGrid.fill(-1);
-    const R_LOCAL = 220;
+    const R_LOCAL = 160;
     const R_LOCAL_SQ = R_LOCAL * R_LOCAL;
     const dLatDeg = R_LOCAL / 110.574;
-    const eps2 = 10 * 10; // 10 km 核半径：区县级锐利分辨率，同时抑制单站毛刺
-    const twoR2 = 2 * 65 * 65;
-    const priorW = 1 / (260 * 260); // 仅在无近距站点的无人区平滑接管
+    const eps2 = 6 * 6; // 6 km 锐利核：清晰呈现地级市/区县级梯度
+    const twoR2 = 2 * 28 * 28;
+    const priorW = 1 / (220 * 220); // 仅在无近距站点的稀疏无人区平滑接管
 
     for (let r = 0; r < ROWS; r++) {
         const lat = LAT_MIN + r * STEP;
@@ -571,38 +632,7 @@ export function interpolateStationsToFineGrid(stations) {
         }
     }
 
-    // 1 次轻度中心加权 3×3 平滑（中心权重 4，正交 1，对角 0.5）：保留 25 km 细纹理同时抹除单站异常跳点
-    const smoothed = new Float32Array(rawGrid.length);
-    smoothed.fill(-1);
-    for (let r = 0; r < ROWS; r++) {
-        const rowOff = r * COLS;
-        for (let c = 0; c < COLS; c++) {
-            const idx = rowOff + c;
-            const center = rawGrid[idx];
-            if (center < 0) continue;
-            let sum = center * 4;
-            let wSum = 4;
-            for (let dr = -1; dr <= 1; dr++) {
-                const nr = r + dr;
-                if (nr < 0 || nr >= ROWS) continue;
-                const nRow = nr * COLS;
-                for (let dc = -1; dc <= 1; dc++) {
-                    if (dr === 0 && dc === 0) continue;
-                    const nc = c + dc;
-                    if (nc < 0 || nc >= COLS) continue;
-                    const nv = rawGrid[nRow + nc];
-                    if (nv >= 0) {
-                        const w = dr === 0 || dc === 0 ? 1 : 0.5;
-                        sum += nv * w;
-                        wSum += w;
-                    }
-                }
-            }
-            smoothed[idx] = sum / wSum;
-        }
-    }
-
-    return dilateMissingFineCells(smoothed, 3);
+    return dilateMissingFineCells(rawGrid, 3);
 }
 
 function dilateMissingFineCells(grid, passes = 3) {
@@ -961,8 +991,8 @@ export async function getGlobalChinaAqiGrid({
 
         if (waqiStations.length >= 40) {
             const baseFine = interpolateStationsToFineGrid(waqiStations);
-            // WAQI 本身是真实国控站，轻度同化（strength=0.45）与和风卡片对齐即可，保留完整区县纹理
-            values = qwStations.length > 0 ? assimilateWithSmoothRatio(baseFine, qwStations, 0.45) : baseFine;
+            // 用和风 CN-MEE 官方实测站做平滑比例校准（strength=0.68），压平 WAQI 24h 滞后/偏高，与卡片数字对齐
+            values = qwStations.length > 0 ? assimilateWithSmoothRatio(baseFine, qwStations, 0.68) : baseFine;
             source = qwStations.length > 0 ? "waqi+qw" : "waqi";
             stationCount = waqiStations.length;
         } else {
