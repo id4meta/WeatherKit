@@ -276,7 +276,6 @@ export function classifyTileMainlandQuick(z, x, y) {
             const y1 = ring[i + 1];
             const x2 = ring[j];
             const y2 = ring[j + 1];
-            if (y1 === y2) continue;
             const loY = y1 < y2 ? y1 : y2;
             const hiY = y1 < y2 ? y2 : y1;
             if (hiY < south || loY > north) continue;

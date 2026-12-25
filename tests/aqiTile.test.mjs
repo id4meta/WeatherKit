@@ -331,6 +331,8 @@ test("WAQI 10-region station ingestion + 0.125-deg multi-scale Gaussian gridding
         assert.equal(fetched.length, mockStations.length, "overlapping regions must dedup cleanly and drop offline/stale stations");
 
         // 2. Multi-scale isotropic 0.1-deg gridding speed & spatial preservation
+        // Pre-warm one-time DEM + active-mask lazy caches so CI timing measures steady-state gridding, not cold VM init
+        interpolateStationsToFineGrid(fetched.slice(0, 8));
         const t0 = performance.now();
         const fine = interpolateStationsToFineGrid(fetched);
         const dt = performance.now() - t0;
