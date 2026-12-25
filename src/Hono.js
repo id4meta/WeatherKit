@@ -87,8 +87,8 @@ const app = new Hono()
         return next();
     })
     .get("/", c => c.text("OK"))
-    .get("/api/v1/mapOverlay/airQuality", c => handleAirQualityTileRequest(c))
-    .get("/v1/mapOverlay/airQuality", c => handleAirQualityTileRequest(c))
+    .on(["GET", "HEAD"], "/api/v1/mapOverlay/airQuality", c => handleAirQualityTileRequest(c))
+    .on(["GET", "HEAD"], "/v1/mapOverlay/airQuality", c => handleAirQualityTileRequest(c))
     .all("/:rest{.*}", async c => {
         let $request;
         try {

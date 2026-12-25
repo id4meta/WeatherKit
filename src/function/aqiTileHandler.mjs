@@ -1,11 +1,12 @@
 import HonoWorkerAdapter from "../class/HonoWorkerAdapter.mjs";
 import { resolveCredentials } from "./credentials.mjs";
-import { crc32, rasterizeMainlandLandMask, renderAqiTilePng } from "./aqiTilePng.mjs";
+import { crc32, decodeGrayscale16Png, rasterizeMainlandLandMask, renderAqiTilePng } from "./aqiTilePng.mjs";
 import { getGlobalChinaAqiGrid } from "./aqiTileGrid.mjs";
 import { getRegisteredAqiSnapshots, isWorkersRuntime, matchCacheWithTimeout, putCacheWithTimeout, readCachedArrayBufferWithTimeout } from "./runtimeGuards.mjs";
 import { sanitizeErrorMessage } from "./sanitizeLog.mjs";
 
 const APPLE_MAP_ORIGIN = "https://weather-map2.apple.com/v1/mapOverlay/airQuality";
+const APPLE_COMPOSITE_TIMEOUT_MS = 2000;
 
 export const AQI_TILE_CACHE_TTL = {
     SOFT_SECONDS: 1200, // 20 min
@@ -49,11 +50,19 @@ function tileL1Set(key, entry) {
 }
 
 function tileCacheKey(z, x, y, size) {
-    return `https://cache.internal/weatherkit/aqi-tile/v3g/${z}/${x}/${y}?size=${size}&country=CN&colorFormat=agr`;
+    return `https://cache.internal/weatherkit/aqi-tile/v4a/${z}/${x}/${y}?size=${size}&country=CN&colorFormat=agr`;
 }
 
 function buildEtag(z, x, y, png) {
-    return `"wk-aqi3-${z}-${x}-${y}-${crc32(png).toString(16)}"`;
+    return `"wk-aqi4-${z}-${x}-${y}-${crc32(png).toString(16)}"`;
+}
+
+function hasAuthorizationHeader(reqHeaders) {
+    if (!reqHeaders || typeof reqHeaders !== "object") return false;
+    for (const [k, v] of Object.entries(reqHeaders)) {
+        if (k.toLowerCase() === "authorization" && typeof v === "string" && v.trim().length > 0) return true;
+    }
+    return false;
 }
 
 function buildPngResponse(entry, { nowMs, cacheStatus, ifNoneMatch, method = "GET" }) {
@@ -83,6 +92,7 @@ function buildPngResponse(entry, { nowMs, cacheStatus, ifNoneMatch, method = "GE
             "X-AQI-Tile-Cache": cacheStatus,
             ...(entry.source ? { "X-AQI-Grid-Source": entry.source } : {}),
             ...(entry.stationCount ? { "X-AQI-Station-Count": String(entry.stationCount) } : {}),
+            ...(entry.borderComposite ? { "X-AQI-Border-Composite": entry.borderComposite } : {}),
         },
     };
     if (!isHead) init.encodeBody = "manual";
@@ -121,6 +131,38 @@ async function passthroughAppleTile(url, reqHeaders, method = "GET") {
     }
 }
 
+/**
+ * 跨境/沿海瓦片并发拉取 Apple 原厂 PNG 并解码，用于保留同瓦片内香港、澳门、台湾、日韩及东南亚原厂 AQI 图层。
+ * 任何 204/4xx/超时/异常均静默返回 null，绝不阻塞或影响中国大陆主图渲染。
+ */
+async function fetchAppleOverlayPixels(url, reqHeaders, expectedSize) {
+    if (!hasAuthorizationHeader(reqHeaders)) return null;
+    const upstreamUrl = `${APPLE_MAP_ORIGIN}${url.search}`;
+    const headers = HonoWorkerAdapter.normalizeRequestHeaders(reqHeaders);
+    delete headers["if-none-match"];
+    delete headers["If-None-Match"];
+    delete headers["if-modified-since"];
+    delete headers["If-Modified-Since"];
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    const timeoutId = controller ? setTimeout(() => { try { controller.abort(); } catch {} }, APPLE_COMPOSITE_TIMEOUT_MS) : undefined;
+    try {
+        const init = { method: "GET", headers };
+        if (controller) init.signal = controller.signal;
+        const resp = await globalThis.fetch(upstreamUrl, init);
+        if (resp.status !== 200) {
+            try { resp.body?.cancel?.().catch?.(() => {}); } catch {}
+            return null;
+        }
+        const buf = await resp.arrayBuffer();
+        if (!buf || buf.byteLength < 33 || buf.byteLength > 2 * 1024 * 1024) return null;
+        return await decodeGrayscale16Png(new Uint8Array(buf), expectedSize);
+    } catch {
+        return null;
+    } finally {
+        if (timeoutId !== undefined) clearTimeout(timeoutId);
+    }
+}
+
 async function readTileFromL2(cache, key, nowMs) {
     if (!cache) return undefined;
     try {
@@ -133,9 +175,10 @@ async function readTileFromL2(cache, key, nowMs) {
         const png = new Uint8Array(buf);
         const minAqi = Number(cached.headers.get("X-WeatherMap-Min-Value"));
         const maxAqi = Number(cached.headers.get("X-WeatherMap-Max-Value"));
-        const etag = cached.headers.get("ETag") || `"wk-aqi3-l2"`;
+        const etag = cached.headers.get("ETag") || `"wk-aqi4-l2"`;
         const source = cached.headers.get("X-AQI-Grid-Source") || "";
         const stationCount = Number(cached.headers.get("X-AQI-Station-Count")) || 0;
+        const borderComposite = cached.headers.get("X-AQI-Border-Composite") || "";
         return {
             png,
             minAqi: Number.isFinite(minAqi) ? minAqi : 0,
@@ -143,6 +186,7 @@ async function readTileFromL2(cache, key, nowMs) {
             etag,
             source,
             stationCount,
+            borderComposite,
             cachedAt,
         };
     } catch {
@@ -165,6 +209,7 @@ async function writeTileToL2(cache, key, entry) {
                 "X-WeatherMap-Max-Value": entry.maxAqi.toFixed(2),
                 "X-AQI-Grid-Source": entry.source || "",
                 "X-AQI-Station-Count": String(entry.stationCount || 0),
+                ...(entry.borderComposite ? { "X-AQI-Border-Composite": entry.borderComposite } : {}),
                 "X-Cached-At": String(entry.cachedAt),
             },
         }),
@@ -193,9 +238,9 @@ export function parseAirQualityTileParams(url) {
 }
 
 /**
- * Apple 天气 airQuality 瓦片注入主处理器 V2：
- * - 仅处理中国大陆陆地区域（高精度 Natural Earth 10m 1px 锐利边界），其余原样透传；
- * - 统一从全局 1.5° CAMS + 和风校准 2D 网格双三次采样，数学保证跨瓦片零接缝。
+ * Apple 天气 airQuality 瓦片注入主处理器 V4：
+ * - 纯境外/公海直接透传 Apple；纯内陆直接极速渲染；跨境/沿海并发拉取 Apple 原厂瓦片无缝合成港澳台与日韩邻国；
+ * - 统一从全局 0.125° 多尺度归一化卷积网格双三次采样，数学保证跨瓦片零接缝。
  * @param {import("hono").Context} c
  * @param {{ cache?: Cache, now?: () => number, extraPoints?: Array<{ lat: number, lon: number, aqi: number }> }} [opts]
  * @returns {Promise<Response>}
@@ -238,17 +283,24 @@ export async function handleAirQualityTileRequest(c, { cache = globalThis.caches
     }
 
     const credentials = resolveCredentials(undefined, c.env);
+    const isBorderTile = landMask.mode === "mask";
+    const hasAppleAuth = hasAuthorizationHeader(reqHeaders);
 
     const generateAndStore = async () => {
-        const gridEntry = await getGlobalChinaAqiGrid({
-            waqiToken: credentials.waqiToken,
-            qweatherHost: credentials.qweatherHost,
-            qweatherToken: credentials.qweatherToken,
-            waitUntil,
-            cache,
-            now,
-            extraPoints: Array.isArray(extraPoints) ? extraPoints : getRegisteredAqiSnapshots(now()),
-        });
+        const [gridEntry, applePixels] = await Promise.all([
+            getGlobalChinaAqiGrid({
+                waqiToken: credentials.waqiToken,
+                qweatherHost: credentials.qweatherHost,
+                qweatherToken: credentials.qweatherToken,
+                waitUntil,
+                cache,
+                now,
+                extraPoints: Array.isArray(extraPoints) ? extraPoints : getRegisteredAqiSnapshots(now()),
+            }),
+            isBorderTile && hasAppleAuth
+                ? fetchAppleOverlayPixels(url, reqHeaders, params.size)
+                : Promise.resolve(null),
+        ]);
         if (!gridEntry) return null;
 
         const rendered = await renderAqiTilePng({
@@ -258,8 +310,10 @@ export async function handleAirQualityTileRequest(c, { cache = globalThis.caches
             size: params.size,
             gridValues: gridEntry.values,
             landMask,
+            applePixels,
         });
         if (rendered.nonZeroPixels === 0) return null;
+        const borderComposite = isBorderTile ? (applePixels ? "apple" : "mainland-only") : "";
         const entry = {
             png: rendered.png,
             minAqi: rendered.minAqi,
@@ -267,15 +321,20 @@ export async function handleAirQualityTileRequest(c, { cache = globalThis.caches
             etag: buildEtag(params.z, params.x, params.y, rendered.png),
             source: gridEntry.source,
             stationCount: gridEntry.stationCount || 0,
+            borderComposite,
             cachedAt: now(),
         };
-        tileL1Set(cacheKey, entry);
-        if (cache) {
-            const putTask = writeTileToL2(cache, cacheKey, entry);
-            if (typeof waitUntil === "function") {
-                try { waitUntil(putTask); } catch { await putTask; }
-            } else {
-                await putTask;
+        // 跨境瓦片仅在带 Apple 鉴权（真实客户端）时写共享缓存，防止无鉴权探针把合成好的港澳台/邻国缓存覆写为纯大陆
+        const allowCacheWrite = !isBorderTile || hasAppleAuth;
+        if (allowCacheWrite) {
+            tileL1Set(cacheKey, entry);
+            if (cache) {
+                const putTask = writeTileToL2(cache, cacheKey, entry);
+                if (typeof waitUntil === "function") {
+                    try { waitUntil(putTask); } catch { await putTask; }
+                } else {
+                    await putTask;
+                }
             }
         }
         return entry;

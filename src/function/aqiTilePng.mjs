@@ -62,8 +62,146 @@ async function deflateZlib(raw) {
     return out;
 }
 
+async function inflateZlib(compressed) {
+    if (typeof DecompressionStream !== "function") {
+        return null;
+    }
+    const ds = new DecompressionStream("deflate");
+    const writer = ds.writable.getWriter();
+    const writePromise = writer.write(compressed).then(() => writer.close());
+    const reader = ds.readable.getReader();
+    const chunks = [];
+    let total = 0;
+    while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        chunks.push(value);
+        total += value.byteLength;
+    }
+    await writePromise;
+    const out = new Uint8Array(total);
+    let offset = 0;
+    for (const part of chunks) {
+        out.set(part, offset);
+        offset += part.byteLength;
+    }
+    return out;
+}
+
 /**
- * 将原始过滤扫描线封装为 16-bit 灰度 PNG（colorType=0, bitDepth=16, filter=0）。
+ * 解码 Apple 原厂 16-bit 灰度 agr PNG（colorType=0, bitDepth=16，支持 PNG Filter 0..4）为扁平 [alpha, val, ...] 字节数组。
+ * 用于跨境/沿海瓦片保留香港、澳门、台湾、日韩及东南亚原厂 AQI 图层；畸形/尺寸不符安全返回 null。
+ * @param {Uint8Array} pngBytes
+ * @param {number} expectedSize
+ * @returns {Promise<Uint8Array | null>}
+ */
+export async function decodeGrayscale16Png(pngBytes, expectedSize) {
+    if (!(pngBytes instanceof Uint8Array) || pngBytes.byteLength < 33) return null;
+    for (let i = 0; i < 8; i++) {
+        if (pngBytes[i] !== PNG_SIGNATURE[i]) return null;
+    }
+    const dv = new DataView(pngBytes.buffer, pngBytes.byteOffset, pngBytes.byteLength);
+    let off = 8;
+    let width = 0;
+    let height = 0;
+    let bitDepth = 0;
+    let colorType = -1;
+    const idatParts = [];
+    let idatTotal = 0;
+
+    while (off + 12 <= pngBytes.byteLength) {
+        const len = dv.getUint32(off, false);
+        if (off + 12 + len > pngBytes.byteLength) return null;
+        const c0 = pngBytes[off + 4];
+        const c1 = pngBytes[off + 5];
+        const c2 = pngBytes[off + 6];
+        const c3 = pngBytes[off + 7];
+        const dataStart = off + 8;
+        // IHDR
+        if (c0 === 73 && c1 === 72 && c2 === 68 && c3 === 82) {
+            if (len < 13) return null;
+            width = dv.getUint32(dataStart, false);
+            height = dv.getUint32(dataStart + 4, false);
+            bitDepth = pngBytes[dataStart + 8];
+            colorType = pngBytes[dataStart + 9];
+            if (width !== expectedSize || height !== expectedSize || bitDepth !== 16 || colorType !== 0) {
+                return null;
+            }
+        } else if (c0 === 73 && c1 === 68 && c2 === 65 && c3 === 84) {
+            // IDAT
+            idatParts.push(pngBytes.subarray(dataStart, dataStart + len));
+            idatTotal += len;
+        } else if (c0 === 73 && c1 === 69 && c2 === 78 && c3 === 68) {
+            // IEND
+            break;
+        }
+        off += 12 + len;
+    }
+
+    if (width !== expectedSize || height !== expectedSize || idatTotal === 0) return null;
+    const compressed = idatParts.length === 1 ? idatParts[0] : new Uint8Array(idatTotal);
+    if (idatParts.length > 1) {
+        let p = 0;
+        for (const part of idatParts) {
+            compressed.set(part, p);
+            p += part.byteLength;
+        }
+    }
+
+    const raw = await inflateZlib(compressed);
+    const stride = width * 2;
+    const expectedRaw = height * (stride + 1);
+    if (!raw || raw.byteLength < expectedRaw) return null;
+
+    const pixels = new Uint8Array(height * stride);
+    const bpp = 2;
+    for (let y = 0; y < height; y++) {
+        const srcRow = y * (stride + 1);
+        const filter = raw[srcRow];
+        const sOff = srcRow + 1;
+        const dOff = y * stride;
+        if (filter === 0) {
+            pixels.set(raw.subarray(sOff, sOff + stride), dOff);
+        } else if (filter === 1) {
+            for (let x = 0; x < stride; x++) {
+                const a = x >= bpp ? pixels[dOff + x - bpp] : 0;
+                pixels[dOff + x] = (raw[sOff + x] + a) & 0xff;
+            }
+        } else if (filter === 2) {
+            const pOff = dOff - stride;
+            for (let x = 0; x < stride; x++) {
+                const b = y > 0 ? pixels[pOff + x] : 0;
+                pixels[dOff + x] = (raw[sOff + x] + b) & 0xff;
+            }
+        } else if (filter === 3) {
+            const pOff = dOff - stride;
+            for (let x = 0; x < stride; x++) {
+                const a = x >= bpp ? pixels[dOff + x - bpp] : 0;
+                const b = y > 0 ? pixels[pOff + x] : 0;
+                pixels[dOff + x] = (raw[sOff + x] + ((a + b) >> 1)) & 0xff;
+            }
+        } else if (filter === 4) {
+            const pOff = dOff - stride;
+            for (let x = 0; x < stride; x++) {
+                const a = x >= bpp ? pixels[dOff + x - bpp] : 0;
+                const b = y > 0 ? pixels[pOff + x] : 0;
+                const c = x >= bpp && y > 0 ? pixels[pOff + x - bpp] : 0;
+                const p = a + b - c;
+                const pa = Math.abs(p - a);
+                const pb = Math.abs(p - b);
+                const pc = Math.abs(p - c);
+                const pr = pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+                pixels[dOff + x] = (raw[sOff + x] + pr) & 0xff;
+            }
+        } else {
+            return null;
+        }
+    }
+    return pixels;
+}
+
+/**
+ * 将原始过滤扫描线封装为 16-bit 灰度 PNG（colorType=0, bitDepth=16, filter=0，与 Apple 原厂编码 100% 一致）。
  * @param {Uint8Array} rawScanlines - 长度必须为 height * (width * 2 + 1)
  * @param {number} width
  * @param {number} height
@@ -130,7 +268,7 @@ export function aqiToAgrValueByte(aqi) {
  * 高精度像素级（512x512 / 256x256）中国大陆陆地蒙版光栅化器：
  * - 纯瓦片外快速返回 mode="empty"（< 0.1ms）；
  * - 纯内陆瓦片（无任何边界线穿过瓦片矩形且中心在内）快速返回 mode="full"（< 0.1ms）；
- * - 海岸线/国界瓦片使用 2x 垂直子行 + 水平解析覆盖度计算 1.0px 锐利抗锯齿 Alpha（对齐 Apple 原厂北美/日本锐度，彻底消除 20px 棉絮毛边且跨瓦片无缝）。
+ * - 海岸线/国界瓦片使用 4x 垂直子行 + 水平解析覆盖度计算 1.0px 丝滑抗锯齿 Alpha（对齐 Apple 原厂锐度，跨瓦片无缝）。
  * @param {number} z
  * @param {number} x
  * @param {number} y
@@ -154,7 +292,7 @@ export function rasterizeMainlandLandMask(z, x, y, size = 512) {
         return { mode: "empty", alpha: null, inside: 0, bounds };
     }
 
-    // 收集与瓦片纬度范围相交的边，同时判定是否有任意边与瓦片矩形真正相交（无交点则可走纯内陆/纯外部 O(1) 快速路径）
+    // 收集与瓦片纬度范围相交的边，同时判定是否有任意边与瓦片矩形真正相交
     const edgeYMin = [];
     const edgeYMax = [];
     const edgeXAtMin = [];
@@ -231,12 +369,13 @@ export function rasterizeMainlandLandMask(z, x, y, size = 512) {
     const rowAccum = new Float32Array(size);
     const xs = [];
     const pxPerDegLon = size / (east - west);
-    const subOffsets = [0.25, 0.75];
+    const subOffsets = [0.125, 0.375, 0.625, 0.875];
+    const subWeight = 63.75; // 255 / 4
     let inside = 0;
 
     for (let py = 0; py < size; py++) {
         rowAccum.fill(0);
-        for (let s = 0; s < 2; s++) {
+        for (let s = 0; s < 4; s++) {
             const lat = tileYToLat(y + (py + subOffsets[s]) / size, z);
             let bi = Math.floor((lat - south) * invLatSpan);
             if (bi < 0) bi = 0;
@@ -271,15 +410,15 @@ export function rasterizeMainlandLandMask(z, x, y, size = 512) {
                 const ix0 = Math.floor(fx0);
                 const ix1 = Math.floor(fx1);
                 if (ix0 === ix1) {
-                    if (ix0 < size) rowAccum[ix0] += (fx1 - fx0) * 127.5;
+                    if (ix0 < size) rowAccum[ix0] += (fx1 - fx0) * subWeight;
                 } else {
-                    rowAccum[ix0] += (1 - (fx0 - ix0)) * 127.5;
+                    rowAccum[ix0] += (1 - (fx0 - ix0)) * subWeight;
                     const endFull = ix1 < size ? ix1 : size;
                     for (let px = ix0 + 1; px < endFull; px++) {
-                        rowAccum[px] += 127.5;
+                        rowAccum[px] += subWeight;
                     }
                     if (ix1 < size) {
-                        rowAccum[ix1] += (fx1 - ix1) * 127.5;
+                        rowAccum[ix1] += (fx1 - ix1) * subWeight;
                     }
                 }
             }
@@ -301,16 +440,17 @@ export function rasterizeMainlandLandMask(z, x, y, size = 512) {
     return { mode: "mask", alpha, inside, bounds };
 }
 
+// 对齐 Apple 原厂瓦片陆地不透明度（实测原厂 CN_z4 / JP_z8 内陆像素 Alpha 全为 255，由 iOS 天气 Metal Shader 统一叠加半透明），
+// 确保深港/珠澳/东北-韩国等跨境合成处零亮度断层。
+export const AQI_TILE_LAND_ALPHA = 255;
+
 /**
- * 基于全局统一 1.5° 中国大陆 AQI 网格执行 Catmull-Rom 双三次采样、Bayer 4x4 消色带抖动与 512px 1px 锐利边界裁剪，
- * 编码为 Apple weather-map2 兼容的 16-bit 灰度 agr PNG。
- * @param {{ z: number, x: number, y: number, size?: number, gridValues: Float32Array, landMask?: ReturnType<typeof rasterizeMainlandLandMask> }} input
+ * 基于全局统一 0.125° 中国大陆 AQI 网格执行像素中心对齐 Catmull-Rom 双三次采样、Bayer 4x4 消色带抖动、
+ * 4x 海岸线抗锯齿裁剪，并在跨境瓦片无缝合成 Apple 原厂境外/港澳台像素，编码为 Apple weather-map2 16-bit 灰度 agr PNG。
+ * @param {{ z: number, x: number, y: number, size?: number, gridValues: Float32Array, landMask?: ReturnType<typeof rasterizeMainlandLandMask>, applePixels?: Uint8Array | null }} input
  * @returns {Promise<{ png: Uint8Array, minAqi: number, maxAqi: number, nonZeroPixels: number }>}
  */
-// 陆地叠加不透明度上限（216/255 ≈ 85%）：保留清晰色彩的同时让底图高德道路、水系与地名更通透，避免厚重荧光油漆感
-export const AQI_TILE_LAND_ALPHA = 216;
-
-export async function renderAqiTilePng({ z, x, y, size = 512, gridValues, landMask }) {
+export async function renderAqiTilePng({ z, x, y, size = 512, gridValues, landMask, applePixels = null }) {
     if (!gridValues || gridValues.length === 0) {
         throw new Error("Global AQI gridValues are required for rendering");
     }
@@ -320,7 +460,7 @@ export async function renderAqiTilePng({ z, x, y, size = 512, gridValues, landMa
         throw new Error("Tile has no Mainland China land pixels");
     }
 
-    // 在规则子网格上用 Catmull-Rom 双三次采样全局 0.15° 网格：z<=6 用 129×129 无混叠保留区县级城市纹理，z>=7 用 65×65（严格跨瓦片零接缝）
+    // 在规则子网格上用 Catmull-Rom 双三次采样全局 0.125° 网格：z<=6 用 129×129 无混叠保留区县级城市纹理，z>=7 用 65×65（跨瓦片严格零接缝）
     const valGridSize = z <= 6 ? 129 : 65;
     const cells = valGridSize - 1;
     const step = 1 / cells;
@@ -345,11 +485,12 @@ export async function renderAqiTilePng({ z, x, y, size = 512, gridValues, landMa
     let maxByte = 0;
     let nonZeroPixels = 0;
     const isFull = mode === "full";
+    const hasApple = !isFull && applePixels instanceof Uint8Array && applePixels.byteLength === size * size * 2;
 
     for (let py = 0; py < size; py++) {
         const rowOff = py * rowBytes;
-        raw[rowOff] = 0; // PNG Filter: None
-        const fy = py * invScale;
+        raw[rowOff] = 0; // PNG Filter: None（对齐 Apple 原厂编码）
+        const fy = (py + 0.5) * invScale;
         const gy0 = Math.min(cells - 1, fy | 0);
         const wy = fy - gy0;
         const wy0 = 1 - wy;
@@ -357,20 +498,48 @@ export async function renderAqiTilePng({ z, x, y, size = 512, gridValues, landMa
         const r1 = (gy0 + 1) * valGridSize;
         const bayerRow = (py & 3) << 2;
         const maskRowOff = py * size;
+        const appleRowOff = maskRowOff << 1;
 
         for (let px = 0; px < size; px++) {
             const a = isFull ? 255 : alpha[maskRowOff + px];
-            if (a === 0) continue;
+            if (a === 0) {
+                if (hasApple) {
+                    const ap = appleRowOff + (px << 1);
+                    const appleA = applePixels[ap];
+                    if (appleA > 0) {
+                        const appleV = applePixels[ap + 1];
+                        const p = rowOff + 1 + (px << 1);
+                        raw[p] = appleA;
+                        raw[p + 1] = appleV;
+                        if (appleV < minByte) minByte = appleV;
+                        if (appleV > maxByte) maxByte = appleV;
+                        nonZeroPixels++;
+                    }
+                }
+                continue;
+            }
 
-            const fx = px * invScale;
+            const fx = (px + 0.5) * invScale;
             const gx0 = Math.min(cells - 1, fx | 0);
             const wx = fx - gx0;
             const wx0 = 1 - wx;
             const i00 = r0 + gx0;
             const i01 = r1 + gx0;
-            const vFloat =
+            let vFloat =
                 (valGrid[i00] * wx0 + valGrid[i00 + 1] * wx) * wy0 +
                 (valGrid[i01] * wx0 + valGrid[i01 + 1] * wx) * wy;
+            let outA = a === 255 ? AQI_TILE_LAND_ALPHA : ((a * AQI_TILE_LAND_ALPHA + 127) / 255) | 0;
+
+            if (hasApple && a < 255) {
+                const ap = appleRowOff + (px << 1);
+                const appleA = applePixels[ap];
+                if (appleA > 0) {
+                    const appleV = applePixels[ap + 1];
+                    const t = a / 255;
+                    vFloat = appleV * (1 - t) + vFloat * t;
+                    outA = outA >= appleA ? outA : appleA;
+                }
+            }
 
             if (vFloat < minByte) minByte = vFloat;
             if (vFloat > maxByte) maxByte = vFloat;
@@ -378,7 +547,7 @@ export async function renderAqiTilePng({ z, x, y, size = 512, gridValues, landMa
             const dithered = vFloat + BAYER_4X4[bayerRow | (px & 3)];
             const vByte = dithered >= 254.5 ? 255 : dithered <= 0 ? 0 : (dithered + 0.5) | 0;
             const p = rowOff + 1 + (px << 1);
-            raw[p] = a === 255 ? AQI_TILE_LAND_ALPHA : ((a * AQI_TILE_LAND_ALPHA + 127) / 255) | 0;
+            raw[p] = outA;
             raw[p + 1] = vByte;
             nonZeroPixels++;
         }
