@@ -315,10 +315,11 @@ function getSmoothChinaDem(activeMask) {
     if (smoothDemCache) return smoothDemCache;
     const { elev: rawElev, prominence: rawProm } = getChinaElevationDem();
     const { LAT_MIN, LON_MIN, STEP, ROWS, COLS } = AQI_GRID_SPEC;
-    const elevSoft = smoothDemField(rawElev, 1);
-    const elev = smoothDemField(elevSoft, 1); // 2 passes total
-    const elevMacro = smoothDemField(elev, 5); // ~40 km regional elevation baseline
-    const prominence = smoothDemField(rawProm, 2);
+    // V10 锐利地形阻隔与中尺度带通起伏：1 次轻量平滑保留真实 11–20 km 山麓/河谷边界（由渲染层双三次保丝滑），
+    // 叠加双八度大气涡旋形成自然谷脊层次，消除大面积死板纯色与软边喷枪感。
+    const elev = smoothDemField(rawElev, 1);
+    const elevMacro = smoothDemField(elev, 5); // ~35 km regional elevation baseline
+    const prominence = smoothDemField(rawProm, 1);
     const microField = new Float32Array(ROWS * COLS);
 
     for (let r = 0; r < ROWS; r++) {
@@ -329,13 +330,13 @@ function getSmoothChinaDem(activeMask) {
             if (activeMask && activeMask[idx] !== 1) continue;
             const lon = LON_MIN + c * STEP;
             // 带通真实地形起伏：河谷/盆地凹地 > 0（微弱积聚），丘陵/山脊 < 0（微弱洁净）
-            const dElev = elevMacro[idx] - elevSoft[idx];
-            const relief = dElev / (120 + Math.abs(dElev));
-            // 确定性双八度 C2 连续大气微扰（~51 km + ~25 km，略呈东西盛行西风展布，零均值）
+            const dElev = elevMacro[idx] - elev[idx];
+            const relief = dElev / (85 + Math.abs(dElev));
+            // 确定性双八度 C2 连续大气微扰（~42 km + ~18 km，略呈东西盛行西风展布，零均值）
             const eddy =
-                0.65 * smoothValueNoise2D(lat / 0.46, lon / 0.58, 17) +
-                0.35 * smoothValueNoise2D(lat / 0.22, lon / 0.28, 53);
-            microField[idx] = 0.55 * relief + 0.45 * eddy;
+                0.60 * smoothValueNoise2D(lat / 0.38, lon / 0.48, 17) +
+                0.40 * smoothValueNoise2D(lat / 0.16, lon / 0.20, 53);
+            microField[idx] = 0.50 * relief + 0.50 * eddy;
         }
     }
 
@@ -1084,7 +1085,7 @@ export function interpolateStationsToFineGrid(stations, { official = false } = {
         }
     }
     const globalMean = Math.min(500, Math.max(0, globalSum / n));
-    const bgSigmaKm = 155;
+    const bgSigmaKm = 135;
     const cwBlur = trueCircularGaussianBlur2D(cw, cRows, cCols, LAT_MIN, cStep, bgSigmaKm);
     const cvBlur = trueCircularGaussianBlur2D(cv, cRows, cCols, LAT_MIN, cStep, bgSigmaKm);
     const bgCoarse = new Float32Array(cRows * cCols);
@@ -1092,22 +1093,23 @@ export function interpolateStationsToFineGrid(stations, { official = false } = {
         bgCoarse[i] = (cvBlur[i] + 0.002 * globalMean) / (cwBlur[i] + 0.002);
     }
 
-    // 2. V9 紧凑地形感知真圆形双尺度核（仅在陆地活跃掩码计算）：
-    // 收紧城市核（14 km / 32 km）减轻大团喷枪雾感，平滑 120 m 地形软膝响应中等丘陵/河谷且无放大麻点
+    // 2. V10 陡峭局部主导地形核（去雾核心）：
+    // p=6 陡峭城市核（11 km）+ 压低长尾羽流（26 km, gain 0.16），将相邻污染区模糊过渡带从 ~40 km 压缩到 ~13 km，
+    // 80 m 地形软膝更清晰贴合真实山脊/谷地边界，彻底减轻大团高斯喷枪雾感。
     const wAcc = new Float32Array(totalCells);
     const vAcc = new Float32Array(totalCells);
     const wNear = new Float32Array(totalCells);
 
-    const rMaxKm = 110;
+    const rMaxKm = 105;
     const rMaxSq = rMaxKm * rMaxKm;
     const invRMaxSq = 1 / rMaxSq;
-    const elevDeadzone = 120;
-    const barrierKmPerM = 0.072;
-    const invCoreSq = 1 / (14 * 14);
-    const invPlumeSq = 1 / (32 * 32);
-    const coreGain = 2.6;
-    const plumeGain = 0.36;
-    const bgPrior = 0.04;
+    const elevDeadzone = 80;
+    const barrierKmPerM = 0.085;
+    const invCoreSq = 1 / (11 * 11);
+    const invPlumeSq = 1 / (26 * 26);
+    const coreGain = 3.2;
+    const plumeGain = 0.16;
+    const bgPrior = 0.03;
 
     const cellLatKm = STEP * 110.574;
     const radRows = Math.ceil(rMaxKm / cellLatKm);
@@ -1157,13 +1159,13 @@ export function interpolateStationsToFineGrid(stations, { official = false } = {
                 const u = 1 - dHorizSq * invRMaxSq;
                 const taper = u * u;
                 const kCore = 1 / (1 + dEffSq * invCoreSq);
-                const kCore2 = kCore * kCore;
+                const kCore3 = kCore * kCore * kCore;
                 const kPlume = 1 / (1 + dEffSq * invPlumeSq);
-                const w = (kCore2 * coreGain + kPlume * kPlume * plumeGain) * taper * stWeight;
+                const w = (kCore3 * coreGain + kPlume * kPlume * plumeGain) * taper * stWeight;
 
                 wAcc[idx] += w;
                 vAcc[idx] += w * sAqi;
-                wNear[idx] += kCore2 * stWeight;
+                wNear[idx] += kCore3 * stWeight;
             }
         }
     }
@@ -1203,13 +1205,13 @@ export function interpolateStationsToFineGrid(stations, { official = false } = {
                 val = 22 + (val - 22) * factor;
             }
 
-            // V9 站点锁定零均值微小自然肌理（真实中尺度谷脊起伏 + C2 平滑大气涡旋）：
-            // 站点处强衰减（< ±0.8 AQI 保真），插值空白区提供柔和自然过渡，打破大面积死板纯色且无任何磨砂颗粒
+            // V10 站点锁定零均值有机肌理（真实中尺度谷脊起伏 + 双八度 C2 平滑大气涡旋）：
+            // 站点处强衰减（< ±1.0 AQI 保真），插值空白区适度放大至 ±3.5..7 AQI，与渲染层域扭曲联动呈现自然层次
             if (val > 4) {
-                const stationAnchor = wNear[idx] / (wNear[idx] + 0.55);
-                const interpGap = 1 - 0.85 * stationAnchor;
+                const stationAnchor = wNear[idx] / (wNear[idx] + 0.65);
+                const interpGap = 1 - 0.86 * stationAnchor;
                 const lowFade = val < 10 ? (val - 4) / 6 : 1;
-                const amp = Math.min(5.8, 2.4 + 0.042 * val) * interpGap * lowFade;
+                const amp = Math.min(8.5, 3.8 + 0.06 * val) * interpGap * lowFade;
                 val += microField[idx] * amp;
             }
 

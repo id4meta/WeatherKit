@@ -40,7 +40,7 @@ export const AQI_GRID_LIMITS = {
     STATION_MAX_AGE_MS: 6 * 3600 * 1000,
 };
 
-export const GLOBAL_GRID_CACHE_KEY = "https://cache.internal/weatherkit/aqi-grid/v7/cn-0p1-3";
+export const GLOBAL_GRID_CACHE_KEY = "https://cache.internal/weatherkit/aqi-grid/v7/cn-0p1-4";
 export const GLOBAL_GRID_BUILD_LOCK_KEY = "https://cache.internal/weatherkit/aqi-grid-lock/v1";
 
 export function isPrimaryQualitySource(source) {

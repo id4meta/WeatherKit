@@ -1,5 +1,5 @@
 import { getChinaMainlandHighResPolygons, pointInFlatRing } from "./chinaMainlandHighRes.mjs";
-import { sampleGlobalAqiBicubic } from "./aqiTileGridStore.mjs";
+import { AQI_GRID_SPEC, sampleGlobalAqiBicubic } from "./aqiTileGridStore.mjs";
 
 const PNG_SIGNATURE = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
 const CRC_TABLE = new Uint32Array(256);
@@ -554,8 +554,38 @@ export function rasterizeMainlandLandMask(z, x, y, size = 512) {
 // 确保深港/珠澳/东北-韩国等跨境合成处零亮度断层。
 export const AQI_TILE_LAND_ALPHA = 255;
 
+function tileHash2D(ix, iy, seed) {
+    let h = Math.imul(ix, 374761393) ^ Math.imul(iy, 668265263) ^ Math.imul(seed, 1442695041);
+    h = Math.imul(h ^ (h >>> 13), 1274126177);
+    h = h ^ (h >>> 16);
+    return ((h >>> 0) / 2147483647.5) - 1;
+}
+
+function tileSmoothNoise2D(x, y, seed) {
+    const x0 = Math.floor(x);
+    const y0 = Math.floor(y);
+    const fx = x - x0;
+    const fy = y - y0;
+    const u = fx * fx * fx * (fx * (fx * 6 - 15) + 10);
+    const v = fy * fy * fy * (fy * (fy * 6 - 15) + 10);
+    const n00 = tileHash2D(x0, y0, seed);
+    const n10 = tileHash2D(x0 + 1, y0, seed);
+    const n01 = tileHash2D(x0, y0 + 1, seed);
+    const n11 = tileHash2D(x0 + 1, y0 + 1, seed);
+    const nx0 = n00 + (n10 - n00) * u;
+    const nx1 = n01 + (n11 - n01) * u;
+    return nx0 + (nx1 - nx0) * v;
+}
+
+const GRID_LAT_MIN = AQI_GRID_SPEC.LAT_MIN;
+const GRID_LON_MIN = AQI_GRID_SPEC.LON_MIN;
+const GRID_INV_STEP = 1 / AQI_GRID_SPEC.STEP;
+const GRID_MAX_R = AQI_GRID_SPEC.ROWS - 2;
+const GRID_MAX_C = AQI_GRID_SPEC.COLS - 2;
+const GRID_COLS = AQI_GRID_SPEC.COLS;
+
 /**
- * 基于全局统一 0.1° 中国大陆 AQI 网格执行像素中心对齐 Catmull-Rom 双三次采样、
+ * 基于全局统一 0.1° 中国大陆 AQI 网格执行地理流场域扭曲 + Catmull-Rom 双三次采样 + 细尺度有机微肌理、
  * 4x 海岸线抗锯齿裁剪，并在跨境瓦片无缝合成 Apple 原厂境外/港澳台像素，编码为 Apple weather-map2 16-bit 灰度 agr PNG。
  * @param {{ z: number, x: number, y: number, size?: number, gridValues: Float32Array | Uint16Array, landMask?: ReturnType<typeof rasterizeMainlandLandMask>, applePixels?: Uint8Array | null }} input
  * @returns {Promise<{ png: Uint8Array, minAqi: number, maxAqi: number, nonZeroPixels: number }>}
@@ -570,23 +600,68 @@ export async function renderAqiTilePng({ z, x, y, size = 512, gridValues, landMa
         throw new Error("Tile has no Mainland China land pixels");
     }
 
-    // 匹配全局 0.1° 地形网格 Nyquist 频率的自适应双三次采样密度（全层级每 0.1° 网格均 ≥ 1.15 次采样，零细节损失且高缩放提速 4–15×）：
-    // z<=4 (225 格): 257×257；z=5 (112 格): 129×129；z=6 (56 格): 65×65；z=7 (28 格): 33×33；z>=8 (≤14 格): 17×17
-    const valGridSize = z <= 4 ? 257 : z === 5 ? 129 : z === 6 ? 65 : z === 7 ? 33 : 17;
+    // V10 细尺度域扭曲采样网格密度（2–8 km 分辨率，让 z=5..8 清晰展现自然不规则污染边界与细碎风带肌理，单瓦片仅 ~2–4ms）：
+    // z<=4: 257；z=5: 161；z=6: 129；z=7: 97；z>=8: 65
+    const valGridSize = z <= 4 ? 257 : z === 5 ? 161 : z === 6 ? 129 : z === 7 ? 97 : 65;
     const cells = valGridSize - 1;
     const step = 1 / cells;
     const dLon = (bounds.east - bounds.west) * step;
     const scaleToByte = 255 / 500;
+    const isU16 = gridValues instanceof Uint16Array;
     const valGrid = new Float32Array(valGridSize * valGridSize);
 
     for (let gy = 0; gy < valGridSize; gy++) {
         const lat = tileYToLat(y + gy * step, z);
         if (lat < 17.0 || lat > 55.5) continue;
         const rowOff = gy * valGridSize;
+        let gr = Math.floor((lat - GRID_LAT_MIN) * GRID_INV_STEP);
+        if (gr < 0) gr = 0;
+        else if (gr > GRID_MAX_R) gr = GRID_MAX_R;
+        const gRow0 = gr * GRID_COLS;
+        const gRow1 = gRow0 + GRID_COLS;
+        const latW1 = lat / 0.22;
+        const latW2 = lat / 0.085;
+        const latF1 = lat / 0.075;
+        const latF2 = lat / 0.038;
+
         for (let gx = 0; gx < valGridSize; gx++) {
             const lon = bounds.west + gx * dLon;
             if (lon < 72.0 || lon > 137.0) continue;
-            valGrid[rowOff + gx] = sampleGlobalAqiBicubic(gridValues, lat, lon) * scaleToByte;
+
+            // 1. 纯地理 (lat, lon) 双八度平滑域扭曲（~24 km + ~9.5 km，最大偏移 ~5 km）：
+            // 将规整圆形晕染边界自然揉成云带/谷地形态，纯常数场保持 100% 不变且跨瓦片数学零拼缝。
+            const lonW1 = lon / 0.28;
+            const lonW2 = lon / 0.105;
+            const wLat = lat + (0.7 * tileSmoothNoise2D(latW1, lonW1, 101) + 0.3 * tileSmoothNoise2D(latW2, lonW2, 211)) * 0.044;
+            const wLon = lon + (0.7 * tileSmoothNoise2D(latW1, lonW1, 307) + 0.3 * tileSmoothNoise2D(latW2, lonW2, 409)) * 0.056;
+            let aqi = sampleGlobalAqiBicubic(gridValues, wLat, wLon);
+
+            // 2. 纯地理局部活跃度门控的 4–8 km 平滑有机微肌理（非像素噪点，常数场 localSpan=0 零改动）：
+            let gc = Math.floor((lon - GRID_LON_MIN) * GRID_INV_STEP);
+            if (gc < 0) gc = 0;
+            else if (gc > GRID_MAX_C) gc = GRID_MAX_C;
+            const c00 = gridValues[gRow0 + gc];
+            const c01 = gridValues[gRow0 + gc + 1];
+            const c10 = gridValues[gRow1 + gc];
+            const c11 = gridValues[gRow1 + gc + 1];
+            let lo = c00 < c01 ? c00 : c01;
+            if (c10 < lo) lo = c10;
+            if (c11 < lo) lo = c11;
+            let hi = c00 > c01 ? c00 : c01;
+            if (c10 > hi) hi = c10;
+            if (c11 > hi) hi = c11;
+            const localSpan = isU16 ? (hi - lo) * 0.1 : hi - lo;
+
+            if (localSpan > 0.05 && aqi > 4) {
+                const activity = localSpan >= 1.6 ? 1 : (localSpan - 0.05) / 1.55;
+                const fine = 0.65 * tileSmoothNoise2D(latF1, lon / 0.095, 521) + 0.35 * tileSmoothNoise2D(latF2, lon / 0.048, 631);
+                const fineAmp = Math.min(4.2, 1.5 + 0.025 * aqi) * activity;
+                aqi += fine * fineAmp;
+                if (aqi < 0) aqi = 0;
+                else if (aqi > 500) aqi = 500;
+            }
+
+            valGrid[rowOff + gx] = aqi * scaleToByte;
         }
     }
 

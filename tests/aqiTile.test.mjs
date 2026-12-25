@@ -21,6 +21,7 @@ import {
     WAQI_CHINA_REGIONS,
 } from "../src/function/aqiTileGrid.mjs";
 import { AQI_TILE_LAND_ALPHA, aqiToAgrValueByte, crc32, decodeGrayscale16Png as decodeRuntimeGrayscale16Png, encodeGrayscale16Png, rasterizeMainlandLandMask, renderAqiTilePng, tileBounds } from "../src/function/aqiTilePng.mjs";
+import { GLOBAL_GRID_BUILD_LOCK_KEY, GLOBAL_GRID_CACHE_KEY } from "../src/function/aqiTileGridStore.mjs";
 import { clearAqiTileL1Cache, handleAirQualityTileRequest, parseAirQualityTileParams } from "../src/function/aqiTileHandler.mjs";
 import { registerAqiSnapshotProvider } from "../src/function/runtimeGuards.mjs";
 import { checkAccess } from "../src/runtime/authMiddleware.mjs";
@@ -1193,7 +1194,7 @@ test("V9.1 WAQI concurrency cap (<=3), transient 429 retry recovery, and L2 cold
     const cache = createMockCache();
     // Seed an active L2 build lock as if peer tile #0 just started building
     await cache.put(
-        new Request("https://cache.internal/weatherkit/aqi-grid-lock/v1", { method: "GET" }),
+        new Request(GLOBAL_GRID_BUILD_LOCK_KEY, { method: "GET" }),
         new Response("1", { status: 200, headers: { "X-Lock-Until": String(nowMs + 6000) } }),
     );
     // Simulate peer publishing the finished L2 binary grid 120ms later
@@ -1202,7 +1203,7 @@ test("V9.1 WAQI concurrency cap (<=3), transient 429 retry recovery, and L2 cold
     for (let i = 0; i < peerGrid.length; i++) packed[i] = Math.round(peerGrid[i] * 10);
     setTimeout(() => {
         cache.put(
-            new Request("https://cache.internal/weatherkit/aqi-grid/v7/cn-0p1-3", { method: "GET" }),
+            new Request(GLOBAL_GRID_CACHE_KEY, { method: "GET" }),
             new Response(new Uint8Array(packed.buffer), {
                 status: 200,
                 headers: { "X-Cached-At": String(nowMs), "X-Grid-Source": "waqi+qw", "X-Station-Count": "950" },
@@ -1229,4 +1230,35 @@ test("V9.1 WAQI concurrency cap (<=3), transient 429 retry recovery, and L2 cold
     } finally {
         globalThis.fetch = origFetch;
     }
+});
+
+test("V10 steep boundary contrast, domain-warped contours, and seamless high-zoom detail", async () => {
+    // 1. Steep p=6 kernel holds high contrast across a 40 km boundary (110 vs 35) instead of 40 km blurry fog
+    const pair = [
+        { lat: 31.2, lon: 120.0, aqi: 110 },
+        { lat: 31.2, lon: 120.42, aqi: 35 },
+    ];
+    const grid = interpolateStationsToFineGrid(pair, { official: true });
+    const nearHigh = sampleGlobalAqiBicubic(grid, 31.2, 120.0 + 10 / 95); // 10 km from 110
+    const nearLow = sampleGlobalAqiBicubic(grid, 31.2, 120.0 + 30 / 95);  // 10 km from 35
+    assert.ok(nearHigh >= 98, `10km from 110 hotspot must stay crisp (>= 98), got ${nearHigh.toFixed(1)}`);
+    assert.ok(nearLow <= 48, `10km from 35 clean station must stay crisp (<= 48), got ${nearLow.toFixed(1)}`);
+    assert.ok(nearHigh - nearLow >= 55, `Sharp boundary contrast across middle 20km must be >= 55 AQI, got ${(nearHigh - nearLow).toFixed(1)}`);
+
+    // 2. Adjacent z=6 tiles with V10 domain warping & 4-8 km organic filaments stay mathematically seamless (<= 2 bytes)
+    const left = decodeGrayscale16Png((await renderAqiTilePng({ z: 6, x: 52, y: 26, size: 512, gridValues: grid })).png).raw;
+    const right = decodeGrayscale16Png((await renderAqiTilePng({ z: 6, x: 53, y: 26, size: 512, gridValues: grid })).png).raw;
+    const rowBytes = 512 * 2 + 1;
+    let maxSeamDiff = 0;
+    let compared = 0;
+    for (let py = 0; py < 512; py++) {
+        const lOff = py * rowBytes + 1 + 511 * 2;
+        const rOff = py * rowBytes + 1;
+        if (left[lOff] === AQI_TILE_LAND_ALPHA && right[rOff] === AQI_TILE_LAND_ALPHA) {
+            compared++;
+            maxSeamDiff = Math.max(maxSeamDiff, Math.abs(left[lOff + 1] - right[rOff + 1]));
+        }
+    }
+    assert.ok(compared > 200);
+    assert.ok(maxSeamDiff <= 2, `V10 domain-warped z=6 seam diff must be <= 2 bytes, got ${maxSeamDiff}`);
 });
