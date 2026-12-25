@@ -42,7 +42,8 @@ export const AQI_GRID_LIMITS = {
     HARD_TTL_MS: 5400 * 1000, // 90 min
     DEGRADED_SOFT_TTL_MS: 180 * 1000, // 3 min（降级底场快速自愈，避免长期滞留）
     DEGRADED_HARD_TTL_MS: 300 * 1000, // 5 min
-    CNEMC_TIMEOUT_MS: 14000,
+    CNEMC_TIMEOUT_MS: 7500,
+    CNEMC_BG_TIMEOUT_MS: 24000,
     WAQI_TIMEOUT_MS: 5000,
     OPEN_METEO_BATCH_SIZE: 180,
     OPEN_METEO_TIMEOUT_MS: 4500,
@@ -58,7 +59,7 @@ export const AQI_GRID_LIMITS = {
 const CNEMC_LIVE_ENDPOINT = "https://air.cnemc.cn:18007/HourChangesPublish/GetAllAQIPublishLive";
 const WAQI_MAP_BOUNDS_ENDPOINT = "https://api.waqi.info/v2/map/bounds/";
 const OPEN_METEO_ENDPOINT = "https://air-quality-api.open-meteo.com/v1/air-quality";
-const GLOBAL_GRID_CACHE_KEY = "https://cache.internal/weatherkit/aqi-grid/v6/cn-0p1-1";
+const GLOBAL_GRID_CACHE_KEY = "https://cache.internal/weatherkit/aqi-grid/v6/cn-0p1-2";
 const QW_BUNDLE_CACHE_PREFIX = "https://cache.internal/weatherkit/aqi-cal-bundle/v4c/";
 
 // 10 个按站点密度均衡切分的微重叠区块（按 uid 去重），避开 WAQI 单框返回上限，东部/中部地级市与区县站完整保留
@@ -458,7 +459,7 @@ async function fetchQWeatherCalibrationPoints({ qweatherHost, qweatherToken, cac
  * @param {{ now?: () => number }} [opts]
  * @returns {Promise<Array<{ lat: number, lon: number, aqi: number }>>}
  */
-export async function fetchCnemcChinaStations({ now = Date.now } = {}) {
+export async function fetchCnemcChinaStations({ now = Date.now, timeoutMs = AQI_GRID_LIMITS.CNEMC_TIMEOUT_MS, tripBreakerOnTimeout = false } = {}) {
     const nowMs = now();
     if (cnemcBreakerUntil && nowMs < cnemcBreakerUntil) return [];
 
@@ -477,7 +478,7 @@ export async function fetchCnemcChinaStations({ now = Date.now } = {}) {
                 },
                 body: "",
             },
-            AQI_GRID_LIMITS.CNEMC_TIMEOUT_MS,
+            timeoutMs,
         );
         const status = Number(res?.statusCode ?? res?.status);
         if (res?.ok === false || (Number.isFinite(status) && (status < 200 || status >= 300))) {
@@ -531,8 +532,12 @@ export async function fetchCnemcChinaStations({ now = Date.now } = {}) {
         }
         return [...byCode.values()];
     } catch (error) {
-        cnemcBreakerUntil = now() + AQI_GRID_LIMITS.BREAKER_TTL_MS;
-        console.warn("aqiGrid cnemc error:", sanitizeErrorMessage(error));
+        const msg = sanitizeErrorMessage(error);
+        const isTimeout = /timed out|abort/i.test(msg);
+        if (!isTimeout || tripBreakerOnTimeout) {
+            cnemcBreakerUntil = now() + AQI_GRID_LIMITS.BREAKER_TTL_MS;
+        }
+        console.warn("aqiGrid cnemc error:", msg);
         return [];
     }
 }
@@ -1345,7 +1350,7 @@ export async function getGlobalChinaAqiGrid({
 } = {}) {
     const nowMs = now();
 
-    const buildFreshGrid = async () => {
+    const buildFreshGrid = async ({ background = false } = {}) => {
         const cleanUserPins = [];
         if (Array.isArray(extraPoints)) {
             for (const ep of extraPoints) {
@@ -1355,11 +1360,15 @@ export async function getGlobalChinaAqiGrid({
             }
         }
 
-        // Tier 1（主源）：中国环境监测总站 CNEMC 官方实时国控网（1 次请求，全 341 市 1500+ 站原生 HJ 633-2012 国标，0 和风配额消耗）
-        const cnemcStations = await fetchCnemcChinaStations({ now });
+        // Tier 1（主源）：中国环境监测总站 CNEMC 官方实时国控网（前台 7.5s 快速返回，后台 SWR/升格放宽至 24s 确保跨洋节点也能完整拉齐 1580+ 站）
+        const cnemcStations = await fetchCnemcChinaStations({
+            now,
+            timeoutMs: background ? AQI_GRID_LIMITS.CNEMC_BG_TIMEOUT_MS : AQI_GRID_LIMITS.CNEMC_TIMEOUT_MS,
+            tripBreakerOnTimeout: background,
+        });
 
-        // 冷态 POP 并发防惊群二次短路
-        if (gridL1 && now() < gridL1.cachedAt + AQI_GRID_LIMITS.SOFT_TTL_MS) {
+        // 仅当同行已写入高精 CNEMC 时才短路，避免降级 waqi+qw 拦截 CNEMC 升格
+        if (gridL1 && gridL1.source === "cnemc" && now() < gridL1.cachedAt + AQI_GRID_LIMITS.SOFT_TTL_MS) {
             return gridL1;
         }
 
@@ -1379,6 +1388,10 @@ export async function getGlobalChinaAqiGrid({
                 gridL1 = earlyPeerL2;
                 return earlyPeerL2;
             }
+            // 后台纯 CNEMC 升格失败时直接返回，不反写降级网格覆盖 L1/L2
+            if (background && gridL1 && now() < gridL1.cachedAt + AQI_GRID_LIMITS.HARD_TTL_MS) {
+                return gridL1;
+            }
 
             // Tier 2（降级）：WAQI 官方国控站 + 27 城和风 CN-MEE 官方同化
             const hasWaqi = typeof waqiToken === "string" && waqiToken.trim().length > 0;
@@ -1389,7 +1402,7 @@ export async function getGlobalChinaAqiGrid({
             const qwStations = qwResult.anchors;
             const userPins = qwResult.userPins;
 
-            if (gridL1 && now() < gridL1.cachedAt + AQI_GRID_LIMITS.SOFT_TTL_MS) {
+            if (gridL1 && gridL1.source === "cnemc" && now() < gridL1.cachedAt + AQI_GRID_LIMITS.SOFT_TTL_MS) {
                 return gridL1;
             }
 
@@ -1439,13 +1452,18 @@ export async function getGlobalChinaAqiGrid({
         const entry = { values, cachedAt: now(), source, stationCount };
         gridL1 = entry;
         await writeGlobalGridToL2(cache, entry, waitUntil);
+
+        // 前台 CNEMC 仅因 7.5s 超时而暂用降级底场时，通过 waitUntil 后台 24s 自动升格为全 341 市 CNEMC 网格
+        if (!background && source !== "cnemc" && (!cnemcBreakerUntil || now() >= cnemcBreakerUntil) && typeof waitUntil === "function") {
+            waitUntil(buildFreshGrid({ background: true }).catch(() => {}));
+        }
         return entry;
     };
 
-    const runBuild = () => {
-        if (isWorkersRuntime()) return buildFreshGrid();
+    const runBuild = (opts) => {
+        if (isWorkersRuntime()) return buildFreshGrid(opts);
         if (gridInflight) return gridInflight;
-        const task = buildFreshGrid();
+        const task = buildFreshGrid(opts);
         gridInflight = task;
         task.then(
             () => { if (gridInflight === task) gridInflight = null; },
@@ -1460,7 +1478,7 @@ export async function getGlobalChinaAqiGrid({
         const l1Soft = gridL1.source === "cnemc" ? AQI_GRID_LIMITS.SOFT_TTL_MS : AQI_GRID_LIMITS.DEGRADED_SOFT_TTL_MS;
         if (nowMs < gridL1.cachedAt + l1Hard) {
             if (nowMs >= gridL1.cachedAt + l1Soft && typeof waitUntil === "function") {
-                waitUntil(runBuild().catch(() => {}));
+                waitUntil(runBuild({ background: true }).catch(() => {}));
             }
             return gridL1;
         }
@@ -1472,11 +1490,11 @@ export async function getGlobalChinaAqiGrid({
         gridL1 = l2;
         const l2Soft = l2.source === "cnemc" ? AQI_GRID_LIMITS.SOFT_TTL_MS : AQI_GRID_LIMITS.DEGRADED_SOFT_TTL_MS;
         if (nowMs >= l2.cachedAt + l2Soft && typeof waitUntil === "function") {
-            waitUntil(runBuild().catch(() => {}));
+            waitUntil(runBuild({ background: true }).catch(() => {}));
         }
         return l2;
     }
 
-    // 3. 实时构建全局 0.125° 超清网格
-    return runBuild();
+    // 3. 实时构建全局 0.1° 超清地形网格
+    return runBuild({ background: false });
 }
