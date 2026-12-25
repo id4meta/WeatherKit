@@ -1621,8 +1621,17 @@ export async function InjectAirQuality(airQuality, Settings, Caches, enviroments
         (weatherKitComparisonEarly === AirQuality.Config.CompareCategoryIndexes.UNKNOWN ||
             Boolean(Settings?.AirQuality?.Comparison?.ReplaceWhenCurrentChange));
     let prefetchedYesterday;
-    if (willLikelyNeedComparison) {
-        const compProvider = Settings?.AirQuality?.Comparison?.Yesterday?.IndexProvider;
+    const compProvider = Settings?.AirQuality?.Comparison?.Yesterday?.IndexProvider;
+    const usesQWeatherComparison =
+        compProvider === "QWeather" ||
+        (compProvider === "Calculate" && (!Settings?.AirQuality?.Comparison?.Yesterday?.PollutantsProvider || Settings?.AirQuality?.Comparison?.Yesterday?.PollutantsProvider === "QWeather"));
+    const honoQWeatherYesterday =
+        usesQWeatherComparison && typeof enviroments?.qWeather?.getPrefetchedYesterdayAirQuality === "function"
+            ? enviroments.qWeather.getPrefetchedYesterdayAirQuality()
+            : null;
+    if (honoQWeatherYesterday) {
+        prefetchedYesterday = { provider: "QWeather", promise: honoQWeatherYesterday };
+    } else if (willLikelyNeedComparison) {
         if (!compProvider || compProvider === "ColorfulCloudsCN" || compProvider === "ColorfulCloudsUS") {
             const useUsa = compProvider !== "ColorfulCloudsCN";
             if (typeof enviroments?.colorfulClouds?.YesterdayAirQuality === "function") {
@@ -1630,10 +1639,7 @@ export async function InjectAirQuality(airQuality, Settings, Caches, enviroments
                 promise.catch(() => {});
                 prefetchedYesterday = { provider: "ColorfulClouds", useUsa, promise };
             }
-        } else if (
-            compProvider === "QWeather" ||
-            (compProvider === "Calculate" && (!Settings?.AirQuality?.Comparison?.Yesterday?.PollutantsProvider || Settings?.AirQuality?.Comparison?.Yesterday?.PollutantsProvider === "QWeather"))
-        ) {
+        } else if (usesQWeatherComparison) {
             if (typeof enviroments?.qWeather?.YesterdayAirQuality === "function") {
                 const setQWeatherCacheEarly = qweatherCache => {
                     if (enviroments.__injectBudget?.expired) return;

@@ -2050,9 +2050,29 @@ export default class QWeather {
     }
 
     #currentAirQualityCache = new Map();
+    #yesterdayAirQualityPrefetch = null;
 
     prefetchAirQualityCurrent(forcePrimaryPollutant = true) {
         return this.CurrentAirQuality(forcePrimaryPollutant).catch(() => undefined);
+    }
+
+    /**
+     * 在 Hono 入口与 Apple 回源并行预热城市网格与昨日空气质量（请求级实例内复用同一 Promise，
+     * Workers 下跨请求零共享且同请求内绝不重复下载 500 KB 城市网格或重复请求 /v7/historical/air）。
+     */
+    prefetchYesterdayAirQuality(qweatherCache, setCache) {
+        if (!this.#yesterdayAirQualityPrefetch) {
+            this.#yesterdayAirQualityPrefetch = QWeather.GetLocationsGrid(qweatherCache, setCache, this.waitUntil).then(grid => {
+                const locInfo = QWeather.GetLocationInfo(grid, this.latitude, this.longitude);
+                return this.YesterdayAirQuality(locInfo);
+            });
+            this.#yesterdayAirQualityPrefetch.catch(() => {});
+        }
+        return this.#yesterdayAirQualityPrefetch;
+    }
+
+    getPrefetchedYesterdayAirQuality() {
+        return this.#yesterdayAirQualityPrefetch;
     }
 
     async CurrentAirQuality(forcePrimaryPollutant = true) {

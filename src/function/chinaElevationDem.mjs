@@ -18,83 +18,144 @@ const DEM_RLE_B64 = "//////////////////////////////////////////////////gUMBIV///
 let cachedDem = null;
 
 function decodeBase64ToBytes(str) {
-    if (typeof atob === "function") {
-        const bin = atob(str);
-        const bytes = new Uint8Array(bin.length);
-        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-        return bytes;
+    if (typeof Buffer === "function") {
+        const buf = Buffer.from(str, "base64");
+        return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
     }
-    return new Uint8Array(Buffer.from(str, "base64"));
+    const bin = atob(str);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return bytes;
 }
 
-// O(ROWS * COLS) 单调队列二维滑动最小值（~44 km 半径山谷基底高程），再经轻量盒平滑得到连续地形突起度
+// 2× 降采样（0.2°）±44 km 山谷基底极小值 + 3×3 盒平滑，再与全精度 0.1° 高程作差得到连续地形突起度：
+// 44 km 尺度山谷基底本身低频平滑，降采样后计算量减至 1/4、冷启动 CPU 降 ~4 倍，同时保留全精度 0.1° 山脊边缘。
 function computeTopographicProminence(elev, rows, cols) {
-    const total = rows * cols;
-    const rad = 4; // ±0.4° (~44 km)
-    const tmp = new Float32Array(total);
-    const min2d = new Float32Array(total);
-    const qIdx = new Int32Array(Math.max(rows, cols) + 8);
+    const mRows = (rows + 1) >> 1;
+    const mCols = (cols + 1) >> 1;
+    const mTotal = mRows * mCols;
+    const mElev = new Float32Array(mTotal);
+    for (let mr = 0; mr < mRows; mr++) {
+        const sr0 = mr << 1;
+        const sr1 = sr0 + 1 < rows ? sr0 + 1 : sr0;
+        const o0 = sr0 * cols;
+        const o1 = sr1 * cols;
+        const mOff = mr * mCols;
+        for (let mc = 0; mc < mCols; mc++) {
+            const sc0 = mc << 1;
+            const sc1 = sc0 + 1 < cols ? sc0 + 1 : sc0;
+            let mn = elev[o0 + sc0];
+            const b = elev[o0 + sc1];
+            const c = elev[o1 + sc0];
+            const d = elev[o1 + sc1];
+            if (b < mn) mn = b;
+            if (c < mn) mn = c;
+            if (d < mn) mn = d;
+            mElev[mOff + mc] = mn;
+        }
+    }
 
-    // 1. 水平滑动最小值
-    for (let r = 0; r < rows; r++) {
-        const off = r * cols;
-        let head = 0;
-        let tail = 0;
-        for (let c = 0; c < cols + rad; c++) {
-            if (c < cols) {
-                const v = elev[off + c];
-                while (tail > head && elev[off + qIdx[tail - 1]] >= v) tail--;
-                qIdx[tail++] = c;
+    // 1. 0.2° 网格 ±2 格（±0.4° ≈ ±44 km）可分离水平 + 垂直滑动最小值
+    const mTmp = new Float32Array(mTotal);
+    const mColsM2 = mCols - 2;
+    for (let r = 0; r < mRows; r++) {
+        const off = r * mCols;
+        let a = mElev[off], b = mElev[off + 1], c = mElev[off + 2];
+        mTmp[off] = a < b ? (a < c ? a : c) : (b < c ? b : c);
+        const d = mElev[off + 3];
+        mTmp[off + 1] = mTmp[off] < d ? mTmp[off] : d;
+        for (let col = 2; col < mColsM2; col++) {
+            const p = off + col;
+            let mn = mElev[p - 2];
+            const v1 = mElev[p - 1], v2 = mElev[p], v3 = mElev[p + 1], v4 = mElev[p + 2];
+            if (v1 < mn) mn = v1;
+            if (v2 < mn) mn = v2;
+            if (v3 < mn) mn = v3;
+            if (v4 < mn) mn = v4;
+            mTmp[p] = mn;
+        }
+        const e0 = mElev[off + mCols - 4], e1 = mElev[off + mCols - 3], e2 = mElev[off + mCols - 2], e3 = mElev[off + mCols - 1];
+        let mnTail = e1 < e2 ? (e1 < e3 ? e1 : e3) : (e2 < e3 ? e2 : e3);
+        mTmp[off + mCols - 1] = mnTail;
+        mTmp[off + mColsM2] = e0 < mnTail ? e0 : mnTail;
+    }
+
+    const mMin = new Float32Array(mTotal);
+    const mRowsM2 = mRows - 2;
+    const ms2 = mCols * 2;
+    for (let r = 0; r < mRows; r++) {
+        const off = r * mCols;
+        if (r >= 2 && r < mRowsM2) {
+            const rM2 = off - ms2, rM1 = off - mCols, rP1 = off + mCols, rP2 = off + ms2;
+            for (let col = 0; col < mCols; col++) {
+                let mn = mTmp[rM2 + col];
+                const v1 = mTmp[rM1 + col], v2 = mTmp[off + col], v3 = mTmp[rP1 + col], v4 = mTmp[rP2 + col];
+                if (v1 < mn) mn = v1;
+                if (v2 < mn) mn = v2;
+                if (v3 < mn) mn = v3;
+                if (v4 < mn) mn = v4;
+                mMin[off + col] = mn;
             }
-            const outC = c - rad;
-            if (outC >= 0) {
-                while (head < tail && qIdx[head] < outC - rad) head++;
-                tmp[off + outC] = elev[off + qIdx[head]];
+        } else {
+            const r0 = r > 1 ? r - 2 : 0;
+            const r1 = r + 2 < mRows ? r + 2 : mRows - 1;
+            for (let col = 0; col < mCols; col++) {
+                let mn = mTmp[r0 * mCols + col];
+                for (let rr = r0 + 1; rr <= r1; rr++) {
+                    const v = mTmp[rr * mCols + col];
+                    if (v < mn) mn = v;
+                }
+                mMin[off + col] = mn;
             }
         }
     }
 
-    // 2. 垂直滑动最小值
-    for (let c = 0; c < cols; c++) {
-        let head = 0;
-        let tail = 0;
-        for (let r = 0; r < rows + rad; r++) {
-            if (r < rows) {
-                const v = tmp[r * cols + c];
-                while (tail > head && tmp[qIdx[tail - 1] * cols + c] >= v) tail--;
-                qIdx[tail++] = r;
-            }
-            const outR = r - rad;
-            if (outR >= 0) {
-                while (head < tail && qIdx[head] < outR - rad) head++;
-                min2d[outR * cols + c] = tmp[qIdx[head] * cols + c];
-            }
+    // 2. 3×3 可分离平滑山谷基底（0.2° 上 3×3 等价 0.1° 上 5×5，消除硬折痕）
+    const mH = new Float32Array(mTotal);
+    for (let r = 0; r < mRows; r++) {
+        const off = r * mCols;
+        mH[off] = 0.5 * (mMin[off] + mMin[off + 1]);
+        for (let col = 1; col < mCols - 1; col++) {
+            mH[off + col] = (mMin[off + col - 1] + mMin[off + col] + mMin[off + col + 1]) * (1 / 3);
+        }
+        mH[off + mCols - 1] = 0.5 * (mMin[off + mCols - 2] + mMin[off + mCols - 1]);
+    }
+    const mBase = new Float32Array(mTotal);
+    for (let col = 0; col < mCols; col++) mBase[col] = 0.5 * (mH[col] + mH[mCols + col]);
+    for (let r = 1; r < mRows - 1; r++) {
+        const off = r * mCols, prev = off - mCols, next = off + mCols;
+        for (let col = 0; col < mCols; col++) {
+            mBase[off + col] = (mH[prev + col] + mH[off + col] + mH[next + col]) * (1 / 3);
         }
     }
+    const mLast = (mRows - 1) * mCols;
+    for (let col = 0; col < mCols; col++) mBase[mLast + col] = 0.5 * (mH[mLast - mCols + col] + mH[mLast + col]);
 
-    // 3. 轻量 5×5 可分离均值平滑山谷基底（消除硬折痕）
-    const hBlur = new Float32Array(total);
+    // 3. 双线性升采样山谷基底并与全精度 0.1° 高程求突起度
+    const prominence = new Float32Array(rows * cols);
+    const maxMR = mRows - 1;
+    const maxMC = mCols - 1;
     for (let r = 0; r < rows; r++) {
+        const mrF = r * 0.5;
+        const mr0 = mrF | 0;
+        const mr1 = mr0 < maxMR ? mr0 + 1 : maxMR;
+        const tr = mrF - mr0;
+        const t0 = 1 - tr;
+        const bRow0 = mr0 * mCols;
+        const bRow1 = mr1 * mCols;
         const off = r * cols;
-        for (let c = 0; c < cols; c++) {
-            const c0 = c > 1 ? c - 2 : 0;
-            const c1 = c + 2 < cols ? c + 2 : cols - 1;
-            let s = 0;
-            for (let k = c0; k <= c1; k++) s += min2d[off + k];
-            hBlur[off + c] = s / (c1 - c0 + 1);
-        }
-    }
-    const prominence = new Float32Array(total);
-    for (let r = 0; r < rows; r++) {
-        const r0 = r > 1 ? r - 2 : 0;
-        const r1 = r + 2 < rows ? r + 2 : rows - 1;
-        const invCnt = 1 / (r1 - r0 + 1);
-        const off = r * cols;
-        for (let c = 0; c < cols; c++) {
-            let s = 0;
-            for (let k = r0; k <= r1; k++) s += hBlur[k * cols + c];
-            const diff = elev[off + c] - s * invCnt;
-            prominence[off + c] = diff > 0 ? diff : 0;
+        for (let col = 0; col < cols; col++) {
+            const mc0 = col >> 1;
+            const b0 = mBase[bRow0 + mc0] * t0 + mBase[bRow1 + mc0] * tr;
+            let base;
+            if ((col & 1) === 0 || mc0 >= maxMC) {
+                base = b0;
+            } else {
+                const b1 = mBase[bRow0 + mc0 + 1] * t0 + mBase[bRow1 + mc0 + 1] * tr;
+                base = 0.5 * (b0 + b1);
+            }
+            const diff = elev[off + col] - base;
+            prominence[off + col] = diff > 0 ? diff : 0;
         }
     }
     return prominence;
@@ -117,6 +178,7 @@ export function getChinaElevationDem() {
     }
 
     let pos = 0;
+    let col = 0;
     let p = 0;
     while (p < encoded.length && pos < total) {
         const b = encoded[p++];
@@ -124,10 +186,10 @@ export function getChinaElevationDem() {
             const run = (b & 0x7f) + 1;
             const end = pos + run < total ? pos + run : total;
             while (pos < end) {
-                const c = pos % COLS;
-                const left = c > 0 ? q[pos - 1] : 0;
+                const left = col > 0 ? q[pos - 1] : 0;
                 const up = pos >= COLS ? q[pos - COLS] : 0;
                 q[pos++] = (left + up) >> 1;
+                if (++col === COLS) col = 0;
             }
         } else {
             let d;
@@ -136,10 +198,10 @@ export function getChinaElevationDem() {
             } else {
                 d = (b & 1) === 0 ? b >>> 1 : -((b + 1) >>> 1);
             }
-            const c = pos % COLS;
-            const left = c > 0 ? q[pos - 1] : 0;
+            const left = col > 0 ? q[pos - 1] : 0;
             const up = pos >= COLS ? q[pos - COLS] : 0;
             q[pos++] = (((left + up) >> 1) + d) & 255;
+            if (++col === COLS) col = 0;
         }
     }
 

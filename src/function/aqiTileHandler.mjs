@@ -395,12 +395,12 @@ export async function handleAirQualityTileRequest(c, { cache = globalThis.caches
 
     let freshlyBuiltGrid = false;
     if (!gridMeta) {
-        // Workers 冷网格多瓦片同毫秒并发时，按瓦片坐标确定性微错峰（0..595ms）：
-        // 0 号槽立即抢占 L2 构建锁完成单次构建，其余槽醒来直接复用 L2 网格，彻底消灭 8× 惊群打爆 WAQI 429。
+        // Workers 冷网格多瓦片同毫秒并发时，按瓦片坐标确定性微错峰（0..280ms）：
+        // 0 号槽立即抢占 L2 构建锁完成单次构建，其余槽醒来直接复用 L2 网格，杜绝惊群触发 WAQI 429 并缩短冷瓦片等待。
         if (!hasExtraPoints && cache && isWorkersRuntime()) {
             const staggerSlot = ((params.x * 31 + params.y * 17) & 7);
             if (staggerSlot > 0) {
-                await new Promise(resolve => setTimeout(resolve, staggerSlot * 85));
+                await new Promise(resolve => setTimeout(resolve, staggerSlot * 40));
                 const staggeredNow = now();
                 const rePeeked = await peekGlobalGridMetaFromL2(cache, staggeredNow);
                 if (rePeeked) {
@@ -550,4 +550,48 @@ export async function handleAirQualityTileRequest(c, { cache = globalThis.caches
     }
 
     return passthroughAppleTile(url, reqHeaders, method);
+}
+
+/**
+ * 冷启动零感知 AQI 全局网格后台预热（由 /api/v3/weather/ 返回后在 waitUntil 触发）：
+ * - L1 或 L2 网格已新鲜命中时直接短路返回（< 3 ms、零 DEM 解码、零上游请求）；
+ * - 仅在冷缓存缺失或进入 SWR 窗口时后台预建全局网格（复用 L2 互斥锁防多城并发惊群），
+ *   让 3–5 秒后 Apple 天气自动加载的小地图卡片直接命中 L2 秒出。
+ * @param {{ env?: Record<string, any>, cache?: Cache, waitUntil?: (p: Promise<any>) => void, now?: () => number }} [opts]
+ * @returns {Promise<"warm-l1" | "warm-l2" | "rebuilt" | "skipped">}
+ */
+export async function prewarmChinaAqiGridInBackground({ env, cache = globalThis.caches?.default, waitUntil, now = Date.now } = {}) {
+    if (!cache) return "skipped";
+    const credentials = resolveCredentials(undefined, env);
+    if (!credentials.waqiToken && !(credentials.qweatherHost && credentials.qweatherToken)) return "skipped";
+
+    const nowMs = now();
+    const warmL1 = getGridL1();
+    if (warmL1) {
+        const softMs = isPrimaryQualitySource(warmL1.source) ? AQI_GRID_LIMITS.SOFT_TTL_MS : AQI_GRID_LIMITS.DEGRADED_SOFT_TTL_MS;
+        if (nowMs < warmL1.cachedAt + softMs) return "warm-l1";
+    }
+    const warmMeta = getGridMetaL1();
+    if (warmMeta) {
+        const softMs = isPrimaryQualitySource(warmMeta.source) ? AQI_GRID_LIMITS.SOFT_TTL_MS : AQI_GRID_LIMITS.DEGRADED_SOFT_TTL_MS;
+        if (nowMs < warmMeta.cachedAt + softMs) return "warm-l2";
+    }
+    const peeked = await peekGlobalGridMetaFromL2(cache, nowMs);
+    if (peeked) {
+        setGridMetaL1({ ...peeked, checkedAt: nowMs });
+        const softMs = isPrimaryQualitySource(peeked.source) ? AQI_GRID_LIMITS.SOFT_TTL_MS : AQI_GRID_LIMITS.DEGRADED_SOFT_TTL_MS;
+        if (nowMs < peeked.cachedAt + softMs) return "warm-l2";
+    }
+
+    const { getGlobalChinaAqiGrid } = await loadAqiTileGridModule();
+    await getGlobalChinaAqiGrid({
+        waqiToken: credentials.waqiToken,
+        qweatherHost: credentials.qweatherHost,
+        qweatherToken: credentials.qweatherToken,
+        waitUntil,
+        cache,
+        now,
+        skipInitialL2Read: !peeked,
+    });
+    return "rebuilt";
 }

@@ -22,7 +22,7 @@ import {
 } from "../src/function/aqiTileGrid.mjs";
 import { AQI_TILE_LAND_ALPHA, aqiToAgrValueByte, crc32, decodeGrayscale16Png as decodeRuntimeGrayscale16Png, encodeGrayscale16Png, rasterizeMainlandLandMask, renderAqiTilePng, tileBounds } from "../src/function/aqiTilePng.mjs";
 import { GLOBAL_GRID_BUILD_LOCK_KEY, GLOBAL_GRID_CACHE_KEY } from "../src/function/aqiTileGridStore.mjs";
-import { clearAqiTileL1Cache, handleAirQualityTileRequest, parseAirQualityTileParams } from "../src/function/aqiTileHandler.mjs";
+import { clearAqiTileL1Cache, handleAirQualityTileRequest, parseAirQualityTileParams, prewarmChinaAqiGridInBackground } from "../src/function/aqiTileHandler.mjs";
 import { registerAqiSnapshotProvider } from "../src/function/runtimeGuards.mjs";
 import { checkAccess } from "../src/runtime/authMiddleware.mjs";
 
@@ -1261,4 +1261,87 @@ test("V10 steep boundary contrast, domain-warped contours, and seamless high-zoo
     }
     assert.ok(compared > 200);
     assert.ok(maxSeamDiff <= 2, `V10 domain-warped z=6 seam diff must be <= 2 bytes, got ${maxSeamDiff}`);
+});
+
+test("V10.1 cold-start prewarm skips warm L2/L1 with zero fetches and Hono parallelizes QWeather comparison", async () => {
+    const cache = createMockCache();
+    const nowMs = 1_798_500_000_000;
+    const now = () => nowMs;
+    const origFetch = globalThis.fetch;
+
+    // 1. Pre-seed fresh L2 grid -> prewarm must short-circuit with 0 upstream calls
+    const peerGrid = createSyntheticFineGrid();
+    const packed = new Uint16Array(peerGrid.length);
+    for (let i = 0; i < peerGrid.length; i++) packed[i] = Math.round(peerGrid[i] * 10);
+    await cache.put(
+        new Request(GLOBAL_GRID_CACHE_KEY, { method: "GET" }),
+        new Response(new Uint8Array(packed.buffer), {
+            status: 200,
+            headers: { "X-Cached-At": String(nowMs - 60_000), "X-Grid-Source": "waqi+qw", "X-Station-Count": "1100" },
+        }),
+    );
+
+    let fetchCount = 0;
+    globalThis.fetch = async url => {
+        fetchCount++;
+        const href = String(url);
+        if (href.includes("air.cnemc.cn")) {
+            return new Response("blocked", { status: 503 });
+        }
+        if (href.includes("api.waqi.info")) {
+            const data = [];
+            for (let i = 0; i < 60; i++) {
+                data.push({ uid: i + 1, lat: 24 + (i % 15), lon: 105 + (i % 12), aqi: String(60 + (i % 40)), station: { time: new Date(nowMs).toISOString() } });
+            }
+            return new Response(JSON.stringify({ status: "ok", data }), { status: 200, headers: { "Content-Type": "application/json" } });
+        }
+        if (href.includes("qweather")) {
+            return new Response(JSON.stringify({ indexes: [{ code: "cn-mee", aqi: 42 }] }), { status: 200, headers: { "Content-Type": "application/json" } });
+        }
+        return new Response("unexpected", { status: 500 });
+    };
+    try {
+        const warmL2Status = await prewarmChinaAqiGridInBackground({
+            env: { WAQI_TOKEN: "tok", QWEATHER_HOST: "devapi.qweather.com", QWEATHER_TOKEN: "qw" },
+            cache,
+            now,
+        });
+        assert.equal(warmL2Status, "warm-l2");
+        assert.equal(fetchCount, 0, "fresh L2 grid must short-circuit prewarm with 0 upstream calls");
+
+        // 2. Cold L2 cache -> prewarm builds grid once, subsequent call hits warm-l1 with 0 fetches
+        clearAqiGridCaches();
+        const coldCache = createMockCache();
+        const builtStatus = await prewarmChinaAqiGridInBackground({
+            env: { WAQI_TOKEN: "tok", QWEATHER_HOST: "devapi.qweather.com", QWEATHER_TOKEN: "qw" },
+            cache: coldCache,
+            now,
+        });
+        assert.equal(builtStatus, "rebuilt");
+        const callsAfterBuild = fetchCount;
+        assert.ok(callsAfterBuild > 0);
+
+        const warmL1Status = await prewarmChinaAqiGridInBackground({
+            env: { WAQI_TOKEN: "tok", QWEATHER_HOST: "devapi.qweather.com", QWEATHER_TOKEN: "qw" },
+            cache: coldCache,
+            now,
+        });
+        assert.equal(warmL1Status, "warm-l1");
+        assert.equal(fetchCount, callsAfterBuild, "warm L1 grid must short-circuit prewarm with 0 extra fetches");
+    } finally {
+        globalThis.fetch = origFetch;
+    }
+
+    // 3. Source-level contracts for Hono +0ms QWeather comparison prefetch & Response reuse
+    const [honoSrc, respSrc, respDevSrc, qwSrc] = await Promise.all([
+        readFile(new URL("../src/Hono.js", import.meta.url), "utf8"),
+        readFile(new URL("../src/process/Response.mjs", import.meta.url), "utf8"),
+        readFile(new URL("../src/process/Response.dev.mjs", import.meta.url), "utf8"),
+        readFile(new URL("../src/class/QWeather.mjs", import.meta.url), "utf8"),
+    ]);
+    assert.ok(honoSrc.includes("qw.prefetchYesterdayAirQuality()"), "Hono must prefetch QWeather locations grid + yesterday AQ in parallel with Apple");
+    assert.ok(!honoSrc.includes("ReplaceWhenCurrentChange === true"), "Hono CN airQuality prefetch must not stall behind ReplaceWhenCurrentChange=false");
+    assert.ok(honoSrc.includes("prewarmChinaAqiGridInBackground"), "Hono must schedule background AQI grid prewarm after main weather response");
+    assert.ok(respSrc.includes("getPrefetchedYesterdayAirQuality") && respDevSrc.includes("getPrefetchedYesterdayAirQuality"), "Response & Response.dev must reuse Hono per-request yesterday AQ prefetch");
+    assert.ok(qwSrc.includes("prefetchYesterdayAirQuality(") && qwSrc.includes("getPrefetchedYesterdayAirQuality()"));
 });

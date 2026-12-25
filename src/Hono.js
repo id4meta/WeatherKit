@@ -9,6 +9,7 @@ import { resolveCredentials } from "./function/credentials.mjs";
 import { sanitizeErrorMessage } from "./function/sanitizeLog.mjs";
 import { checkAccess } from "./runtime/authMiddleware.mjs";
 import { availabilityCacheKey, getAvailabilityWithCache } from "./function/availabilityCache.mjs";
+import { isWorkersRuntime } from "./function/runtimeGuards.mjs";
 
 // 惰性按需加载 AQI 瓦片处理模块（含 ~165 KB 中国地形 DEM 与高精国界多边形），
 // 使 /api/v3/weather/ 等高频天气请求冷启动零解析开销，避免拉高 Worker CPU 触发 503。
@@ -139,6 +140,7 @@ const app = new Hono()
                 let passthrough;
                 let upstreamPromise;
                 let responseModulePromise;
+                let shouldPrewarmAqiGrid = false;
                 try {
                     const reqUrl = new URL($request.url);
                     if (reqUrl.pathname.startsWith("/api/v3/weather/") || reqUrl.pathname.startsWith("/api/v2/weather/")) {
@@ -188,15 +190,18 @@ const app = new Hono()
                             const needQWeatherAQ =
                                 ds.has("airQuality") &&
                                 (Settings?.AirQuality?.Current?.Pollutants?.Provider === "QWeather" || Settings?.AirQuality?.Current?.Index?.Provider === "QWeather");
-                            // 网格表仅在配置强制重算昨日对比（ReplaceWhenCurrentChange=true）时提前预热；
-                            // 默认 false 下大多数城市由 Apple 原厂直接提供昨日对比，按需懒加载可避免每次冷启动解析 ~500 KB 城市网格 JSON 消耗大量 CPU。
+                            // Apple CN v3 响应通常缺失 airQuality，无论 ReplaceWhenCurrentChange 为 true/false 均会触发昨日对比；
+                            // 在 +0ms 与 Apple / 彩云并行预热城市网格与昨日空气质量，并通过请求级实例复用同一 Promise，
+                            // 彻底消除冷启动等 Apple 返回后再串行拉取 500 KB 城市网格（~380ms）+ 历史空气质量（~45ms）的卡顿。
                             const pollutantsProviderName = Settings?.AirQuality?.Comparison?.Yesterday?.PollutantsProvider;
                             const needLocationsGrid =
                                 ds.has("airQuality") &&
-                                Settings?.AirQuality?.Comparison?.ReplaceWhenCurrentChange === true &&
                                 (comparisonProvider === "QWeather" || (comparisonProvider === "Calculate" && (!pollutantsProviderName || pollutantsProviderName === "QWeather")));
                             const needQWeatherPrefetch = needQWeatherAQ || needLocationsGrid;
                             const needColorfulCloudsPrefetch = needWeather || needRealtime || needMinutely || needYesterdayAQ;
+                            if (ds.has("airQuality") && isWorkersRuntime() && typeof waitUntil === "function" && globalThis.caches?.default) {
+                                shouldPrewarmAqiGrid = true;
+                            }
                             if (needQWeatherPrefetch || needColorfulCloudsPrefetch) {
                                 // QWeather 与 ColorfulClouds 模块并行加载并与 Apple 回源重叠，
                                 // 确保 _prefetchedQWeather 在进入 Response 前已就绪，杜绝快回源场景下的重复请求竞态。
@@ -207,21 +212,13 @@ const app = new Hono()
                                 if (qwMod?.default) {
                                     const QWeather = qwMod.default;
                                     const qwTasks = [];
-                                    let qw;
+                                    const qw = new QWeather(params, credentials.qweatherToken, credentials.qweatherHost, waitUntil);
+                                    $request._prefetchedQWeather = qw;
                                     if (needQWeatherAQ) {
-                                        qw = new QWeather(params, credentials.qweatherToken, credentials.qweatherHost, waitUntil);
-                                        $request._prefetchedQWeather = qw;
                                         qwTasks.push(qw.prefetchAirQualityCurrent(Settings?.AirQuality?.Current?.Index?.ForceCNPrimaryPollutants ?? true));
                                     }
                                     if (needLocationsGrid) {
-                                        qwTasks.push(
-                                            QWeather.GetLocationsGrid(undefined, () => {}, waitUntil).then(grid => {
-                                                if (qw && grid) {
-                                                    const locInfo = QWeather.GetLocationInfo(grid, params.latitude, params.longitude);
-                                                    if (locInfo?.id) return qw.YesterdayAirQuality(locInfo).catch(() => {});
-                                                }
-                                            }).catch(() => {}),
-                                        );
+                                        qwTasks.push(qw.prefetchYesterdayAirQuality().catch(() => {}));
                                     }
                                     if (waitUntil && qwTasks.length > 0) waitUntil(Promise.all(qwTasks).catch(() => {}));
                                 }
@@ -271,6 +268,15 @@ const app = new Hono()
                 $response = await (upstreamPromise ?? fetchUpstreamWithTimeout($request));
                 const { Response } = await (responseModulePromise ?? import("./process/Response.mjs"));
                 $response = await Response($request, $response);
+                // 主天气响应就绪后再在 waitUntil 后台静默预热 AQI 全局网格（零阻塞、零 CPU 抢占），
+                // 使 3–5 秒后 Apple 天气自动加载的空气质量小地图直接命中 L2 秒出。
+                if (shouldPrewarmAqiGrid && waitUntil) {
+                    waitUntil(
+                        (aqiTileHandlerPromise ??= import("./function/aqiTileHandler.mjs"))
+                            .then(({ prewarmChinaAqiGridInBackground }) => prewarmChinaAqiGridInBackground({ env: c.env, waitUntil }))
+                            .catch(() => {}),
+                    );
+                }
                 break;
             }
             case "object":
