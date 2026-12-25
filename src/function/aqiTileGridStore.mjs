@@ -20,15 +20,19 @@ export const AQI_GRID_LIMITS = {
     DEGRADED_SOFT_TTL_MS: 180 * 1000, // 3 min（仅限 CAMS/单源紧急降级快速自愈）
     DEGRADED_HARD_TTL_MS: 300 * 1000, // 5 min
     CNEMC_TIMEOUT_MS: 2200, // 前台快返上限（确保冷启动 + WAQI 兜底总耗时 < 4s，杜绝 iOS 客户端取消）
+    CNEMC_HEADSTART_MS: 500, // CNEMC 前台 500ms 抢跑窗口，超时未返即并行起跑 WAQI + 和风（省 ~1.7s）
     CNEMC_BG_TIMEOUT_MS: 6000, // 后台单次探针上限（稳落 waitUntil 预算内，超时可靠写入 2h 节点熔断）
     CNEMC_COLO_BREAKER_TTL_MS: 2 * 3600 * 1000, // 2h 按 Cloudflare 边缘节点独立熔断不可达的 :18007 端口（如 HKG）
     CNEMC_PROBE_COOLDOWN_MS: 90 * 1000, // 90s 单飞行探针冷却，防止多瓦片并发惊群探测 CNEMC
+    GRID_BUILD_LOCK_TTL_MS: 6 * 1000, // 6s L2 冷网格构建锁，防止并发冷瓦片惊群打爆 WAQI 429
     L2_UPGRADE_CHECK_INTERVAL_MS: 30 * 1000, // 至少间隔 30s 才复查 L2 升格，避免热 L1 下每张瓦片重复解码 482KB 网格
     WAQI_TIMEOUT_MS: 5000,
+    WAQI_CONCURRENCY: 3, // 限 3 路并发池拉取 8 区块，避免瞬间突发并发触发 api.waqi.info HTTP 429
+    WAQI_RATE_LIMIT_BACKOFF_MS: 45 * 1000, // 429 临时限流仅短退避 45s（区别于 401/403 密钥无效的 5 分钟熔断）
     OPEN_METEO_BATCH_SIZE: 180,
     OPEN_METEO_TIMEOUT_MS: 4500,
     QWEATHER_TIMEOUT_MS: 2500,
-    QWEATHER_CONCURRENCY: 6,
+    QWEATHER_CONCURRENCY: 18, // 18 校准站同域名 HTTP/2 并行 1 轮 RTT 完成（替代 6 并发 3 轮串行）
     BREAKER_TTL_MS: 5 * 60 * 1000,
     HOURLY_QW_SOFT_LIMIT: 180,
     ASSIMILATION_SIGMA_KM: 190,
@@ -36,7 +40,8 @@ export const AQI_GRID_LIMITS = {
     STATION_MAX_AGE_MS: 6 * 3600 * 1000,
 };
 
-export const GLOBAL_GRID_CACHE_KEY = "https://cache.internal/weatherkit/aqi-grid/v7/cn-0p1-2";
+export const GLOBAL_GRID_CACHE_KEY = "https://cache.internal/weatherkit/aqi-grid/v7/cn-0p1-3";
+export const GLOBAL_GRID_BUILD_LOCK_KEY = "https://cache.internal/weatherkit/aqi-grid-lock/v1";
 
 export function isPrimaryQualitySource(source) {
     return source === "cnemc" || source === "waqi+qw";

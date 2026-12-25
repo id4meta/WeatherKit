@@ -195,66 +195,72 @@ const app = new Hono()
                                 ds.has("airQuality") &&
                                 Settings?.AirQuality?.Comparison?.ReplaceWhenCurrentChange === true &&
                                 (comparisonProvider === "QWeather" || (comparisonProvider === "Calculate" && (!pollutantsProviderName || pollutantsProviderName === "QWeather")));
-                            if (needQWeatherAQ || needLocationsGrid) {
-                                const qweatherWarm = import("./class/QWeather.mjs")
-                                    .then(({ default: QWeather }) => {
-                                        const tasks = [];
-                                        let qw;
-                                        if (needQWeatherAQ) {
-                                            qw = new QWeather(params, credentials.qweatherToken, credentials.qweatherHost, waitUntil);
-                                            $request._prefetchedQWeather = qw;
-                                            tasks.push(qw.prefetchAirQualityCurrent(Settings?.AirQuality?.Current?.Index?.ForceCNPrimaryPollutants ?? true));
-                                        }
-                                        if (needLocationsGrid) {
-                                            tasks.push(
-                                                QWeather.GetLocationsGrid(undefined, () => {}, waitUntil).then(grid => {
-                                                    if (qw && grid) {
-                                                        const locInfo = QWeather.GetLocationInfo(grid, params.latitude, params.longitude);
-                                                        if (locInfo?.id) return qw.YesterdayAirQuality(locInfo).catch(() => {});
-                                                    }
-                                                }).catch(() => {}),
-                                            );
-                                        }
-                                        return Promise.all(tasks);
-                                    })
-                                    .catch(() => {});
-                                if (waitUntil) waitUntil(qweatherWarm);
-                            }
-                            if (needWeather || needRealtime || needMinutely || needYesterdayAQ) {
-                                const { default: ColorfulClouds } = await import("./class/ColorfulClouds.mjs");
-                                const cc = new ColorfulClouds(params, token, waitUntil);
-                                const prefetchPromises = [];
-                                if (needWeather) {
-                                    let begin;
-                                    const rawDailyStart = reqUrl.searchParams.get("dailyStart");
-                                    if (rawDailyStart) {
-                                        const parsedDailyStart = Date.parse(rawDailyStart);
-                                        if (Number.isFinite(parsedDailyStart)) begin = Math.floor(parsedDailyStart / 1000);
+                            const needQWeatherPrefetch = needQWeatherAQ || needLocationsGrid;
+                            const needColorfulCloudsPrefetch = needWeather || needRealtime || needMinutely || needYesterdayAQ;
+                            if (needQWeatherPrefetch || needColorfulCloudsPrefetch) {
+                                // QWeather 与 ColorfulClouds 模块并行加载并与 Apple 回源重叠，
+                                // 确保 _prefetchedQWeather 在进入 Response 前已就绪，杜绝快回源场景下的重复请求竞态。
+                                const [qwMod, ccMod] = await Promise.all([
+                                    needQWeatherPrefetch ? import("./class/QWeather.mjs").catch(() => null) : Promise.resolve(null),
+                                    needColorfulCloudsPrefetch ? import("./class/ColorfulClouds.mjs") : Promise.resolve(null),
+                                ]);
+                                if (qwMod?.default) {
+                                    const QWeather = qwMod.default;
+                                    const qwTasks = [];
+                                    let qw;
+                                    if (needQWeatherAQ) {
+                                        qw = new QWeather(params, credentials.qweatherToken, credentials.qweatherHost, waitUntil);
+                                        $request._prefetchedQWeather = qw;
+                                        qwTasks.push(qw.prefetchAirQualityCurrent(Settings?.AirQuality?.Current?.Index?.ForceCNPrimaryPollutants ?? true));
                                     }
-                                    if (begin === undefined) {
-                                        const rawRelativeDailyStart = reqUrl.searchParams.get("relativeDailyStart");
-                                        if (rawRelativeDailyStart !== null && rawRelativeDailyStart !== "" && Number.isInteger(Number(rawRelativeDailyStart))) {
-                                            const dayOffset = Number(rawRelativeDailyStart);
-                                            begin = (Math.floor((Date.now() + 8 * 3600 * 1000) / 86400000) + dayOffset) * 86400 - 8 * 3600;
-                                        }
+                                    if (needLocationsGrid) {
+                                        qwTasks.push(
+                                            QWeather.GetLocationsGrid(undefined, () => {}, waitUntil).then(grid => {
+                                                if (qw && grid) {
+                                                    const locInfo = QWeather.GetLocationInfo(grid, params.latitude, params.longitude);
+                                                    if (locInfo?.id) return qw.YesterdayAirQuality(locInfo).catch(() => {});
+                                                }
+                                            }).catch(() => {}),
+                                        );
                                     }
-                                    prefetchPromises.push(cc.prefetchWeather({
-                                        begin,
-                                        needRealtime,
-                                        needMinutely,
-                                        needHourly: ds.has("forecastHourly"),
-                                        needDaily: ds.has("forecastDaily"),
-                                    }));
-                                } else {
-                                    if (needRealtime) prefetchPromises.push(cc.prefetchRealTime());
-                                    if (needMinutely) prefetchPromises.push(cc.prefetchMinutely());
+                                    if (waitUntil && qwTasks.length > 0) waitUntil(Promise.all(qwTasks).catch(() => {}));
                                 }
-                                if (needYesterdayAQ) {
-                                    prefetchPromises.push(cc.prefetchYesterdayAirQuality());
+                                if (ccMod?.default) {
+                                    const ColorfulClouds = ccMod.default;
+                                    const cc = new ColorfulClouds(params, token, waitUntil);
+                                    const prefetchPromises = [];
+                                    if (needWeather) {
+                                        let begin;
+                                        const rawDailyStart = reqUrl.searchParams.get("dailyStart");
+                                        if (rawDailyStart) {
+                                            const parsedDailyStart = Date.parse(rawDailyStart);
+                                            if (Number.isFinite(parsedDailyStart)) begin = Math.floor(parsedDailyStart / 1000);
+                                        }
+                                        if (begin === undefined) {
+                                            const rawRelativeDailyStart = reqUrl.searchParams.get("relativeDailyStart");
+                                            if (rawRelativeDailyStart !== null && rawRelativeDailyStart !== "" && Number.isInteger(Number(rawRelativeDailyStart))) {
+                                                const dayOffset = Number(rawRelativeDailyStart);
+                                                begin = (Math.floor((Date.now() + 8 * 3600 * 1000) / 86400000) + dayOffset) * 86400 - 8 * 3600;
+                                            }
+                                        }
+                                        prefetchPromises.push(cc.prefetchWeather({
+                                            begin,
+                                            needRealtime,
+                                            needMinutely,
+                                            needHourly: ds.has("forecastHourly"),
+                                            needDaily: ds.has("forecastDaily"),
+                                        }));
+                                    } else {
+                                        if (needRealtime) prefetchPromises.push(cc.prefetchRealTime());
+                                        if (needMinutely) prefetchPromises.push(cc.prefetchMinutely());
+                                    }
+                                    if (needYesterdayAQ) {
+                                        prefetchPromises.push(cc.prefetchYesterdayAirQuality());
+                                    }
+                                    // 预取 Promise 注册 waitUntil，避免提前退出时被取消而影响并发复用。
+                                    if (waitUntil) for (const promise of prefetchPromises) waitUntil(promise);
+                                    $request._prefetchedColorfulClouds = cc;
                                 }
-                                // 预取 Promise 注册 waitUntil，避免提前退出时被取消而影响并发复用。
-                                if (waitUntil) for (const promise of prefetchPromises) waitUntil(promise);
-                                $request._prefetchedColorfulClouds = cc;
                             }
                         }
                     }

@@ -1641,6 +1641,44 @@ export async function InjectAirQuality(airQuality, Settings, Caches, enviroments
     const indexPromise = canParallelIndex
         ? InjectIndex(airQuality, Settings, enviroments).then(value => ({ value }), error => ({ error }))
         : undefined;
+    // 昨日对比数据不依赖今日指数值：当需要对比时与今日污染物/指数并行预热并直接复用同一 Promise（省 150–450ms 且零重复调用）。
+    const weatherKitComparisonEarly = airQuality?.previousDayComparison ?? AirQuality.Config.CompareCategoryIndexes.UNKNOWN;
+    const willLikelyNeedComparison =
+        Boolean(airQuality?.metadata) &&
+        (weatherKitComparisonEarly === AirQuality.Config.CompareCategoryIndexes.UNKNOWN ||
+            Boolean(Settings?.AirQuality?.Comparison?.ReplaceWhenCurrentChange));
+    let prefetchedYesterday;
+    if (willLikelyNeedComparison) {
+        const compProvider = Settings?.AirQuality?.Comparison?.Yesterday?.IndexProvider;
+        if (!compProvider || compProvider === "ColorfulCloudsCN" || compProvider === "ColorfulCloudsUS") {
+            const useUsa = compProvider !== "ColorfulCloudsCN";
+            if (typeof enviroments?.colorfulClouds?.YesterdayAirQuality === "function") {
+                const promise = Promise.resolve().then(() => enviroments.colorfulClouds.YesterdayAirQuality(useUsa));
+                promise.catch(() => {});
+                prefetchedYesterday = { provider: "ColorfulClouds", useUsa, promise };
+            }
+        } else if (
+            compProvider === "QWeather" ||
+            (compProvider === "Calculate" && (!Settings?.AirQuality?.Comparison?.Yesterday?.PollutantsProvider || Settings?.AirQuality?.Comparison?.Yesterday?.PollutantsProvider === "QWeather"))
+        ) {
+            if (typeof enviroments?.qWeather?.YesterdayAirQuality === "function") {
+                const setQWeatherCacheEarly = qweatherCache => {
+                    if (enviroments.__injectBudget?.expired) return;
+                    const latest = Storage.getItem("@iRingo.WeatherKit.Caches") ?? {};
+                    Caches.qweather = qweatherCache;
+                    Storage.setItem("@iRingo.WeatherKit.Caches", { ...Caches, ...latest, qweather: qweatherCache });
+                };
+                const promise = Promise.resolve()
+                    .then(() => QWeather.GetLocationsGrid(Caches?.qweather ?? Storage.getItem("@iRingo.WeatherKit.Caches")?.qweather, setQWeatherCacheEarly, enviroments.qWeather?.waitUntil))
+                    .then(locationsGrid => {
+                        const locationInfo = QWeather.GetLocationInfo(locationsGrid, enviroments.qWeather.latitude, enviroments.qWeather.longitude);
+                        return enviroments.qWeather.YesterdayAirQuality(locationInfo);
+                    });
+                promise.catch(() => {});
+                prefetchedYesterday = { provider: "QWeather", promise };
+            }
+        }
+    }
     const injectedPollutants = await pollutantsPromise;
     const needPollutants = isPollutantEmpty && !!(injectedPollutants?.metadata && !injectedPollutants.metadata.temporarilyUnavailable);
 
@@ -1680,7 +1718,7 @@ export async function InjectAirQuality(airQuality, Settings, Caches, enviroments
                 resolve({ ...injectedIndex, previousDayComparison: weatherKitComparison });
             }, COMPARISON_TIMEOUT_MS);
         });
-        const task = InjectComparison(injectedIndex, currentIndexProvider, Settings, Caches, enviroments).catch(error => {
+        const task = InjectComparison(injectedIndex, currentIndexProvider, Settings, Caches, enviroments, prefetchedYesterday).catch(error => {
             Console.warn("InjectAirQuality", `InjectComparison failed, keeping Apple comparison: ${error?.name ?? "Error"}`);
             return { ...injectedIndex, previousDayComparison: weatherKitComparison };
         });
@@ -1850,7 +1888,7 @@ async function InjectIndex(airQuality, Settings, enviroments) {
     }
 }
 
-async function InjectComparison(airQuality, currentIndexProvider, Settings, Caches, enviroments) {
+async function InjectComparison(airQuality, currentIndexProvider, Settings, Caches, enviroments, prefetchedYesterday) {
     Console.info("☑️ InjectComparison");
 
     const { UNKNOWN } = AirQuality.Config.CompareCategoryIndexes;
@@ -1910,10 +1948,14 @@ async function InjectComparison(airQuality, currentIndexProvider, Settings, Cach
 
     const colorfulCloudsComparison = async (useUsa, currentCategoryIndex) => {
         Console.info("☑️ colorfulCloudsComparison", `currentCategoryIndex: ${currentCategoryIndex}`);
-        // 当前等级缺失时昨日与今日并行拉取，省一个 RTT。
+        // 当前等级缺失时昨日与今日并行拉取，省一个 RTT；若 Step2 已并行预热则直接复用同一 Promise。
+        const yesterdayPromise =
+            prefetchedYesterday?.provider === "ColorfulClouds" && prefetchedYesterday.useUsa === useUsa
+                ? prefetchedYesterday.promise
+                : enviroments.colorfulClouds.YesterdayAirQuality(useUsa);
         const [yesterdayAirQuality, colorfulCloudsCurrent] = currentCategoryIndex
-            ? [await enviroments.colorfulClouds.YesterdayAirQuality(useUsa), undefined]
-            : await Promise.all([enviroments.colorfulClouds.YesterdayAirQuality(useUsa), enviroments.colorfulClouds.CurrentAirQuality(useUsa)]);
+            ? [await yesterdayPromise, undefined]
+            : await Promise.all([yesterdayPromise, enviroments.colorfulClouds.CurrentAirQuality(useUsa)]);
 
         const getMetadata = (temporarilyUnavailable = false) => ({
             ...yesterdayAirQuality.metadata,
@@ -1960,17 +2002,23 @@ async function InjectComparison(airQuality, currentIndexProvider, Settings, Cach
             Storage.setItem("@iRingo.WeatherKit.Caches", { ...Caches, ...latest, qweather: qweatherCache });
         };
 
-        const locationsGrid = await QWeather.GetLocationsGrid(Caches?.qweather ?? Storage.getItem("@iRingo.WeatherKit.Caches")?.qweather, setQWeatherCache, enviroments.qWeather?.waitUntil);
-        const { latitude, longitude } = enviroments.qWeather;
-        const locationInfo = QWeather.GetLocationInfo(locationsGrid, latitude, longitude);
+        const qweatherCurrentPromise = currentCategoryIndex
+            ? Promise.resolve(undefined)
+            : enviroments.qWeather.CurrentAirQuality(Settings?.AirQuality?.Current?.Index?.ForceCNPrimaryPollutants ?? true);
+        qweatherCurrentPromise.catch(() => {});
+        const yesterdayPromise =
+            prefetchedYesterday?.provider === "QWeather"
+                ? prefetchedYesterday.promise
+                : QWeather.GetLocationsGrid(Caches?.qweather ?? Storage.getItem("@iRingo.WeatherKit.Caches")?.qweather, setQWeatherCache, enviroments.qWeather?.waitUntil).then(locationsGrid => {
+                      const { latitude, longitude } = enviroments.qWeather;
+                      const locationInfo = QWeather.GetLocationInfo(locationsGrid, latitude, longitude);
+                      return enviroments.qWeather.YesterdayAirQuality(locationInfo);
+                  });
 
-        const [yesterdayQWeather, qweatherCurrent] = currentCategoryIndex
-            ? [await enviroments.qWeather.YesterdayAirQuality(locationInfo), undefined]
-            : await Promise.all([
-                  enviroments.qWeather.YesterdayAirQuality(locationInfo),
-                  // CurrentAirQuality 签名为 (forcePrimaryPollutant = true)，locationInfo 仅供 YesterdayAirQuality 使用，不得错位传入。
-                  enviroments.qWeather.CurrentAirQuality(Settings?.AirQuality?.Current?.Index?.ForceCNPrimaryPollutants ?? true),
-              ]);
+        const [yesterdayQWeather, qweatherCurrent] = await Promise.all([
+            yesterdayPromise,
+            qweatherCurrentPromise,
+        ]);
 
         const getMetadata = (indexProvider, temporarilyUnavailable = false) => ({
             ...yesterdayQWeather.metadata,

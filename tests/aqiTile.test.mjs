@@ -1150,3 +1150,83 @@ test("V9 low-AQI baseline calibration, tighter urban plume, and zero-mean organi
     assert.ok(compared > 100);
     assert.ok(maxSeamDiff <= 1, `V9 textured NE seam diff must be <= 1 byte, got ${maxSeamDiff}`);
 });
+
+test("V9.1 WAQI concurrency cap (<=3), transient 429 retry recovery, and L2 cold build lock", async () => {
+    clearAqiGridCaches();
+    clearAqiTileL1Cache();
+    const origFetch = globalThis.fetch;
+    const nowMs = Date.parse("2026-12-25T07:30:00+08:00");
+    const now = () => nowMs;
+    const mockStations = buildMockWaqiStations(180);
+
+    // 1. Verify WAQI 8 regions respect WAQI_CONCURRENCY <= 3 and recover from transient 429 on first hit
+    let inFlight = 0;
+    let peakInFlight = 0;
+    let hit429Once = false;
+    globalThis.fetch = async url => {
+        const href = String(url);
+        if (href.startsWith("https://api.waqi.info/v2/map/bounds/")) {
+            inFlight++;
+            if (inFlight > peakInFlight) peakInFlight = inFlight;
+            await new Promise(resolve => setTimeout(resolve, 15));
+            inFlight--;
+            if (!hit429Once) {
+                hit429Once = true;
+                return new Response("Too Many Requests", { status: 429 });
+            }
+            const [s, w, n, e] = new URL(href).searchParams.get("latlng").split(",").map(Number);
+            const slice = mockStations.filter(st => st.lat >= s && st.lat <= n && st.lon >= w && st.lon <= e);
+            return new Response(JSON.stringify({ status: "ok", data: slice }), { status: 200 });
+        }
+        return new Response("unexpected", { status: 500 });
+    };
+    try {
+        const stations = await fetchWaqiChinaStations({ waqiToken: "v91-concurrency-tok", now });
+        assert.ok(peakInFlight <= 3, `WAQI peak concurrency must be capped at <= 3, got ${peakInFlight}`);
+        assert.equal(stations.length, mockStations.length, "transient 429 region must retry and recover all stations");
+    } finally {
+        globalThis.fetch = origFetch;
+    }
+
+    // 2. Verify L2 build lock prevents second cold request from hammering WAQI when peer holds the lock and publishes L2 grid
+    clearAqiGridCaches();
+    const cache = createMockCache();
+    // Seed an active L2 build lock as if peer tile #0 just started building
+    await cache.put(
+        new Request("https://cache.internal/weatherkit/aqi-grid-lock/v1", { method: "GET" }),
+        new Response("1", { status: 200, headers: { "X-Lock-Until": String(nowMs + 6000) } }),
+    );
+    // Simulate peer publishing the finished L2 binary grid 120ms later
+    const peerGrid = createSyntheticFineGrid();
+    const packed = new Uint16Array(peerGrid.length);
+    for (let i = 0; i < peerGrid.length; i++) packed[i] = Math.round(peerGrid[i] * 10);
+    setTimeout(() => {
+        cache.put(
+            new Request("https://cache.internal/weatherkit/aqi-grid/v7/cn-0p1-3", { method: "GET" }),
+            new Response(new Uint8Array(packed.buffer), {
+                status: 200,
+                headers: { "X-Cached-At": String(nowMs), "X-Grid-Source": "waqi+qw", "X-Station-Count": "950" },
+            }),
+        );
+    }, 120);
+
+    let upstreamCalls = 0;
+    globalThis.fetch = async () => {
+        upstreamCalls++;
+        return new Response("should not be called while peer holds build lock", { status: 500 });
+    };
+    try {
+        const reused = await getGlobalChinaAqiGrid({
+            waqiToken: "v91-lock-tok",
+            qweatherHost: "devapi.qweather.com",
+            qweatherToken: "qw-tok",
+            cache,
+            now,
+        });
+        assert.equal(upstreamCalls, 0, "waiting tile must reuse peer L2 grid with 0 upstream WAQI/QW/CNEMC calls");
+        assert.equal(reused.source, "waqi+qw");
+        assert.equal(reused.stationCount, 950);
+    } finally {
+        globalThis.fetch = origFetch;
+    }
+});

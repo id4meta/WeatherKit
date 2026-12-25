@@ -393,12 +393,30 @@ export async function handleAirQualityTileRequest(c, { cache = globalThis.caches
         }
     }
 
+    let freshlyBuiltGrid = false;
     if (!gridMeta) {
-        try {
-            gridEntry = await invokeFullGridResolver(!hasExtraPoints && Boolean(cache));
-            gridMeta = gridEntry;
-        } catch (error) {
-            console.warn("aqiTile grid error, falling back to Apple:", sanitizeErrorMessage(error));
+        // Workers 冷网格多瓦片同毫秒并发时，按瓦片坐标确定性微错峰（0..595ms）：
+        // 0 号槽立即抢占 L2 构建锁完成单次构建，其余槽醒来直接复用 L2 网格，彻底消灭 8× 惊群打爆 WAQI 429。
+        if (!hasExtraPoints && cache && isWorkersRuntime()) {
+            const staggerSlot = ((params.x * 31 + params.y * 17) & 7);
+            if (staggerSlot > 0) {
+                await new Promise(resolve => setTimeout(resolve, staggerSlot * 85));
+                const staggeredNow = now();
+                const rePeeked = await peekGlobalGridMetaFromL2(cache, staggeredNow);
+                if (rePeeked) {
+                    gridMeta = { ...rePeeked, checkedAt: staggeredNow };
+                    setGridMetaL1(gridMeta);
+                }
+            }
+        }
+        if (!gridMeta) {
+            try {
+                gridEntry = await invokeFullGridResolver(!hasExtraPoints && Boolean(cache));
+                gridMeta = gridEntry;
+                freshlyBuiltGrid = Boolean(gridEntry);
+            } catch (error) {
+                console.warn("aqiTile grid error, falling back to Apple:", sanitizeErrorMessage(error));
+            }
         }
     }
     if (!gridMeta) {
@@ -415,44 +433,59 @@ export async function handleAirQualityTileRequest(c, { cache = globalThis.caches
         return buildPngResponse(l1Hit, { nowMs, gridEpoch, cacheStatus: "HIT-L1", ifNoneMatch, method });
     }
 
-    // 4. 纪元绑定 L2 Edge Cache 命中（< 1 ms 304 / < 2 ms 200，零网格体解码、零 DEM 加载）
-    const l2Hit = await readTileFromL2(cache, cacheKey, nowMs, ifNoneMatch);
-    if (l2Hit) {
-        if (l2Hit.notModified) {
+    // 4. 纪元绑定 L2 Edge Cache 命中（< 1 ms 304 / < 2 ms 200，零网格体解码、零 DEM 加载）；
+    // 若网格系本次请求全新构建，新纪元下不可能已有瓦片缓存，跳过无意义的 L2 match 省 1 次子请求与 RTT。
+    if (!freshlyBuiltGrid) {
+        const l2Hit = await readTileFromL2(cache, cacheKey, nowMs, ifNoneMatch);
+        if (l2Hit) {
+            if (l2Hit.notModified) {
+                return buildPngResponse(l2Hit, { nowMs, gridEpoch, cacheStatus: "HIT-L2", ifNoneMatch, method });
+            }
+            tileL1Set(cacheKey, l2Hit);
             return buildPngResponse(l2Hit, { nowMs, gridEpoch, cacheStatus: "HIT-L2", ifNoneMatch, method });
         }
-        tileL1Set(cacheKey, l2Hit);
-        return buildPngResponse(l2Hit, { nowMs, gridEpoch, cacheStatus: "HIT-L2", ifNoneMatch, method });
     }
 
-    // 5. 瓦片缓存未命中：此时才按需加载 L2 零拷贝 Uint16Array 网格（若尚未驻留 L1），仍不加载 DEM/构建器
+    // 5. 瓦片未命中：先光栅化陆地掩码（不依赖网格）：
+    // - 纯境外/海面空瓦片直接透传 Apple（零 482KB 网格读取）；
+    // - 跨境瓦片将 Apple 原厂底图拉取与 L2 482KB 网格加载并行执行（省 80–250ms RTT）。
+    const hasAppleAuth = hasAuthorizationHeader(reqHeaders);
+    const preLandMask = rasterizeMainlandLandMask(params.z, params.x, params.y, params.size);
+    if (preLandMask.mode === "empty") {
+        return passthroughAppleTile(url, reqHeaders, method);
+    }
+    const effectiveBorder = preLandMask.mode === "mask";
+    const applePixelsPromise = effectiveBorder && hasAppleAuth
+        ? fetchAppleOverlayPixels(url, reqHeaders, params.size)
+        : Promise.resolve(null);
+
     if (!gridEntry) {
-        const l2Grid = await readGlobalGridFromL2(cache, now());
-        if (l2Grid) {
-            setGridL1(l2Grid);
-            gridEntry = l2Grid;
-        } else {
+        const loadGrid = async () => {
+            const l2Grid = await readGlobalGridFromL2(cache, now());
+            if (l2Grid) {
+                setGridL1(l2Grid);
+                return l2Grid;
+            }
             try {
-                gridEntry = await invokeFullGridResolver(true);
+                return await invokeFullGridResolver(true);
             } catch (error) {
                 console.warn("aqiTile grid miss reload error, falling back to Apple:", sanitizeErrorMessage(error));
+                return null;
             }
-        }
+        };
+        gridEntry = await loadGrid();
     }
     if (!gridEntry) {
+        applePixelsPromise.catch(() => {});
         return passthroughAppleTile(url, reqHeaders, method);
     }
 
-    // 6. 按需光栅化与渲染，单飞行去重并写回纪元绑定缓存
+    // 6. 渲染与写回纪元绑定缓存（单飞行去重）
     const effectiveEpoch = gridEntry.cachedAt;
     const effectiveCacheKey = effectiveEpoch === gridEpoch ? cacheKey : tileCacheKey(effectiveEpoch, params.z, params.x, params.y, params.size);
-    const hasAppleAuth = hasAuthorizationHeader(reqHeaders);
 
     const generateAndStore = async () => {
-        const landMask = rasterizeMainlandLandMask(params.z, params.x, params.y, params.size);
-        if (landMask.mode === "empty") return { empty: true };
-        const effectiveBorder = landMask.mode === "mask";
-        const applePixels = effectiveBorder && hasAppleAuth ? await fetchAppleOverlayPixels(url, reqHeaders, params.size) : null;
+        const applePixels = await applePixelsPromise;
 
         const rendered = await renderAqiTilePng({
             z: params.z,
@@ -460,7 +493,7 @@ export async function handleAirQualityTileRequest(c, { cache = globalThis.caches
             y: params.y,
             size: params.size,
             gridValues: gridEntry.values,
-            landMask,
+            landMask: preLandMask,
             applePixels,
         });
         if (rendered.nonZeroPixels === 0) return null;

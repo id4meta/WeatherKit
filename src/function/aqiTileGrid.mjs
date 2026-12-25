@@ -9,6 +9,7 @@ import {
     clearGridStoreCaches,
     getGridL1,
     getLastL2UpgradeCheckAt,
+    GLOBAL_GRID_BUILD_LOCK_KEY,
     isPrimaryQualitySource,
     readGlobalGridFromL2,
     sampleGlobalAqiBicubic,
@@ -452,6 +453,57 @@ async function claimCnemcBgProbeSlot(cache, nowMs, waitUntil) {
     return true;
 }
 
+// L2 冷网格构建互斥锁：防止冷缓存瞬间 8+ 并发瓦片各自向 WAQI 并发发 8 路请求触发 HTTP 429 限流风暴。
+async function tryAcquireGridBuildLock(cache, nowMs, waitUntil) {
+    if (!cache) return true;
+    try {
+        const existing = await matchCacheWithTimeout(cache, new Request(GLOBAL_GRID_BUILD_LOCK_KEY, { method: "GET" }), 120);
+        if (existing) {
+            try {
+                existing.body?.cancel?.().catch?.(() => {});
+            } catch {}
+            if (existing.status === 200) {
+                const until = Number(existing.headers?.get?.("X-Lock-Until"));
+                if (Number.isFinite(until) && nowMs < until) {
+                    return false;
+                }
+            }
+        }
+    } catch {}
+    const until = nowMs + AQI_GRID_LIMITS.GRID_BUILD_LOCK_TTL_MS;
+    const ttlSec = Math.max(1, Math.ceil(AQI_GRID_LIMITS.GRID_BUILD_LOCK_TTL_MS / 1000));
+    const task = putCacheWithTimeout(
+        cache,
+        new Request(GLOBAL_GRID_BUILD_LOCK_KEY, { method: "GET" }),
+        new Response("1", {
+            status: 200,
+            headers: {
+                "Content-Type": "text/plain",
+                "Cache-Control": `public, max-age=${ttlSec}`,
+                "X-Lock-Until": String(until),
+            },
+        }),
+    );
+    if (typeof waitUntil === "function") {
+        try { waitUntil(task); } catch { await task; }
+    } else {
+        await task;
+    }
+    return true;
+}
+
+async function waitForPeerGridInL2(cache, now) {
+    if (!cache) return null;
+    for (let attempt = 0; attempt < 4; attempt++) {
+        await new Promise(resolve => setTimeout(resolve, 250));
+        const warmL1 = getGridL1();
+        if (warmL1 && now() < warmL1.cachedAt + AQI_GRID_LIMITS.SOFT_TTL_MS) return warmL1;
+        const peer = await readGlobalGridFromL2(cache, now());
+        if (peer) return peer;
+    }
+    return null;
+}
+
 function tokenShortHash(token) {
     let h = 0x811c9dc5;
     const str = String(token ?? "");
@@ -718,18 +770,31 @@ export async function fetchWaqiChinaStations({ waqiToken, now = Date.now }) {
     if (breakerUntil && nowMs < breakerUntil) return [];
 
     const byUid = new Map();
-    let invalidKeyCount = 0;
+    let authErrorCount = 0;
+    let rateLimitCount = 0;
+    let retried429 = 0;
     const diag = [];
+    const queue = [...WAQI_CHINA_REGIONS];
 
-    await Promise.all(
-        WAQI_CHINA_REGIONS.map(async bounds => {
-            // 仅拉取官方国控站（networks=official），杜绝低温大雾下民间光学传感器 3~5 倍虚高漂移
-            const url = `${WAQI_MAP_BOUNDS_ENDPOINT}?latlng=${bounds}&networks=official&token=${encodeURIComponent(token)}`;
+    const fetchRegion = async bounds => {
+        // 仅拉取官方国控站（networks=official），杜绝低温大雾下民间光学传感器 3~5 倍虚高漂移
+        const url = `${WAQI_MAP_BOUNDS_ENDPOINT}?latlng=${bounds}&networks=official&token=${encodeURIComponent(token)}`;
+        for (let attempt = 0; attempt < 2; attempt++) {
             try {
                 const res = await fetchWithTimeoutCompat({ url }, AQI_GRID_LIMITS.WAQI_TIMEOUT_MS);
                 const status = Number(res?.statusCode ?? res?.status);
-                if (status === 429 || status === 401 || status === 403) {
-                    invalidKeyCount++;
+                if (status === 401 || status === 403) {
+                    authErrorCount++;
+                    diag.push({ b: bounds, http: status });
+                    return;
+                }
+                if (status === 429) {
+                    if (attempt === 0 && retried429 < 2 && rateLimitCount < 2) {
+                        retried429++;
+                        await new Promise(resolve => setTimeout(resolve, 260));
+                        continue;
+                    }
+                    rateLimitCount++;
                     diag.push({ b: bounds, http: status });
                     return;
                 }
@@ -740,8 +805,9 @@ export async function fetchWaqiChinaStations({ waqiToken, now = Date.now }) {
                 const parsed = JSON.parse(res?.body ?? "null");
                 if (parsed?.status !== "ok") {
                     const errText = typeof parsed?.data === "string" ? parsed.data.slice(0, 48) : String(parsed?.status ?? "unknown");
-                    if (typeof parsed?.data === "string" && /invalid|over|quota|limit/i.test(parsed.data)) {
-                        invalidKeyCount++;
+                    if (typeof parsed?.data === "string") {
+                        if (/invalid/i.test(parsed.data)) authErrorCount++;
+                        else if (/over|quota|limit/i.test(parsed.data)) rateLimitCount++;
                     }
                     diag.push({ b: bounds, http: status, api: parsed?.status, err: errText });
                     return;
@@ -782,20 +848,41 @@ export async function fetchWaqiChinaStations({ waqiToken, now = Date.now }) {
                     }
                 }
                 diag.push({ b: bounds, raw: list.length, kept, badAqi, stale, sampleTime });
+                return;
             } catch (error) {
                 diag.push({ b: bounds, catch: sanitizeErrorMessage(error).slice(0, 48) });
                 console.warn("aqiGrid waqi region error:", sanitizeErrorMessage(error));
+                return;
+            }
+        }
+    };
+
+    // 3 路限流并发池：避免单次构建 8 路同毫秒爆发触碰 api.waqi.info 突发频率上限
+    const workerCount = Math.min(AQI_GRID_LIMITS.WAQI_CONCURRENCY, queue.length);
+    await Promise.all(
+        Array.from({ length: workerCount }, async () => {
+            while (queue.length > 0) {
+                if (authErrorCount >= 2 || rateLimitCount >= 3) break;
+                const bounds = queue.shift();
+                if (!bounds) break;
+                await fetchRegion(bounds);
             }
         }),
     );
 
     if (byUid.size < 40) {
-        console.warn("aqiGrid waqi insufficient stations:", JSON.stringify({ tokenLen: token.length, total: byUid.size, invalidKeyCount, diag }));
+        console.warn("aqiGrid waqi insufficient stations:", JSON.stringify({ tokenLen: token.length, total: byUid.size, authErrorCount, rateLimitCount, diag }));
     }
 
-    if (invalidKeyCount > 0 && byUid.size === 0) {
-        boundedMapSet(waqiBreaker, breakerKey, now() + AQI_GRID_LIMITS.BREAKER_TTL_MS, MAX_BREAKER_ENTRIES);
-        return [];
+    if (byUid.size === 0) {
+        if (authErrorCount > 0) {
+            boundedMapSet(waqiBreaker, breakerKey, now() + AQI_GRID_LIMITS.BREAKER_TTL_MS, MAX_BREAKER_ENTRIES);
+            return [];
+        }
+        if (rateLimitCount > 0) {
+            boundedMapSet(waqiBreaker, breakerKey, now() + AQI_GRID_LIMITS.WAQI_RATE_LIMIT_BACKOFF_MS, MAX_BREAKER_ENTRIES);
+            return [];
+        }
     }
     return [...byUid.values()];
 }
@@ -1527,18 +1614,65 @@ export async function getGlobalChinaAqiGrid({
             }
         }
 
-        // Tier 1（主源）：先检查当前边缘节点（如 HKG）是否已熔断 :18007；若未熔断，前台仅给 2.2s 快返上限，杜绝 iOS 7s 取消
-        const cnemcBlocked = await isCnemcBlockedOnColo(cache, now());
-        const cnemcStations = cnemcBlocked
-            ? []
-            : await fetchCnemcChinaStations({
+        // Tier 1（主源）：并行检查边缘节点熔断与 L2 构建锁，杜绝多瓦片冷启动惊群打爆 WAQI 429；
+        // CNEMC 前台 500ms 抢跑窗口未返回时即并行起跑 WAQI + 和风（省 ~1.7s 亚太冷启动延迟）。
+        const [cnemcBlocked, gotBuildLock] = await Promise.all([
+            isCnemcBlockedOnColo(cache, now()),
+            !background && cache ? tryAcquireGridBuildLock(cache, now(), waitUntil) : Promise.resolve(true),
+        ]);
+        if (!gotBuildLock) {
+            const peerGrid = await waitForPeerGridInL2(cache, now);
+            if (peerGrid) {
+                setGridL1(peerGrid);
+                return peerGrid;
+            }
+        }
+
+        const hasWaqi = typeof waqiToken === "string" && waqiToken.trim().length > 0;
+        const fetchTier2 = () => Promise.all([
+            hasWaqi ? fetchWaqiChinaStations({ waqiToken, now }) : Promise.resolve([]),
+            fetchQWeatherCalibrationPoints({ qweatherHost, qweatherToken, cache, waitUntil, now, extraPoints: cleanUserPins }),
+        ]);
+
+        const cnemcStartMs = Date.now();
+        let cnemcStations = [];
+        let tier2Promise = null;
+        let pendingCnemcTask = null;
+
+        if (!cnemcBlocked) {
+            let cnemcSettled = false;
+            const cnemcTask = fetchCnemcChinaStations({
                 now,
                 timeoutMs: background ? AQI_GRID_LIMITS.CNEMC_BG_TIMEOUT_MS : AQI_GRID_LIMITS.CNEMC_TIMEOUT_MS,
                 tripBreakerOnTimeout: background,
+            }).then(stations => {
+                cnemcSettled = true;
+                cnemcStations = stations;
+                return stations;
             });
+
+            if (background) {
+                await cnemcTask;
+            } else {
+                let headTimer;
+                const headstart = new Promise(resolve => {
+                    headTimer = setTimeout(() => resolve("headstart"), AQI_GRID_LIMITS.CNEMC_HEADSTART_MS);
+                });
+                const outcome = await Promise.race([cnemcTask.then(() => "settled"), headstart]);
+                clearTimeout(headTimer);
+                if (outcome === "headstart" && !cnemcSettled) {
+                    // CNEMC 500ms 仍无响应（典型 HKG :18007 黑洞）：立即并行起跑 WAQI + 和风，不再串行干等 2.2s
+                    tier2Promise = fetchTier2();
+                    pendingCnemcTask = cnemcTask;
+                }
+            }
+        }
+
+        const cnemcFastFailed = !pendingCnemcTask && Date.now() - cnemcStartMs < 50;
+
         // 若后台 6s 探针仍失败或接口报 HTTP 错误，写入 2h 节点级 L2 熔断，后续 2h 零 CNEMC 阻塞；
         // 后台分支本身已在 waitUntil 内，必须直接 await 落盘，防止外层 waitUntil 提前结束取消内嵌写入。
-        if (!cnemcBlocked && cnemcStations.length < 400 && (background || (cnemcBreakerUntil && now() < cnemcBreakerUntil))) {
+        if (!cnemcBlocked && !pendingCnemcTask && cnemcStations.length < 400 && (background || (cnemcBreakerUntil && now() < cnemcBreakerUntil))) {
             await markCnemcBlockedOnColo(cache, now(), background ? undefined : waitUntil);
         }
 
@@ -1562,60 +1696,78 @@ export async function getGlobalChinaAqiGrid({
             if (background && curL1AfterCnemc && isPrimaryQualitySource(curL1AfterCnemc.source) && now() < curL1AfterCnemc.cachedAt + AQI_GRID_LIMITS.SOFT_TTL_MS) {
                 return curL1AfterCnemc;
             }
-            // 并发防降级短路：CNEMC 超时/熔断时，先查 L2 是否有同行已写入的新鲜网格，命中则直接复用
-            const earlyPeerL2 = await readGlobalGridFromL2(cache, now());
-            const peerFreshLimit = background ? AQI_GRID_LIMITS.SOFT_TTL_MS : AQI_GRID_LIMITS.HARD_TTL_MS;
-            if (earlyPeerL2 && now() < earlyPeerL2.cachedAt + peerFreshLimit && (earlyPeerL2.source === "cnemc" || (!background && isPrimaryQualitySource(earlyPeerL2.source)))) {
-                setGridL1(earlyPeerL2);
-                return earlyPeerL2;
+            // 并发防降级短路：仅在 CNEMC 真正等待过或未跳过初始 L2 读时复查 L2，节省无意义的重复 cache.match
+            if (!tier2Promise && !(skipInitialL2Read && cnemcFastFailed)) {
+                const earlyPeerL2 = await readGlobalGridFromL2(cache, now());
+                const peerFreshLimit = background ? AQI_GRID_LIMITS.SOFT_TTL_MS : AQI_GRID_LIMITS.HARD_TTL_MS;
+                if (earlyPeerL2 && now() < earlyPeerL2.cachedAt + peerFreshLimit && (earlyPeerL2.source === "cnemc" || (!background && isPrimaryQualitySource(earlyPeerL2.source)))) {
+                    setGridL1(earlyPeerL2);
+                    return earlyPeerL2;
+                }
             }
 
-            // Tier 2（香港/直连高速主力）：WAQI 官方国控站 + 18 城和风 CN-MEE 官方同化（~1s 完成，零超时）
-            const hasWaqi = typeof waqiToken === "string" && waqiToken.trim().length > 0;
-            const [waqiStations, qwResult] = await Promise.all([
-                hasWaqi ? fetchWaqiChinaStations({ waqiToken, now }) : Promise.resolve([]),
-                fetchQWeatherCalibrationPoints({ qweatherHost, qweatherToken, cache, waitUntil, now, extraPoints: cleanUserPins }),
-            ]);
+            // Tier 2（香港/直连高速主力）：WAQI 限流并发池 + 18 城和风 HTTP/2 并行校准（~0.7s 完成）
+            const [waqiStations, qwResult] = await (tier2Promise ?? fetchTier2());
             const qwStations = qwResult.anchors;
             const userPins = qwResult.userPins;
 
-            const curL1AfterWaqi = getGridL1();
-            if (curL1AfterWaqi && curL1AfterWaqi.source === "cnemc" && now() < curL1AfterWaqi.cachedAt + AQI_GRID_LIMITS.SOFT_TTL_MS) {
-                return curL1AfterWaqi;
-            }
-
-            if (waqiStations.length >= 40) {
-                if (qwStations.length > 0) {
-                    const fused = fuseWaqiWithQWeatherStations(waqiStations, qwStations);
-                    const baseFine = interpolateStationsToFineGrid(fused, { official: true });
-                    values = userPins.length > 0 ? nudgeUserPinSnapshots(baseFine, userPins) : baseFine;
-                    source = "waqi+qw";
-                } else {
-                    const baseFine = interpolateStationsToFineGrid(waqiStations, { official: false });
-                    values = userPins.length > 0 ? nudgeUserPinSnapshots(baseFine, userPins) : baseFine;
-                    source = "waqi";
-                }
-                stationCount = waqiStations.length;
+            // 若并行抢跑期间 CNEMC 恰好成功返回，优先采用原生 CNEMC 国控网
+            if (cnemcStations.length >= 400) {
+                const baseFine = interpolateStationsToFineGrid(cnemcStations, { official: true });
+                values = cleanUserPins.length > 0 ? nudgeUserPinSnapshots(baseFine, cleanUserPins) : baseFine;
+                source = "cnemc";
+                stationCount = cnemcStations.length;
             } else {
-                // Tier 3（兜底）：Open-Meteo CAMS + 和风平滑比例同化
-                const peerL2 = await readGlobalGridFromL2(cache, now());
-                if (peerL2) {
-                    setGridL1(peerL2);
-                    return peerL2;
+                if (pendingCnemcTask && typeof waitUntil === "function") {
+                    waitUntil(
+                        pendingCnemcTask
+                            .then(async stations => {
+                                if (!stations || stations.length < 400) {
+                                    await markCnemcBlockedOnColo(cache, now(), undefined);
+                                }
+                            })
+                            .catch(() => {}),
+                    );
                 }
-                const activeCells = getActiveChinaGridCells();
-                const camsRes = await fetchOpenMeteoCamsCoarseGrid(activeCells);
-                if (camsRes.filled >= Math.floor(activeCells.length * 0.4)) {
-                    const coarseFilled = dilateCoarseGrid(camsRes.grid, 4);
-                    const fineCams = upsampleCoarseToFineGrid(coarseFilled);
-                    const calibrated = qwStations.length > 0 ? assimilateWithSmoothRatio(fineCams, qwStations, 0.88) : fineCams;
-                    values = userPins.length > 0 ? nudgeUserPinSnapshots(calibrated, userPins) : calibrated;
-                    source = qwStations.length > 0 ? "cams+qw" : "cams";
-                    stationCount = camsRes.filled;
-                } else if (qwStations.length > 0) {
-                    values = interpolateStationsToFineGrid(qwStations);
-                    source = "qw";
-                    stationCount = qwStations.length;
+
+                const curL1AfterWaqi = getGridL1();
+                if (curL1AfterWaqi && curL1AfterWaqi.source === "cnemc" && now() < curL1AfterWaqi.cachedAt + AQI_GRID_LIMITS.SOFT_TTL_MS) {
+                    return curL1AfterWaqi;
+                }
+
+                if (waqiStations.length >= 40) {
+                    if (qwStations.length > 0) {
+                        const fused = fuseWaqiWithQWeatherStations(waqiStations, qwStations);
+                        const baseFine = interpolateStationsToFineGrid(fused, { official: true });
+                        values = userPins.length > 0 ? nudgeUserPinSnapshots(baseFine, userPins) : baseFine;
+                        source = "waqi+qw";
+                    } else {
+                        const baseFine = interpolateStationsToFineGrid(waqiStations, { official: false });
+                        values = userPins.length > 0 ? nudgeUserPinSnapshots(baseFine, userPins) : baseFine;
+                        source = "waqi";
+                    }
+                    stationCount = waqiStations.length;
+                } else {
+                    // Tier 3（兜底）：Open-Meteo CAMS + 和风平滑比例同化
+                    const peerL2 = await readGlobalGridFromL2(cache, now());
+                    if (peerL2) {
+                        setGridL1(peerL2);
+                        return peerL2;
+                    }
+                    const activeCells = getActiveChinaGridCells();
+                    const camsRes = await fetchOpenMeteoCamsCoarseGrid(activeCells);
+                    if (camsRes.filled >= Math.floor(activeCells.length * 0.4)) {
+                        const coarseFilled = dilateCoarseGrid(camsRes.grid, 4);
+                        const fineCams = upsampleCoarseToFineGrid(coarseFilled);
+                        const calibrated = qwStations.length > 0 ? assimilateWithSmoothRatio(fineCams, qwStations, 0.88) : fineCams;
+                        values = userPins.length > 0 ? nudgeUserPinSnapshots(calibrated, userPins) : calibrated;
+                        source = qwStations.length > 0 ? "cams+qw" : "cams";
+                        stationCount = camsRes.filled;
+                    } else if (qwStations.length > 0) {
+                        values = interpolateStationsToFineGrid(qwStations);
+                        source = "qw";
+                        stationCount = qwStations.length;
+                    }
                 }
             }
         }
