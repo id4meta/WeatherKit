@@ -165,7 +165,8 @@ test("Hono CN path starts upstream fetch and module imports in parallel", () => 
     const source = readFileSync(new URL("../src/Hono.js", import.meta.url), "utf8");
     const cnBranch = source.indexOf('country === "CN"');
     const upstreamStart = source.indexOf("upstreamPromise = fetchUpstreamWithTimeout($request)", cnBranch);
-    const ccImport = source.indexOf('await import("./class/ColorfulClouds.mjs")', cnBranch);
-    assert.ok(cnBranch >= 0 && upstreamStart > cnBranch && ccImport > upstreamStart, "upstream fetch starts before awaiting ColorfulClouds import");
+    const ccImport = source.indexOf('import("./class/ColorfulClouds.mjs")', cnBranch);
+    const qwImport = source.indexOf('import("./class/QWeather.mjs")', cnBranch);
+    assert.ok(cnBranch >= 0 && upstreamStart > cnBranch && ccImport > upstreamStart && qwImport > upstreamStart, "upstream fetch starts before awaiting QWeather/ColorfulClouds parallel imports");
     assert.ok(source.includes('responseModulePromise = import("./process/Response.mjs")'), "Response import started in parallel");
 });
