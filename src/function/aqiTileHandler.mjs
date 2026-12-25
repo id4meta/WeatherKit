@@ -11,8 +11,8 @@ const APPLE_COMPOSITE_TIMEOUT_MS = 2000;
 export const AQI_TILE_CACHE_TTL = {
     SOFT_SECONDS: 1200, // 20 min
     HARD_SECONDS: 3600, // 60 min
-    DEGRADED_SOFT_SECONDS: 180, // 3 min（降级瓦片快速自愈）
-    DEGRADED_HARD_SECONDS: 300, // 5 min
+    DEGRADED_SOFT_SECONDS: 60, // 1 min（降级瓦片极速自愈）
+    DEGRADED_HARD_SECONDS: 120, // 2 min
     MAX_L1_TILES: 48,
 };
 
@@ -62,7 +62,7 @@ function tileL1Set(key, entry) {
 }
 
 function tileCacheKey(z, x, y, size) {
-    return `https://cache.internal/weatherkit/aqi-tile/v6/${z}/${x}/${y}?size=${size}&country=CN&colorFormat=agr`;
+    return `https://cache.internal/weatherkit/aqi-tile/v6b/${z}/${x}/${y}?size=${size}&country=CN&colorFormat=agr`;
 }
 
 function collectNearbyPins(pins, z, x, y) {
@@ -233,7 +233,7 @@ async function readTileFromL2(cache, key, nowMs) {
 async function writeTileToL2(cache, key, entry) {
     if (!cache) return;
     const isDegraded = entry.source && entry.source !== "cnemc";
-    const ttlSec = isDegraded ? 300 : AQI_TILE_CACHE_TTL.HARD_SECONDS;
+    const ttlSec = isDegraded ? AQI_TILE_CACHE_TTL.DEGRADED_HARD_SECONDS : AQI_TILE_CACHE_TTL.HARD_SECONDS;
     await putCacheWithTimeout(
         cache,
         new Request(key, { method: "GET" }),

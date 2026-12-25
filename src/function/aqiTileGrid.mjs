@@ -43,7 +43,7 @@ export const AQI_GRID_LIMITS = {
     DEGRADED_SOFT_TTL_MS: 180 * 1000, // 3 min（降级底场快速自愈，避免长期滞留）
     DEGRADED_HARD_TTL_MS: 300 * 1000, // 5 min
     CNEMC_TIMEOUT_MS: 7500,
-    CNEMC_BG_TIMEOUT_MS: 24000,
+    CNEMC_BG_TIMEOUT_MS: 15000,
     WAQI_TIMEOUT_MS: 5000,
     OPEN_METEO_BATCH_SIZE: 180,
     OPEN_METEO_TIMEOUT_MS: 4500,
@@ -1388,9 +1388,9 @@ export async function getGlobalChinaAqiGrid({
                 gridL1 = earlyPeerL2;
                 return earlyPeerL2;
             }
-            // 后台纯 CNEMC 升格失败时直接返回，不反写降级网格覆盖 L1/L2
-            if (background && gridL1 && now() < gridL1.cachedAt + AQI_GRID_LIMITS.HARD_TTL_MS) {
-                return gridL1;
+            // 后台纯 CNEMC 升格/SWR 仅做高精 CNEMC 尝试，超时即止，绝不触发耗时 Tier2 避免触碰 waitUntil 30s 上限
+            if (background) {
+                return gridL1 || earlyPeerL2 || null;
             }
 
             // Tier 2（降级）：WAQI 官方国控站 + 27 城和风 CN-MEE 官方同化
@@ -1472,8 +1472,15 @@ export async function getGlobalChinaAqiGrid({
         return task;
     };
 
-    // 1. L1 命中
+    // 1. L1 命中（若 L1 为降级底场，先快速复查 L2 是否有同行已升格的 CNEMC 网格，避免同节点多 Isolate 混用降级与 CNEMC）
     if (gridL1) {
+        if (gridL1.source !== "cnemc") {
+            const upgradedL2 = await readGlobalGridFromL2(cache, nowMs);
+            if (upgradedL2 && upgradedL2.source === "cnemc") {
+                gridL1 = upgradedL2;
+                return upgradedL2;
+            }
+        }
         const l1Hard = gridL1.source === "cnemc" ? AQI_GRID_LIMITS.HARD_TTL_MS : AQI_GRID_LIMITS.DEGRADED_HARD_TTL_MS;
         const l1Soft = gridL1.source === "cnemc" ? AQI_GRID_LIMITS.SOFT_TTL_MS : AQI_GRID_LIMITS.DEGRADED_SOFT_TTL_MS;
         if (nowMs < gridL1.cachedAt + l1Hard) {
