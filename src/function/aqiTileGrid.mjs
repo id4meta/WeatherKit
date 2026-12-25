@@ -1,23 +1,29 @@
 import { getChinaMainlandHighResPolygons, isInHighResMainlandChina } from "./chinaMainlandHighRes.mjs";
 import { getChinaElevationDem } from "./chinaElevationDem.mjs";
 import { sanitizeQWeatherHost } from "./credentials.mjs";
-import { fetchWithTimeoutCompat, isWorkersRuntime, matchCacheWithTimeout, putCacheWithTimeout, readCachedArrayBufferWithTimeout, readCachedJsonWithTimeout } from "./runtimeGuards.mjs";
+import { fetchWithTimeoutCompat, isWorkersRuntime, matchCacheWithTimeout, putCacheWithTimeout, readCachedJsonWithTimeout } from "./runtimeGuards.mjs";
 import { sanitizeErrorMessage } from "./sanitizeLog.mjs";
+import {
+    AQI_GRID_LIMITS,
+    AQI_GRID_SPEC,
+    clearGridStoreCaches,
+    getGridL1,
+    getLastL2UpgradeCheckAt,
+    isPrimaryQualitySource,
+    readGlobalGridFromL2,
+    sampleGlobalAqiBicubic,
+    setGridL1,
+    setLastL2UpgradeCheckAt,
+    writeGlobalGridToL2,
+} from "./aqiTileGridStore.mjs";
+
+export { AQI_GRID_LIMITS, AQI_GRID_SPEC, sampleGlobalAqiBicubic };
 
 // V6 超清全局统一 0.1°（~11 km）中国大陆地形感知 AQI 规则网格（376×641 = 241,016 格，二进制缓存 ~482 KB）：
 // - Tier 1 主源：中国环境监测总站 CNEMC 官方实时国控网（1 次请求覆盖全 341 市 1,580+ 站原生 HJ 633-2012 国标，0 和风配额）；
 // - 真径向地形阻隔双尺度核（d_eff² = d² + (Δh·k)² + Wendland C² 平滑截断）彻底消除盒式滤波圆角方块与平顶大饼；
 // - 结合 0.1° 真实中国地形高程场（ETOPO1）与山谷突起度，让污染羽流自然贴合盆地、河谷与山麓，同时保持全 341 市 MAE ≈ 1.0 AQI；
 // - Tier 2/3 自动降级为 WAQI+27 城和风 / Open-Meteo CAMS，全缩放 z=0..31 共用同一网格，数学保证跨瓦片绝对零接缝。
-export const AQI_GRID_SPEC = {
-    LAT_MIN: 17.5,
-    LAT_MAX: 55.0,
-    LON_MIN: 72.5,
-    LON_MAX: 136.5,
-    STEP: 0.1,
-    ROWS: 376, // (55.0 - 17.5) / 0.1 + 1
-    COLS: 641, // (136.5 - 72.5) / 0.1 + 1
-};
 
 // CAMS 降级粗网格参数（1.5°），插值升采样回全局 0.125° 网格统一渲染
 const CAMS_COARSE_SPEC = {
@@ -37,39 +43,12 @@ const ASSIM_COARSE_SPEC = {
     COLS: 129, // (136.5 - 72.5) / 0.5 + 1
 };
 
-export const AQI_GRID_LIMITS = {
-    SOFT_TTL_MS: 1800 * 1000, // 30 min（CNEMC 与 WAQI+和风均为正式高质量源，避免香港节点每 3 分钟反复过期）
-    HARD_TTL_MS: 3600 * 1000, // 60 min
-    DEGRADED_SOFT_TTL_MS: 180 * 1000, // 3 min（仅限 CAMS/单源紧急降级快速自愈）
-    DEGRADED_HARD_TTL_MS: 300 * 1000, // 5 min
-    CNEMC_TIMEOUT_MS: 2200, // 前台快返上限（确保冷启动 + WAQI 兜底总耗时 < 4s，杜绝 iOS 客户端取消）
-    CNEMC_BG_TIMEOUT_MS: 6000, // 后台单次探针上限（稳落 waitUntil 预算内，超时可靠写入 2h 节点熔断）
-    CNEMC_COLO_BREAKER_TTL_MS: 2 * 3600 * 1000, // 2h 按 Cloudflare 边缘节点独立熔断不可达的 :18007 端口（如 HKG）
-    CNEMC_PROBE_COOLDOWN_MS: 90 * 1000, // 90s 单飞行探针冷却，防止多瓦片并发惊群探测 CNEMC
-    L2_UPGRADE_CHECK_INTERVAL_MS: 30 * 1000, // 至少间隔 30s 才复查 L2 升格，避免热 L1 下每张瓦片重复解码 482KB 网格
-    WAQI_TIMEOUT_MS: 5000,
-    OPEN_METEO_BATCH_SIZE: 180,
-    OPEN_METEO_TIMEOUT_MS: 4500,
-    QWEATHER_TIMEOUT_MS: 2500,
-    QWEATHER_CONCURRENCY: 6,
-    BREAKER_TTL_MS: 5 * 60 * 1000,
-    HOURLY_QW_SOFT_LIMIT: 180,
-    ASSIMILATION_SIGMA_KM: 190,
-    PIN_NUDGE_SIGMA_KM: 42,
-    STATION_MAX_AGE_MS: 6 * 3600 * 1000,
-};
-
 const CNEMC_LIVE_ENDPOINT = "https://air.cnemc.cn:18007/HourChangesPublish/GetAllAQIPublishLive";
 const WAQI_MAP_BOUNDS_ENDPOINT = "https://api.waqi.info/v2/map/bounds/";
 const OPEN_METEO_ENDPOINT = "https://air-quality-api.open-meteo.com/v1/air-quality";
-const GLOBAL_GRID_CACHE_KEY = "https://cache.internal/weatherkit/aqi-grid/v7/cn-0p1-1";
 const CNEMC_COLO_BREAKER_KEY = "https://cache.internal/weatherkit/aqi-cnemc-breaker/v6";
 const CNEMC_PROBE_LOCK_KEY = "https://cache.internal/weatherkit/aqi-cnemc-probe-lock/v6";
 const QW_BUNDLE_CACHE_PREFIX = "https://cache.internal/weatherkit/aqi-cal-bundle/v5/";
-
-function isPrimaryQualitySource(source) {
-    return source === "cnemc" || source === "waqi+qw";
-}
 
 // 8 个按站点密度均衡切分的微重叠区块（按 uid 去重），覆盖全部国控站且冷启动子请求严控在 CF 50 上限以内
 export const WAQI_CHINA_REGIONS = [
@@ -318,7 +297,6 @@ function getSmoothChinaDem() {
 // L1 全局网格缓存、单点校准站缓存与熔断状态（均设上限防长生命周期 Isolate 内存增长）
 const MAX_STATION_L1 = 96;
 const MAX_BREAKER_ENTRIES = 32;
-let gridL1 = null;
 let gridInflight = null;
 const stationL1 = new Map();
 const qwBreaker = new Map();
@@ -326,7 +304,6 @@ const waqiBreaker = new Map();
 let cnemcBreakerUntil = 0;
 let cnemcNextProbeAt = 0;
 let cnemcConsecutiveTimeouts = 0;
-let lastL2UpgradeCheckAt = 0;
 const hourlyQwTimestamps = [];
 
 function boundedMapSet(map, key, value, maxSize) {
@@ -340,7 +317,7 @@ function boundedMapSet(map, key, value, maxSize) {
 }
 
 export function clearAqiGridCaches() {
-    gridL1 = null;
+    clearGridStoreCaches();
     gridInflight = null;
     stationL1.clear();
     qwBreaker.clear();
@@ -348,7 +325,6 @@ export function clearAqiGridCaches() {
     cnemcBreakerUntil = 0;
     cnemcNextProbeAt = 0;
     cnemcConsecutiveTimeouts = 0;
-    lastL2UpgradeCheckAt = 0;
     hourlyQwTimestamps.length = 0;
 }
 
@@ -1433,118 +1409,9 @@ function upsampleCoarseToFineGrid(coarseValues) {
 }
 
 /**
- * 在全局 0.125°（301×513）中国大陆 AQI 规则网格上执行 C1 连续 Catmull-Rom 双三次插值（跨瓦片绝对零接缝）。
- * @param {Float32Array} values
- * @param {number} lat
- * @param {number} lon
- * @returns {number}
- */
-export function sampleGlobalAqiBicubic(values, lat, lon) {
-    const { LAT_MIN, LON_MIN, STEP, ROWS, COLS } = AQI_GRID_SPEC;
-    const fr = Math.min(ROWS - 1.0001, Math.max(0, (lat - LAT_MIN) / STEP));
-    const fc = Math.min(COLS - 1.0001, Math.max(0, (lon - LON_MIN) / STEP));
-    const r1 = Math.floor(fr);
-    const c1 = Math.floor(fc);
-    const tr = fr - r1;
-    const tc = fc - c1;
-
-    const clampR = r => (r < 0 ? 0 : r >= ROWS ? ROWS - 1 : r);
-    const clampC = c => (c < 0 ? 0 : c >= COLS ? COLS - 1 : c);
-
-    const cubic = (p0, p1, p2, p3, t) => {
-        const t2 = t * t;
-        const t3 = t2 * t;
-        return 0.5 * (2 * p1 + (-p0 + p2) * t + (2 * p0 - 5 * p1 + 4 * p2 - p3) * t2 + (-p0 + 3 * p1 - 3 * p2 + p3) * t3);
-    };
-
-    const c0 = clampC(c1 - 1);
-    const c2 = clampC(c1 + 1);
-    const c3 = clampC(c1 + 2);
-
-    const rowSample = r => {
-        const off = clampR(r) * COLS;
-        return cubic(values[off + c0], values[off + c1], values[off + c2], values[off + c3], tc);
-    };
-
-    const val = cubic(rowSample(r1 - 1), rowSample(r1), rowSample(r1 + 1), rowSample(r1 + 2), tr);
-    return Math.min(500, Math.max(0, Number.isFinite(val) ? val : 45));
-}
-
-function encodeFineGridBinary(values) {
-    const packed = new Uint16Array(values.length);
-    for (let i = 0; i < values.length; i++) {
-        const v = Math.round(values[i] * 10);
-        packed[i] = v < 0 ? 0 : v > 5000 ? 5000 : v;
-    }
-    return new Uint8Array(packed.buffer);
-}
-
-function decodeFineGridBinary(buf) {
-    const expectedLen = AQI_GRID_SPEC.ROWS * AQI_GRID_SPEC.COLS;
-    if (!buf || buf.byteLength !== expectedLen * 2) return null;
-    const packed = new Uint16Array(buf);
-    const values = new Float32Array(expectedLen);
-    for (let i = 0; i < expectedLen; i++) {
-        values[i] = Math.min(500, packed[i] * 0.1);
-    }
-    return values;
-}
-
-async function readGlobalGridFromL2(cache, nowMs) {
-    if (!cache) return null;
-    try {
-        const cached = await matchCacheWithTimeout(cache, new Request(GLOBAL_GRID_CACHE_KEY, { method: "GET" }));
-        if (!cached || cached.status !== 200) return null;
-        const cachedAt = Number(cached.headers?.get?.("X-Cached-At"));
-        const source = cached.headers?.get?.("X-Grid-Source") || "waqi";
-        const hardTtlMs = isPrimaryQualitySource(source) ? AQI_GRID_LIMITS.HARD_TTL_MS : AQI_GRID_LIMITS.DEGRADED_HARD_TTL_MS;
-        if (!Number.isFinite(cachedAt) || nowMs >= cachedAt + hardTtlMs) return null;
-        const buf = await readCachedArrayBufferWithTimeout(cached);
-        const values = decodeFineGridBinary(buf);
-        if (!values) return null;
-        return {
-            values,
-            cachedAt,
-            source,
-            stationCount: Number(cached.headers?.get?.("X-Station-Count")) || 0,
-        };
-    } catch {
-        return null;
-    }
-}
-
-async function writeGlobalGridToL2(cache, entry, waitUntil) {
-    if (!cache) return;
-    const bytes = encodeFineGridBinary(entry.values);
-    const ttlSec = isPrimaryQualitySource(entry.source)
-        ? AQI_GRID_LIMITS.HARD_TTL_MS / 1000
-        : AQI_GRID_LIMITS.DEGRADED_HARD_TTL_MS / 1000;
-    const task = putCacheWithTimeout(
-        cache,
-        new Request(GLOBAL_GRID_CACHE_KEY, { method: "GET" }),
-        new Response(bytes, {
-            status: 200,
-            headers: {
-                "Content-Type": "application/octet-stream",
-                "Cache-Control": `public, max-age=${ttlSec}`,
-                "X-Cached-At": String(entry.cachedAt),
-                "X-Grid-Source": entry.source,
-                "X-Station-Count": String(entry.stationCount || 0),
-            },
-        }),
-    );
-    if (typeof waitUntil === "function") {
-        try { waitUntil(task); } catch { await task; }
-    } else {
-        await task;
-    }
-}
-
-/**
- * 获取中国大陆全局统一 0.125° 超清 AQI 网格：
- * 1) 优先 WAQI 10 区块 1,500+ 真实国控站 + 26 城和风 CN-MEE 区域同化 + 用户卡片定位点精准微调；
- * 2) 无 WAQI_TOKEN 或 WAQI 异常时自动降级 Open-Meteo CAMS + 和风平滑比例同化；
- * 3) 二进制 Uint16Array 存入 L1 + L2 Edge Cache（~308 KB，零解析开销，全缩放零拼缝）。
+ * 获取中国大陆全局统一 0.1° 超清 AQI 网格：
+ * 1) 优先 CNEMC 官方国控网 → WAQI 8 区块 + 18 城和风 CN-MEE 官方校准 → Open-Meteo CAMS 兜底；
+ * 2) 二进制 Uint16Array 存入 L1 + L2 Edge Cache（~482 KB，零拷贝采样，全缩放零拼缝）。
  */
 export async function getGlobalChinaAqiGrid({
     waqiToken,
@@ -1554,6 +1421,7 @@ export async function getGlobalChinaAqiGrid({
     cache = globalThis.caches?.default,
     now = Date.now,
     extraPoints = [],
+    skipInitialL2Read = false,
 } = {}) {
     const nowMs = now();
 
@@ -1567,7 +1435,7 @@ export async function getGlobalChinaAqiGrid({
             }
         }
 
-        // Tier 1（主源）：先检查当前边缘节点（如 HKG）是否已熔断 :18007；若未熔断，前台仅给 2.8s 快返上限，杜绝 iOS 7s 取消
+        // Tier 1（主源）：先检查当前边缘节点（如 HKG）是否已熔断 :18007；若未熔断，前台仅给 2.2s 快返上限，杜绝 iOS 7s 取消
         const cnemcBlocked = await isCnemcBlockedOnColo(cache, now());
         const cnemcStations = cnemcBlocked
             ? []
@@ -1583,8 +1451,9 @@ export async function getGlobalChinaAqiGrid({
         }
 
         // 仅当同行已写入高精 CNEMC 时才短路，避免降级 waqi+qw 拦截 CNEMC 升格
-        if (gridL1 && gridL1.source === "cnemc" && now() < gridL1.cachedAt + AQI_GRID_LIMITS.SOFT_TTL_MS) {
-            return gridL1;
+        const curL1AfterCnemc = getGridL1();
+        if (curL1AfterCnemc && curL1AfterCnemc.source === "cnemc" && now() < curL1AfterCnemc.cachedAt + AQI_GRID_LIMITS.SOFT_TTL_MS) {
+            return curL1AfterCnemc;
         }
 
         let values = null;
@@ -1598,18 +1467,18 @@ export async function getGlobalChinaAqiGrid({
             stationCount = cnemcStations.length;
         } else {
             // 后台纯 CNEMC 升格仅做单次高精 CNEMC 尝试，超时即止并写入节点熔断（不再重复查 L2）
-            if (background && gridL1 && isPrimaryQualitySource(gridL1.source) && now() < gridL1.cachedAt + AQI_GRID_LIMITS.SOFT_TTL_MS) {
-                return gridL1;
+            if (background && curL1AfterCnemc && isPrimaryQualitySource(curL1AfterCnemc.source) && now() < curL1AfterCnemc.cachedAt + AQI_GRID_LIMITS.SOFT_TTL_MS) {
+                return curL1AfterCnemc;
             }
             // 并发防降级短路：CNEMC 超时/熔断时，先查 L2 是否有同行已写入的新鲜网格，命中则直接复用
             const earlyPeerL2 = await readGlobalGridFromL2(cache, now());
             const peerFreshLimit = background ? AQI_GRID_LIMITS.SOFT_TTL_MS : AQI_GRID_LIMITS.HARD_TTL_MS;
             if (earlyPeerL2 && now() < earlyPeerL2.cachedAt + peerFreshLimit && (earlyPeerL2.source === "cnemc" || (!background && isPrimaryQualitySource(earlyPeerL2.source)))) {
-                gridL1 = earlyPeerL2;
+                setGridL1(earlyPeerL2);
                 return earlyPeerL2;
             }
 
-            // Tier 2（香港/直连高速主力）：WAQI 官方国控站 + 27 城和风 CN-MEE 官方同化（~1s 完成，零超时）
+            // Tier 2（香港/直连高速主力）：WAQI 官方国控站 + 18 城和风 CN-MEE 官方同化（~1s 完成，零超时）
             const hasWaqi = typeof waqiToken === "string" && waqiToken.trim().length > 0;
             const [waqiStations, qwResult] = await Promise.all([
                 hasWaqi ? fetchWaqiChinaStations({ waqiToken, now }) : Promise.resolve([]),
@@ -1618,8 +1487,9 @@ export async function getGlobalChinaAqiGrid({
             const qwStations = qwResult.anchors;
             const userPins = qwResult.userPins;
 
-            if (gridL1 && gridL1.source === "cnemc" && now() < gridL1.cachedAt + AQI_GRID_LIMITS.SOFT_TTL_MS) {
-                return gridL1;
+            const curL1AfterWaqi = getGridL1();
+            if (curL1AfterWaqi && curL1AfterWaqi.source === "cnemc" && now() < curL1AfterWaqi.cachedAt + AQI_GRID_LIMITS.SOFT_TTL_MS) {
+                return curL1AfterWaqi;
             }
 
             if (waqiStations.length >= 40) {
@@ -1638,7 +1508,7 @@ export async function getGlobalChinaAqiGrid({
                 // Tier 3（兜底）：Open-Meteo CAMS + 和风平滑比例同化
                 const peerL2 = await readGlobalGridFromL2(cache, now());
                 if (peerL2) {
-                    gridL1 = peerL2;
+                    setGridL1(peerL2);
                     return peerL2;
                 }
                 const activeCells = getActiveChinaGridCells();
@@ -1662,15 +1532,15 @@ export async function getGlobalChinaAqiGrid({
         if (source !== "cnemc" && background && !cnemcBlocked) {
             const peerL2 = await readGlobalGridFromL2(cache, now());
             if (peerL2 && peerL2.source === "cnemc" && now() < peerL2.cachedAt + AQI_GRID_LIMITS.HARD_TTL_MS) {
-                gridL1 = peerL2;
+                setGridL1(peerL2);
                 return peerL2;
             }
         }
         const entry = { values, cachedAt: now(), source, stationCount };
-        gridL1 = entry;
+        setGridL1(entry);
         await writeGlobalGridToL2(cache, entry, background ? undefined : waitUntil);
 
-        // 前台 CNEMC 仅因 2.8s 快返上限未完成且节点尚未熔断时，抢占 90s 单飞行锁后最多派发 1 次后台 10s 探测（成功升格 CNEMC，失败写 2h 熔断）
+        // 前台 CNEMC 仅因 2.2s 快返上限未完成且节点尚未熔断时，抢占 90s 单飞行锁后最多派发 1 次后台 6s 探测（成功升格 CNEMC，失败写 2h 熔断）
         if (!background && !cnemcBlocked && source !== "cnemc" && (!cnemcBreakerUntil || now() >= cnemcBreakerUntil) && typeof waitUntil === "function") {
             const gotSlot = await claimCnemcBgProbeSlot(cache, now(), waitUntil);
             if (gotSlot) {
@@ -1694,6 +1564,7 @@ export async function getGlobalChinaAqiGrid({
 
     // 1. L1 命中：常规 30m 软窗口内零 L2 读取（消除每张瓦片重复解码 482KB 网格的 CPU 爆炸）；
     // 仅在未熔断 CNEMC 且距上次复查满 30s，或进入软→硬 SWR 窗口后满 30s 时，才轻量检查同行是否已刷新 L2。
+    const gridL1 = getGridL1();
     if (gridL1) {
         const isPrimary = isPrimaryQualitySource(gridL1.source);
         const l1Hard = isPrimary ? AQI_GRID_LIMITS.HARD_TTL_MS : AQI_GRID_LIMITS.DEGRADED_HARD_TTL_MS;
@@ -1702,13 +1573,13 @@ export async function getGlobalChinaAqiGrid({
         const cnemcLocallyBlocked = Boolean(cnemcBreakerUntil && nowMs < cnemcBreakerUntil);
         const shouldCheckL2 =
             cache &&
-            nowMs - lastL2UpgradeCheckAt >= AQI_GRID_LIMITS.L2_UPGRADE_CHECK_INTERVAL_MS &&
+            nowMs - getLastL2UpgradeCheckAt() >= AQI_GRID_LIMITS.L2_UPGRADE_CHECK_INTERVAL_MS &&
             (inSwrWindow || (gridL1.source !== "cnemc" && !cnemcLocallyBlocked));
         if (shouldCheckL2) {
-            lastL2UpgradeCheckAt = nowMs;
+            setLastL2UpgradeCheckAt(nowMs);
             const peerL2 = await readGlobalGridFromL2(cache, nowMs);
             if (peerL2 && (peerL2.source === "cnemc" || peerL2.cachedAt > gridL1.cachedAt)) {
-                gridL1 = peerL2;
+                setGridL1(peerL2);
                 return peerL2;
             }
         }
@@ -1722,15 +1593,17 @@ export async function getGlobalChinaAqiGrid({
     }
 
     // 2. L2 Edge Cache 命中
-    const l2 = await readGlobalGridFromL2(cache, nowMs);
-    if (l2) {
-        gridL1 = l2;
-        const l2Soft = isPrimaryQualitySource(l2.source) ? AQI_GRID_LIMITS.SOFT_TTL_MS : AQI_GRID_LIMITS.DEGRADED_SOFT_TTL_MS;
-        if (nowMs >= l2.cachedAt + l2Soft && typeof waitUntil === "function") {
-            const gotSlot = await claimCnemcBgProbeSlot(cache, nowMs, waitUntil);
-            if (gotSlot) waitUntil(runBuild({ background: true }).catch(() => {}));
+    if (!skipInitialL2Read) {
+        const l2 = await readGlobalGridFromL2(cache, nowMs);
+        if (l2) {
+            setGridL1(l2);
+            const l2Soft = isPrimaryQualitySource(l2.source) ? AQI_GRID_LIMITS.SOFT_TTL_MS : AQI_GRID_LIMITS.DEGRADED_SOFT_TTL_MS;
+            if (nowMs >= l2.cachedAt + l2Soft && typeof waitUntil === "function") {
+                const gotSlot = await claimCnemcBgProbeSlot(cache, nowMs, waitUntil);
+                if (gotSlot) waitUntil(runBuild({ background: true }).catch(() => {}));
+            }
+            return l2;
         }
-        return l2;
     }
 
     // 3. 实时构建全局 0.1° 超清地形网格

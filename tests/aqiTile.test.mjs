@@ -989,3 +989,88 @@ test("wrangler.jsonc preserves head_sampling_rate = 1 across observability, logs
     assert.equal(config.observability?.logs?.head_sampling_rate, 1);
     assert.equal(config.observability?.traces?.head_sampling_rate, 1);
 });
+
+test("V8 cold-isolate 304/HIT-L2 skips DEM & 482KB grid body decoding and short-circuits PNG body reads", async () => {
+    const handlerSource = await readFile(new URL("../src/function/aqiTileHandler.mjs", import.meta.url), "utf8");
+    const pngSource = await readFile(new URL("../src/function/aqiTilePng.mjs", import.meta.url), "utf8");
+    assert.equal(/^\s*import\s+.*aqiTileGrid\.mjs/m.test(handlerSource), false, "aqiTileHandler must lazy-import aqiTileGrid.mjs");
+    assert.equal(/^\s*import\s+.*aqiTileGrid\.mjs/m.test(pngSource), false, "aqiTilePng must import lightweight aqiTileGridStore.mjs");
+    assert.equal(/chinaElevationDem\.mjs/.test(handlerSource), false, "aqiTileHandler must never reference chinaElevationDem.mjs");
+
+    clearAqiGridCaches();
+    clearAqiTileL1Cache();
+    const cache = createMockCache();
+    const nowMs = Date.parse("2026-12-25T07:30:00+08:00");
+    const now = () => nowMs;
+    const mockStations = buildMockWaqiStations(300);
+    const origFetch = globalThis.fetch;
+    let fetchCount = 0;
+    globalThis.fetch = async url => {
+        fetchCount++;
+        const href = String(url);
+        if (href.startsWith("https://air.cnemc.cn:18007/")) throw new Error("timeout");
+        if (href.startsWith("https://api.waqi.info/")) return new Response(JSON.stringify({ status: "ok", data: mockStations }), { status: 200 });
+        return new Response(JSON.stringify({ indexes: [{ code: "cn-mee", aqi: 60 }] }), { status: 200 });
+    };
+    try {
+        const env = { WAQI_TOKEN: "waqi-tok", QWEATHER_TOKEN: "qw-tok", QWEATHER_HOST: "devapi.qweather.com" };
+        const reqUrl = "https://w.example/api/v1/mapOverlay/airQuality?x=828&y=429&z=10&scale=2&country=CN&colorFormat=agr";
+        const miss = await handleAirQualityTileRequest(createMockHonoContext(reqUrl, { env }), { cache, now });
+        assert.equal(miss.status, 200);
+        const etag = miss.headers.get("ETag");
+        assert.ok(etag);
+        const fetchBeforeCold = fetchCount;
+
+        // Simulate a brand-new cold isolate with empty L1 caches, tracking body reads on cached Responses
+        clearAqiGridCaches();
+        clearAqiTileL1Cache();
+        let gridBodyReads = 0;
+        let tileBodyReads = 0;
+        const origMatch = cache.match.bind(cache);
+        cache.match = async req => {
+            const u = typeof req === "string" ? req : req.url;
+            const res = await origMatch(req);
+            if (!res) return undefined;
+            const origAb = res.arrayBuffer.bind(res);
+            res.arrayBuffer = async () => {
+                if (u.includes("/aqi-grid/v7/")) gridBodyReads++;
+                else if (u.includes("/aqi-tile/v7/")) tileBodyReads++;
+                return origAb();
+            };
+            return res;
+        };
+
+        // 1. Cold-isolate 304 must read 0 bytes of grid body AND 0 bytes of PNG body!
+        const hit304 = await handleAirQualityTileRequest(
+            createMockHonoContext(reqUrl, { env, headers: { "if-none-match": etag } }),
+            { cache, now },
+        );
+        assert.equal(hit304.status, 304);
+        assert.equal(hit304.headers.get("X-AQI-Tile-Cache"), "HIT-L2-304");
+        assert.equal(gridBodyReads, 0, "cold 304 must NOT read 482KB grid body from L2");
+        assert.equal(tileBodyReads, 0, "cold 304 must NOT read PNG body from L2");
+
+        // 2. Cold-isolate 200 HIT-L2 must still read 0 bytes of grid body!
+        const hit200 = await handleAirQualityTileRequest(
+            createMockHonoContext(reqUrl, { env }),
+            { cache, now },
+        );
+        assert.equal(hit200.status, 200);
+        assert.equal(hit200.headers.get("X-AQI-Tile-Cache"), "HIT-L2");
+        assert.equal(gridBodyReads, 0, "cold HIT-L2 must NOT read 482KB grid body from L2");
+        assert.equal(tileBodyReads, 1, "cold HIT-L2 reads PNG body exactly once");
+
+        // 3. Cold-isolate tile MISS on warm L2 grid loads zero-copy Uint16Array once with 0 upstream fetches!
+        const neighborUrl = "https://w.example/api/v1/mapOverlay/airQuality?x=828&y=430&z=10&scale=2&country=CN&colorFormat=agr";
+        const neighborMiss = await handleAirQualityTileRequest(
+            createMockHonoContext(neighborUrl, { env }),
+            { cache, now },
+        );
+        assert.equal(neighborMiss.status, 200);
+        assert.equal(neighborMiss.headers.get("X-AQI-Tile-Cache"), "MISS");
+        assert.equal(gridBodyReads, 1, "cold tile MISS reads L2 grid binary once into L1");
+        assert.equal(fetchCount, fetchBeforeCold, "cold tile MISS with warm L2 grid must make 0 upstream fetches");
+    } finally {
+        globalThis.fetch = origFetch;
+    }
+});
