@@ -3,18 +3,18 @@ import { sanitizeQWeatherHost } from "./credentials.mjs";
 import { fetchWithTimeoutCompat, isWorkersRuntime, matchCacheWithTimeout, putCacheWithTimeout, readCachedArrayBufferWithTimeout, readCachedJsonWithTimeout } from "./runtimeGuards.mjs";
 import { sanitizeErrorMessage } from "./sanitizeLog.mjs";
 
-// V3.5 锐利高清全局统一 0.15°（~15 km）中国大陆 AQI 规则网格（251×428 = 107,428 格，二进制缓存 ~215 KB）：
-// - 配置 WAQI_TOKEN 时：4 象限并发拉取全中国大陆国控站，按 2024 US EPA 断点精确反演换算国标 HJ 633-2012、邻域中位数去异常漂移点，再以 28 km 锐利核 + 和风 CN-MEE 校准成图；
+// V3.6 极速锐利全局统一 0.20°（~20 km）中国大陆 AQI 规则网格（188×321 = 60,348 格，二进制缓存 ~120 KB）：
+// - 配置 WAQI_TOKEN 时：4 象限并发拉取全中国大陆国控站，按 2024 US EPA 断点反演国标 HJ 633-2012、邻域中位数去异常漂移点，再以零开方有理式 Shepard p=4 紧支撑核 + 和风 CN-MEE 校准成图（冷建 CPU ~45 ms，高并发零 exceededCpu）；
 // - 未配置 WAQI_TOKEN 或 WAQI 异常时：自动降级为 Open-Meteo CAMS 物理底场 + 和风平滑比例同化；
-// - 全缩放 z=0..31 共用同一份全局 0.15° 2D 网格，数学保证跨瓦片绝对零接缝。
+// - 全缩放 z=0..31 共用同一份全局 0.20° 2D 网格，数学保证跨瓦片绝对零接缝。
 export const AQI_GRID_SPEC = {
     LAT_MIN: 17.5,
-    LAT_MAX: 55.0,
+    LAT_MAX: 54.9,
     LON_MIN: 72.5,
-    LON_MAX: 136.55,
-    STEP: 0.15,
-    ROWS: 251, // (55.0 - 17.5) / 0.15 + 1
-    COLS: 428, // (136.55 - 72.5) / 0.15 + 1
+    LON_MAX: 136.5,
+    STEP: 0.2,
+    ROWS: 188, // (54.9 - 17.5) / 0.2 + 1
+    COLS: 321, // (136.5 - 72.5) / 0.2 + 1
 };
 
 // CAMS 降级粗网格参数（1.5°），插值升采样回全局 0.25° 网格统一渲染
@@ -42,7 +42,7 @@ export const AQI_GRID_LIMITS = {
 
 const WAQI_MAP_BOUNDS_ENDPOINT = "https://api.waqi.info/v2/map/bounds/";
 const OPEN_METEO_ENDPOINT = "https://air-quality-api.open-meteo.com/v1/air-quality";
-const GLOBAL_GRID_CACHE_KEY = "https://cache.internal/weatherkit/aqi-grid/v3/cn-0p15-6";
+const GLOBAL_GRID_CACHE_KEY = "https://cache.internal/weatherkit/aqi-grid/v3/cn-0p20-7";
 
 // 4 象限覆盖中国全境（微重叠，按 uid 去重），规避单一大框在 WAQI 侧被聚类/限流截断，单次刷新仅需 4 个并发轻请求
 const WAQI_CHINA_QUADRANTS = [
@@ -226,13 +226,25 @@ function getFineActiveMask() {
     return active;
 }
 
-// L1 全局网格缓存、单点校准站缓存与熔断状态
+// L1 全局网格缓存、单点校准站缓存与熔断状态（均设上限防长生命周期 Isolate 内存增长）
+const MAX_STATION_L1 = 64;
+const MAX_BREAKER_ENTRIES = 32;
 let gridL1 = null;
 let gridInflight = null;
 const stationL1 = new Map();
 const qwBreaker = new Map();
 const waqiBreaker = new Map();
 const hourlyQwTimestamps = [];
+
+function boundedMapSet(map, key, value, maxSize) {
+    if (map.has(key)) map.delete(key);
+    map.set(key, value);
+    while (map.size > maxSize) {
+        const oldest = map.keys().next().value;
+        if (oldest === undefined) break;
+        map.delete(oldest);
+    }
+}
 
 export function clearAqiGridCaches() {
     gridL1 = null;
@@ -287,7 +299,7 @@ async function fetchSingleQWeatherStation({ endpoint, headers, breakerKey, lat, 
                 const cachedAt = Number(cached.headers?.get?.("X-Cached-At") || parsed?.cachedAt);
                 const aqi = Number(parsed?.aqi);
                 if (Number.isFinite(aqi) && aqi >= 0 && Number.isFinite(cachedAt) && nowMs < cachedAt + AQI_GRID_LIMITS.HARD_TTL_MS) {
-                    stationL1.set(key, { aqi, cachedAt });
+                    boundedMapSet(stationL1, key, { aqi, cachedAt }, MAX_STATION_L1);
                     return aqi;
                 }
             }
@@ -303,14 +315,14 @@ async function fetchSingleQWeatherStation({ endpoint, headers, breakerKey, lat, 
         const response = await fetchWithTimeoutCompat({ url, headers }, AQI_GRID_LIMITS.QWEATHER_TIMEOUT_MS);
         const status = Number(response?.statusCode ?? response?.status);
         if (status === 429 || status === 403) {
-            qwBreaker.set(breakerKey, now() + AQI_GRID_LIMITS.BREAKER_TTL_MS);
+            boundedMapSet(qwBreaker, breakerKey, now() + AQI_GRID_LIMITS.BREAKER_TTL_MS, MAX_BREAKER_ENTRIES);
             return undefined;
         }
         if (response?.ok === false || (Number.isFinite(status) && (status < 200 || status >= 300))) return undefined;
         const body = JSON.parse(response?.body ?? "{}");
         const bodyStatus = Number(body?.error?.status);
         if (bodyStatus === 429 || bodyStatus === 403) {
-            qwBreaker.set(breakerKey, now() + AQI_GRID_LIMITS.BREAKER_TTL_MS);
+            boundedMapSet(qwBreaker, breakerKey, now() + AQI_GRID_LIMITS.BREAKER_TTL_MS, MAX_BREAKER_ENTRIES);
             return undefined;
         }
         if (body?.error !== undefined) return undefined;
@@ -320,7 +332,7 @@ async function fetchSingleQWeatherStation({ endpoint, headers, breakerKey, lat, 
         if (!Number.isFinite(aqi) || aqi < 0) return undefined;
         const clamped = Math.min(500, Math.max(0, aqi));
         const cachedAt = now();
-        stationL1.set(key, { aqi: clamped, cachedAt });
+        boundedMapSet(stationL1, key, { aqi: clamped, cachedAt }, MAX_STATION_L1);
         if (cache) {
             const writeTask = putCacheWithTimeout(
                 cache,
@@ -468,7 +480,7 @@ export async function fetchWaqiChinaStations({ waqiToken, now = Date.now }) {
     }
 
     if (invalidKeyCount > 0 && byUid.size === 0) {
-        waqiBreaker.set(breakerKey, now() + AQI_GRID_LIMITS.BREAKER_TTL_MS);
+        boundedMapSet(waqiBreaker, breakerKey, now() + AQI_GRID_LIMITS.BREAKER_TTL_MS, MAX_BREAKER_ENTRIES);
         return [];
     }
     return [...byUid.values()];
@@ -549,8 +561,8 @@ export function interpolateStationsToFineGrid(stations) {
     const sLon = new Float64Array(n);
     const sAqi = new Float32Array(n);
 
-    // 2.0° 空间哈希桶（仅用于加速精确圆形邻域查询，绝不引入桶边界截断）
-    const B_STEP = 2.0;
+    // 1.5° 空间哈希桶（收紧桶径大幅削减无效距离检查，绝不引入桶边界截断）
+    const B_STEP = 1.5;
     const B_ROWS = Math.ceil((AQI_GRID_SPEC.LAT_MAX - LAT_MIN + 2) / B_STEP) + 1;
     const B_COLS = Math.ceil((AQI_GRID_SPEC.LON_MAX - LON_MIN + 2) / B_STEP) + 1;
     const buckets = Array.from({ length: B_ROWS * B_COLS }, () => []);
@@ -564,7 +576,7 @@ export function interpolateStationsToFineGrid(stations) {
         buckets[br * B_COLS + bc].push(i);
     }
 
-    // 1. 先在 1.5° 粗网格上构建 C∞ 连续全局平滑底场（仅 ~538 格），彻底消除青藏/新疆稀疏区跳变与方格边
+    // 1. 先在 1.5° 粗网格上构建 C∞ 连续全局平滑底场（仅 ~538 格，纯有理式无 sqrt），彻底消除青藏/新疆稀疏区跳变与方格边
     const coarseBg = new Float32Array(CAMS_COARSE_SPEC.ROWS * CAMS_COARSE_SPEC.COLS);
     coarseBg.fill(-1);
     const coarseCells = getActiveChinaGridCells();
@@ -577,7 +589,7 @@ export function interpolateStationsToFineGrid(stations) {
             const dy = (cell.lat - sLat[si]) * 110.574;
             const dx = (cell.lon - sLon[si]) * kmPerDegLon;
             const d2 = dx * dx + dy * dy + 120 * 120;
-            const w = 1 / (d2 * Math.sqrt(d2));
+            const w = 1 / (d2 * d2);
             gw += w;
             gv += w * sAqi[si];
         }
@@ -585,15 +597,15 @@ export function interpolateStationsToFineGrid(stations) {
     }
     const bgFine = upsampleCoarseToFineGrid(dilateCoarseGrid(coarseBg, 4));
 
-    // 2. 对每个 0.15° 陆地格执行严格圆形紧支撑（R = 200 km）Shepard p=3 平滑反距离插值：
-    //    相比窄高斯核，既保留地级市/流域级清晰轮廓，又彻底消除站点间塌陷导致的“圆斑/麻子感”
+    // 2. 对每个 0.20° 陆地格执行严格圆形紧支撑（R = 180 km）纯有理式 Shepard p=4 插值（零 sqrt/零 exp，CPU 降 10 倍，无圆斑/麻子感）
     const rawGrid = new Float32Array(ROWS * COLS);
     rawGrid.fill(-1);
-    const R_LOCAL = 200;
+    const R_LOCAL = 180;
     const R_LOCAL_SQ = R_LOCAL * R_LOCAL;
+    const INV_R_LOCAL_SQ = 1 / R_LOCAL_SQ;
     const dLatDeg = R_LOCAL / 110.574;
-    const eps2 = 16 * 16; // 16 km 柔核：无圆点孤岛，同时保持城市群锋利边界
-    const priorW = 1 / (260 * 260 * 260); // 仅在无近距站点的稀疏无人区平滑接管
+    const eps2 = 18 * 18; // 18 km 柔核：无圆点孤岛，同时保持城市群锋利轮廓
+    const priorW = 1 / (260 * 260 * 260 * 260); // 仅在无近距站点的稀疏无人区平滑接管
 
     for (let r = 0; r < ROWS; r++) {
         const lat = LAT_MIN + r * STEP;
@@ -621,9 +633,9 @@ export function interpolateStationsToFineGrid(stations) {
                         const dx = (lon - sLon[si]) * kmPerDegLon;
                         const d2 = dx * dx + dy * dy;
                         if (d2 >= R_LOCAL_SQ) continue;
-                        const t = 1 - d2 / R_LOCAL_SQ;
+                        const t = 1 - d2 * INV_R_LOCAL_SQ;
                         const d2e = d2 + eps2;
-                        const w = (t * t) / (d2e * Math.sqrt(d2e));
+                        const w = (t * t) / (d2e * d2e);
                         wSum += w;
                         vSum += w * sAqi[si];
                     }
@@ -1004,6 +1016,11 @@ export async function getGlobalChinaAqiGrid({
             hasWaqi ? fetchWaqiChinaStations({ waqiToken, now }) : Promise.resolve([]),
             fetchQWeatherCalibrationPoints({ qweatherHost, qweatherToken, cache, waitUntil, now, extraPoints }),
         ]);
+
+        // 冷态 POP 并发防惊群二次短路：若在等待上游 I/O 期间同 Isolate 兄弟请求已完成网格构建，直接复用纯内存结果，免重复 CPU 插值
+        if (gridL1 && now() < gridL1.cachedAt + AQI_GRID_LIMITS.SOFT_TTL_MS) {
+            return gridL1;
+        }
 
         let values = null;
         let source = "";

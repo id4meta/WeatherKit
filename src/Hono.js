@@ -183,9 +183,8 @@ const app = new Hono()
                                 (Settings?.AirQuality?.Current?.Pollutants?.Provider === "QWeather" || Settings?.AirQuality?.Current?.Index?.Provider === "QWeather");
                             // 网格表仅昨日对比走和风时需要，提前并发预热消除冷态串行等待；
                             // 和风实时 AQI 在需要时同步预取并与 Apple 上游/彩云并发重叠。
-                            const comparisonProviderName = Settings?.AirQuality?.Comparison?.Yesterday?.IndexProvider;
                             const pollutantsProviderName = Settings?.AirQuality?.Comparison?.Yesterday?.PollutantsProvider;
-                            const needLocationsGrid = ds.has("airQuality") && (comparisonProviderName === "QWeather" || (comparisonProviderName === "Calculate" && (!pollutantsProviderName || pollutantsProviderName === "QWeather")));
+                            const needLocationsGrid = ds.has("airQuality") && (comparisonProvider === "QWeather" || (comparisonProvider === "Calculate" && (!pollutantsProviderName || pollutantsProviderName === "QWeather")));
                             if (needQWeatherAQ || needLocationsGrid) {
                                 const qweatherWarm = import("./class/QWeather.mjs")
                                     .then(({ default: QWeather }) => {
