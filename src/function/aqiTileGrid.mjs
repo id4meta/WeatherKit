@@ -42,7 +42,7 @@ export const AQI_GRID_LIMITS = {
 
 const WAQI_MAP_BOUNDS_ENDPOINT = "https://api.waqi.info/v2/map/bounds/";
 const OPEN_METEO_ENDPOINT = "https://air-quality-api.open-meteo.com/v1/air-quality";
-const GLOBAL_GRID_CACHE_KEY = "https://cache.internal/weatherkit/aqi-grid/v3/cn-0p15-5";
+const GLOBAL_GRID_CACHE_KEY = "https://cache.internal/weatherkit/aqi-grid/v3/cn-0p15-6";
 
 // 4 象限覆盖中国全境（微重叠，按 uid 去重），规避单一大框在 WAQI 侧被聚类/限流截断，单次刷新仅需 4 个并发轻请求
 const WAQI_CHINA_QUADRANTS = [
@@ -585,15 +585,15 @@ export function interpolateStationsToFineGrid(stations) {
     }
     const bgFine = upsampleCoarseToFineGrid(dilateCoarseGrid(coarseBg, 4));
 
-    // 2. 对每个 0.15° 陆地格执行严格圆形紧支撑（R = 160 km）锐利高斯-IDW（σ = 28 km，无二次模糊）
+    // 2. 对每个 0.15° 陆地格执行严格圆形紧支撑（R = 200 km）Shepard p=3 平滑反距离插值：
+    //    相比窄高斯核，既保留地级市/流域级清晰轮廓，又彻底消除站点间塌陷导致的“圆斑/麻子感”
     const rawGrid = new Float32Array(ROWS * COLS);
     rawGrid.fill(-1);
-    const R_LOCAL = 160;
+    const R_LOCAL = 200;
     const R_LOCAL_SQ = R_LOCAL * R_LOCAL;
     const dLatDeg = R_LOCAL / 110.574;
-    const eps2 = 6 * 6; // 6 km 锐利核：清晰呈现地级市/区县级梯度
-    const twoR2 = 2 * 28 * 28;
-    const priorW = 1 / (220 * 220); // 仅在无近距站点的稀疏无人区平滑接管
+    const eps2 = 16 * 16; // 16 km 柔核：无圆点孤岛，同时保持城市群锋利边界
+    const priorW = 1 / (260 * 260 * 260); // 仅在无近距站点的稀疏无人区平滑接管
 
     for (let r = 0; r < ROWS; r++) {
         const lat = LAT_MIN + r * STEP;
@@ -622,7 +622,8 @@ export function interpolateStationsToFineGrid(stations) {
                         const d2 = dx * dx + dy * dy;
                         if (d2 >= R_LOCAL_SQ) continue;
                         const t = 1 - d2 / R_LOCAL_SQ;
-                        const w = (t * t * Math.exp(-d2 / twoR2)) / (d2 + eps2);
+                        const d2e = d2 + eps2;
+                        const w = (t * t) / (d2e * Math.sqrt(d2e));
                         wSum += w;
                         vSum += w * sAqi[si];
                     }
@@ -632,7 +633,26 @@ export function interpolateStationsToFineGrid(stations) {
         }
     }
 
-    return dilateMissingFineCells(rawGrid, 3);
+    // 极轻度 5 点十字微抗锯齿（中心权重 6，四邻各 1，约 10 km 丝滑过渡）：保住城市群锐度同时消除颗粒圆斑
+    const refined = new Float32Array(rawGrid.length);
+    refined.fill(-1);
+    for (let r = 0; r < ROWS; r++) {
+        const rowOff = r * COLS;
+        for (let c = 0; c < COLS; c++) {
+            const idx = rowOff + c;
+            const center = rawGrid[idx];
+            if (center < 0) continue;
+            let sum = center * 6;
+            let wSum = 6;
+            if (r > 0 && rawGrid[idx - COLS] >= 0) { sum += rawGrid[idx - COLS]; wSum += 1; }
+            if (r + 1 < ROWS && rawGrid[idx + COLS] >= 0) { sum += rawGrid[idx + COLS]; wSum += 1; }
+            if (c > 0 && rawGrid[idx - 1] >= 0) { sum += rawGrid[idx - 1]; wSum += 1; }
+            if (c + 1 < COLS && rawGrid[idx + 1] >= 0) { sum += rawGrid[idx + 1]; wSum += 1; }
+            refined[idx] = sum / wSum;
+        }
+    }
+
+    return dilateMissingFineCells(refined, 3);
 }
 
 function dilateMissingFineCells(grid, passes = 3) {
