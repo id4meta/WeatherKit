@@ -220,8 +220,10 @@ export default function setENV(name, platforms, database, argumentOverride = und
         return buildMemoizedReturn(cachedDefaultEnv);
     }
     const prevArgument = globalThis.$argument;
-    const shouldSwapArgument = argumentOverride !== undefined && argumentOverride !== prevArgument;
-    if (shouldSwapArgument) globalThis.$argument = argumentOverride;
+    const targetArgument = argumentOverride !== undefined ? argumentOverride : prevArgument;
+    const normalizedArgument = targetArgument == null ? {} : targetArgument;
+    const shouldSwapArgument = normalizedArgument !== prevArgument;
+    if (shouldSwapArgument) globalThis.$argument = normalizedArgument;
     let env;
     try {
         // 传入深拷贝，避免 getStorage 合并覆盖时改写模块级共享 database 默认值跨请求污染。

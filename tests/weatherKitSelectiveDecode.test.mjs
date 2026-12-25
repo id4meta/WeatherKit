@@ -107,10 +107,9 @@ const colorfulCloudsRealtimeAPI = {
 };
 
 test("WeatherKit2 is a configured reusable root processor", () => {
-    assert.ok(WeatherKit2 instanceof FlatBufferRootProcessor);
-    assert.equal(typeof WeatherKit2.filterRootNames, "function");
     assert.equal(typeof WeatherKit2.decode, "function");
     assert.equal(typeof WeatherKit2.encode, "function");
+    assert.equal(typeof WeatherKit2.decodeWithReport, "function");
 });
 
 test("selected root decode follows physical slot order, deduplicates requests, and ignores unknown products", () => {

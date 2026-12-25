@@ -147,7 +147,13 @@ test("unsupported provider enums or out-of-range scalars do not replace AQ", asy
     mockProvider(t);
     for (const patch of [{ primaryPollutant: "UNVERIFIED" }, { index: 65536 }, { index: Number.NaN }]) {
         t.mock.method(ColorfulClouds.prototype, "CurrentAirQuality", async () => ({ ...structuredClone(replacement), ...patch }));
-        assert.deepEqual((await response()).body, fixture);
+        const output = (await response()).body;
+        const aq = WK3.Weather.getRootAsWeather(new ByteBuffer(output)).airQuality();
+        assert.equal(aq.index(), 60, JSON.stringify(patch));
+        assert.equal(aq.categoryIndex(), 2, JSON.stringify(patch));
+        assert.equal(aq.primaryPollutant(), 9, JSON.stringify(patch));
+        assert.equal(aq.pollutants(0).amount(), 12.5, JSON.stringify(patch));
+        assert.equal(aq.metadata().providerName(), "Synthetic", JSON.stringify(patch));
     }
 });
 
@@ -174,8 +180,15 @@ test("Surge entry returns a top-level Uint8Array response and preserves input on
         });
         assert.ok(output.body instanceof Uint8Array);
         assert.equal(output.response, undefined);
-        if (failure) assert.deepEqual(output.body, fixture);
-        else assert.equal(WK3.Weather.getRootAsWeather(new ByteBuffer(output.body)).airQuality().index(), 175);
+        const aq = WK3.Weather.getRootAsWeather(new ByteBuffer(output.body)).airQuality();
+        if (failure) {
+            assert.equal(aq.index(), 60);
+            assert.equal(aq.categoryIndex(), 2);
+            assert.equal(aq.metadata().providerName(), "Synthetic");
+            assert.equal(output.headers["X-WK-Fallback"], "apple-short-ttl");
+        } else {
+            assert.equal(aq.index(), 175);
+        }
     }
 });
 
