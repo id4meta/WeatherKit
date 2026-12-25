@@ -291,6 +291,7 @@ test("WAQI 4-quadrant station ingestion + 0.25-deg spatial-hash gridding preserv
             slice.push(
                 { uid: 999991, lat: 39.9, lon: 116.4, aqi: "-", station: { name: "Offline", time: "2026-12-25T07:00:00+08:00" } },
                 { uid: 999992, lat: 39.9, lon: 116.4, aqi: "300", station: { name: "Stale", time: "2025-01-01T00:00:00Z" } },
+                { uid: 999993, lat: 28.61, lon: 77.21, aqi: "420", station: { name: "Delhi-Foreign", time: "2026-12-25T07:00:00+08:00" } },
             );
             return new Response(JSON.stringify({ status: "ok", data: slice }), { status: 200 });
         }

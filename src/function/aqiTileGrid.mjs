@@ -42,7 +42,7 @@ export const AQI_GRID_LIMITS = {
 
 const WAQI_MAP_BOUNDS_ENDPOINT = "https://api.waqi.info/v2/map/bounds/";
 const OPEN_METEO_ENDPOINT = "https://air-quality-api.open-meteo.com/v1/air-quality";
-const GLOBAL_GRID_CACHE_KEY = "https://cache.internal/weatherkit/aqi-grid/v3/cn-0p25-3";
+const GLOBAL_GRID_CACHE_KEY = "https://cache.internal/weatherkit/aqi-grid/v3/cn-0p25-4";
 
 // 4 象限覆盖中国全境（微重叠，按 uid 去重），规避单一大框在 WAQI 侧被聚类/限流截断，单次刷新仅需 4 个并发轻请求
 const WAQI_CHINA_QUADRANTS = [
@@ -440,6 +440,8 @@ export async function fetchWaqiChinaStations({ waqiToken, now = Date.now }) {
                         continue;
                     }
                     if (lat < 16.5 || lat > 56.0 || lon < 71.5 || lon > 137.5) continue;
+                    // 仅保留中国大陆境内监测站，避免印度/巴基斯坦/尼泊尔跨喜马拉雅山脉高污染站污染青藏高原底场
+                    if (!isInHighResMainlandChina(lat, lon)) continue;
                     const rawTime = st.station?.time ?? st.time;
                     if (!sampleTime && typeof rawTime === "string") sampleTime = rawTime.slice(0, 32);
                     const stTime = rawTime ? Date.parse(rawTime) : Number.NaN;
@@ -513,7 +515,8 @@ export function interpolateStationsToFineGrid(stations) {
         for (let si = 0; si < n; si++) {
             const dy = (cell.lat - sLat[si]) * 110.574;
             const dx = (cell.lon - sLon[si]) * kmPerDegLon;
-            const w = 1 / (dx * dx + dy * dy + 120 * 120);
+            const d2 = dx * dx + dy * dy + 120 * 120;
+            const w = 1 / (d2 * Math.sqrt(d2));
             gw += w;
             gv += w * sAqi[si];
         }

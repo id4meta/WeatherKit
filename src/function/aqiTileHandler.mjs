@@ -49,7 +49,7 @@ function tileL1Set(key, entry) {
 }
 
 function tileCacheKey(z, x, y, size) {
-    return `https://cache.internal/weatherkit/aqi-tile/v3c/${z}/${x}/${y}?size=${size}&country=CN&colorFormat=agr`;
+    return `https://cache.internal/weatherkit/aqi-tile/v3d/${z}/${x}/${y}?size=${size}&country=CN&colorFormat=agr`;
 }
 
 function buildEtag(z, x, y, png) {
