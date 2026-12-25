@@ -62,7 +62,7 @@ function tileL1Set(key, entry) {
 }
 
 function tileCacheKey(z, x, y, size) {
-    return `https://cache.internal/weatherkit/aqi-tile/v5b/${z}/${x}/${y}?size=${size}&country=CN&colorFormat=agr`;
+    return `https://cache.internal/weatherkit/aqi-tile/v6/${z}/${x}/${y}?size=${size}&country=CN&colorFormat=agr`;
 }
 
 function collectNearbyPins(pins, z, x, y) {
@@ -87,7 +87,7 @@ function collectNearbyPins(pins, z, x, y) {
 }
 
 function buildEtag(z, x, y, png) {
-    return `"wk-aqi4-${z}-${x}-${y}-${crc32(png).toString(16)}"`;
+    return `"wk-aqi6-${z}-${x}-${y}-${crc32(png).toString(16)}"`;
 }
 
 function hasAuthorizationHeader(reqHeaders) {

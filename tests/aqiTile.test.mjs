@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { beforeEach, test } from "node:test";
 import { inflateSync } from "node:zlib";
+import { getChinaElevationDem, sampleChinaElevationMeters } from "../src/function/chinaElevationDem.mjs";
 import { getChinaMainlandHighResPolygons, isInHighResMainlandChina } from "../src/function/chinaMainlandHighRes.mjs";
 import { isInMainlandChina, isInMainlandChinaLand } from "../src/function/mainlandChinaFence.mjs";
 import {
@@ -356,7 +357,7 @@ test("WAQI 10-region station ingestion + 0.125-deg multi-scale Gaussian gridding
         assert.equal(qwCalls, QWEATHER_CALIBRATION_STATIONS.length);
         const shaodongPin = sampleGlobalAqiBicubic(grid1.values, 27.26, 111.73);
         assert.ok(Math.abs(shaodongPin - 84) < 12, `user pin snapshot must pull map close to card AQI 84, got ${shaodongPin.toFixed(1)}`);
-        const binPut = cache.putCalls.find(c => c.url.includes("/aqi-grid/v5/"));
+        const binPut = cache.putCalls.find(c => c.url.includes("/aqi-grid/v6/"));
         assert.equal(binPut.byteLength, AQI_GRID_SPEC.ROWS * AQI_GRID_SPEC.COLS * 2);
 
         // 4. Clear L1 -> binary L2 hit makes 0 upstream calls
@@ -551,7 +552,7 @@ test("handleAirQualityTileRequest handles V3 WAQI render, L1/L2/304/HEAD, passth
         assert.equal(Number(missRes.headers.get("X-AQI-Station-Count")), mockStations.length);
         assert.ok(missRes.headers.get("Cache-Control")?.includes("max-age=180"));
         const etag = missRes.headers.get("ETag");
-        assert.ok(etag?.startsWith('"wk-aqi4-13-6745-3103-'));
+        assert.ok(etag?.startsWith('"wk-aqi6-13-6745-3103-'));
         const pngBytes = new Uint8Array(await missRes.arrayBuffer());
         assert.equal(decodeGrayscale16Png(pngBytes).ihdr.width, 512);
         const callsAfterFirst = upstreamCalls;
@@ -667,7 +668,7 @@ test("decodeGrayscale16Png and border tile compositing preserve Apple HK/TW/JP/K
         assert.equal(unauthRes.status, 200);
         assert.equal(unauthRes.headers.get("X-AQI-Border-Composite"), "mainland-only");
         assert.equal(appleFetchCount, 0);
-        assert.equal(cache.putCalls.some(c => c.url.includes("/aqi-tile/v5b/")), false);
+        assert.equal(cache.putCalls.some(c => c.url.includes("/aqi-tile/v6/")), false);
 
         // Authenticated client -> composites Apple tile & caches
         const authRes = await handleAirQualityTileRequest(
@@ -677,7 +678,7 @@ test("decodeGrayscale16Png and border tile compositing preserve Apple HK/TW/JP/K
         assert.equal(authRes.status, 200);
         assert.equal(authRes.headers.get("X-AQI-Border-Composite"), "apple");
         assert.equal(appleFetchCount, 1);
-        assert.equal(cache.putCalls.some(c => c.url.includes("/aqi-tile/v5b/")), true);
+        assert.equal(cache.putCalls.some(c => c.url.includes("/aqi-tile/v6/")), true);
     } finally {
         globalThis.fetch = origFetch;
     }
@@ -804,6 +805,38 @@ test("sparse Xinjiang outlier suppression + official QWeather gap-filling aligns
     } finally {
         globalThis.fetch = origFetch;
     }
+});
+
+test("V6 China DEM terrain barrier separates basins from mountain ridges and removes Bayer dithering noise", async () => {
+    const dem = getChinaElevationDem();
+    assert.equal(dem.elev.length, AQI_GRID_SPEC.ROWS * AQI_GRID_SPEC.COLS);
+    assert.ok(sampleChinaElevationMeters(29.65, 91.13) > 3500, "Lhasa plateau elevation must exceed 3500m");
+    assert.ok(sampleChinaElevationMeters(39.9, 116.4) < 200, "Beijing plain elevation must stay below 200m");
+    assert.ok(sampleChinaElevationMeters(30.67, 102.0) > 2000, "Western Sichuan mountains must exceed 2000m");
+
+    // Uniform 75.5 AQI grid must render smooth identical bytes with ZERO 4x4 Bayer checkerboard oscillation
+    const flatGrid = new Float32Array(AQI_GRID_SPEC.ROWS * AQI_GRID_SPEC.COLS).fill(75.5);
+    const rendered = await renderAqiTilePng({ z: 6, x: 52, y: 25, size: 256, gridValues: flatGrid });
+    const decoded = await decodeRuntimeGrayscale16Png(rendered.png, 256);
+    assert.ok(decoded, "decoded PNG must be valid");
+    const uniqueVals = new Set();
+    for (let i = 0; i < decoded.length; i += 2) {
+        if (decoded[i] === 255) uniqueVals.add(decoded[i + 1]);
+    }
+    assert.equal(uniqueVals.size, 1, `flat AQI interior must have 0 dithering variance, got ${[...uniqueVals]}`);
+
+    // Basin station (Chengdu 500m, AQI 145) must stay locked while nearby unmonitored Qionglai mountain rim (30.8, 102.9, ~3300m) drops cleaner
+    const stations = [
+        { lat: 30.67, lon: 104.07, aqi: 145 },
+        { lat: 30.55, lon: 104.12, aqi: 142 },
+        { lat: 30.72, lon: 103.98, aqi: 148 },
+        { lat: 29.65, lon: 91.13, aqi: 22 },
+    ];
+    const grid = interpolateStationsToFineGrid(stations, { official: true });
+    const chengduAqi = sampleGlobalAqiBicubic(grid, 30.67, 104.07);
+    const ridgeAqi = sampleGlobalAqiBicubic(grid, 30.8, 102.9);
+    assert.ok(Math.abs(chengduAqi - 145) < 5, `Chengdu basin must lock near 145, got ${chengduAqi.toFixed(1)}`);
+    assert.ok(ridgeAqi < chengduAqi - 25, `Qionglai mountain rim (${ridgeAqi.toFixed(1)}) must be significantly cleaner than basin (${chengduAqi.toFixed(1)})`);
 });
 
 test("wrangler.jsonc preserves head_sampling_rate = 1 across observability, logs, and traces", async () => {

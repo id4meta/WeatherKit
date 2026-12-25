@@ -9,14 +9,6 @@ for (let n = 0; n < 256; n++) {
     CRC_TABLE[n] = c >>> 0;
 }
 
-// 4x4 有序 Bayer 抖动矩阵（范围 [-0.46875, +0.46875]），因为 512/256 均为 4 的整数倍，天然跨瓦片无缝并消除 8-bit 色带圈纹
-const BAYER_4X4 = new Float32Array([
-    0, 8, 2, 10,
-    12, 4, 14, 6,
-    3, 11, 1, 9,
-    15, 7, 13, 5,
-]).map(v => (v + 0.5) / 16 - 0.5);
-
 export function crc32(bytes) {
     let c = 0xffffffff;
     for (let i = 0; i < bytes.length; i++) c = CRC_TABLE[(c ^ bytes[i]) & 0xff] ^ (c >>> 8);
@@ -496,7 +488,6 @@ export async function renderAqiTilePng({ z, x, y, size = 512, gridValues, landMa
         const wy0 = 1 - wy;
         const r0 = gy0 * valGridSize;
         const r1 = (gy0 + 1) * valGridSize;
-        const bayerRow = (py & 3) << 2;
         const maskRowOff = py * size;
         const appleRowOff = maskRowOff << 1;
 
@@ -544,8 +535,8 @@ export async function renderAqiTilePng({ z, x, y, size = 512, gridValues, landMa
             if (vFloat < minByte) minByte = vFloat;
             if (vFloat > maxByte) maxByte = vFloat;
 
-            const dithered = vFloat + BAYER_4X4[bayerRow | (px & 3)];
-            const vByte = dithered >= 254.5 ? 255 : dithered <= 0 ? 0 : (dithered + 0.5) | 0;
+            // 对齐 Apple 原厂无抖动 16-bit 灰度 agr 编码（实测原厂 JP_z8 无 Bayer 棋盘抖动，由 iOS Metal 硬件线性滤波平滑渲染，消除放大后的磨砂颗粒感）
+            const vByte = vFloat >= 254.5 ? 255 : vFloat <= 0 ? 0 : (vFloat + 0.5) | 0;
             const p = rowOff + 1 + (px << 1);
             raw[p] = outA;
             raw[p + 1] = vByte;
