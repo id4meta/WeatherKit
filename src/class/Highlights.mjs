@@ -162,31 +162,49 @@ function buildItemsVector(arena, items) {
 
 // ---- 解析（注入判定与测试反向验证共用） ----
 const dv = bytes => new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+const inBounds = (bytes, pos, width) => Number.isInteger(pos) && pos >= 0 && pos + width <= bytes.byteLength;
 export function tableSlotFieldPos(bytes, tablePos, slot) {
+    if (!inBounds(bytes, tablePos, 4)) return 0;
     const view = dv(bytes);
     const vtablePos = tablePos - view.getInt32(tablePos, true);
+    if (!inBounds(bytes, vtablePos, 2)) return 0;
     const vtableBytes = view.getUint16(vtablePos, true);
     if (4 + slot * 2 + 2 > vtableBytes) return 0;
+    if (!inBounds(bytes, vtablePos + 4 + slot * 2, 2)) return 0;
     const fieldOffset = view.getUint16(vtablePos + 4 + slot * 2, true);
-    return fieldOffset === 0 ? 0 : tablePos + fieldOffset;
+    if (fieldOffset === 0) return 0;
+    const fieldPos = tablePos + fieldOffset;
+    return inBounds(bytes, fieldPos, 4) ? fieldPos : 0;
 }
 export function indirect(bytes, fieldPos) {
-    return fieldPos + dv(bytes).getUint32(fieldPos, true);
+    if (!inBounds(bytes, fieldPos, 4)) return -1;
+    const target = fieldPos + dv(bytes).getUint32(fieldPos, true);
+    return inBounds(bytes, target, 4) ? target : -1;
 }
 export function rootTablePos(bytes) {
-    return dv(bytes).getUint32(0, true);
+    if (!inBounds(bytes, 0, 4)) return -1;
+    const root = dv(bytes).getUint32(0, true);
+    return inBounds(bytes, root, 4) ? root : -1;
 }
 // 返回 {state: "absent"|"empty"|"nonempty", itemsFieldPos}
 export function inspectHighlightsSlot(bytes) {
-    const root = rootTablePos(bytes);
-    const slot15Field = tableSlotFieldPos(bytes, root, 15);
-    if (!slot15Field) return { state: "absent" };
-    const highlights = indirect(bytes, slot15Field);
-    const itemsField = tableSlotFieldPos(bytes, highlights, 2);
-    if (!itemsField) return { state: "absent" };
-    const vectorPos = indirect(bytes, itemsField);
-    const length = dv(bytes).getUint32(vectorPos, true);
-    return { state: length === 0 ? "empty" : "nonempty", itemsFieldPos: itemsField, length };
+    try {
+        if (!bytes || typeof bytes.byteLength !== "number") return { state: "absent" };
+        const root = rootTablePos(bytes);
+        if (root < 0) return { state: "absent" };
+        const slot15Field = tableSlotFieldPos(bytes, root, 15);
+        if (!slot15Field) return { state: "absent" };
+        const highlights = indirect(bytes, slot15Field);
+        if (highlights < 0) return { state: "absent" };
+        const itemsField = tableSlotFieldPos(bytes, highlights, 2);
+        if (!itemsField) return { state: "absent" };
+        const vectorPos = indirect(bytes, itemsField);
+        if (vectorPos < 0 || !inBounds(bytes, vectorPos, 4)) return { state: "absent" };
+        const length = dv(bytes).getUint32(vectorPos, true);
+        return { state: length === 0 ? "empty" : "nonempty", itemsFieldPos: itemsField, length };
+    } catch {
+        return { state: "absent" };
+    }
 }
 
 // 注入：仅原厂 slot15 存在且 items 为空、且 items 非空时改写；其余原样返回同一引用。

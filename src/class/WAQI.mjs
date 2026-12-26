@@ -1,6 +1,7 @@
 import { Console, fetch } from "@nsnanocat/util";
 import AirQuality from "../class/AirQuality.mjs";
 import providerNameToLogo from "../function/providerNameToLogo.mjs";
+import { sanitizeErrorMessage } from "../function/sanitizeLog.mjs";
 
 export default class WAQI {
     constructor(parameters, token) {
@@ -121,7 +122,7 @@ export default class WAQI {
                     break;
             }
         } catch (error) {
-            Console.error(`Nearest: ${error}`);
+            Console.error(`Nearest: ${sanitizeErrorMessage(error)}`);
         } finally {
             //Console.debug(`airQuality: ${JSON.stringify(airQuality, null, 2)}`);
             Console.info("✅ Nearest");
@@ -160,7 +161,7 @@ export default class WAQI {
                     break;
             }
         } catch (error) {
-            Console.error(`Token: ${error}`);
+            Console.error(`Token: ${sanitizeErrorMessage(error)}`);
         } finally {
             //Console.debug("token: ***");
             Console.info("✅ Token");
@@ -220,7 +221,7 @@ export default class WAQI {
                     break;
             }
         } catch (error) {
-            Console.error(`AQI: ${error}`);
+            Console.error(`AQI: ${sanitizeErrorMessage(error)}`);
         } finally {
             //Console.debug(`airQuality: ${JSON.stringify(airQuality, null, 2)}`);
             Console.info("✅ AQI");
@@ -266,7 +267,7 @@ export default class WAQI {
                     throw JSON.stringify({ status: body?.status, reason: body?.data });
             }
         } catch (error) {
-            Console.error(`AQI2: ${error}`);
+            Console.error(`AQI2: ${sanitizeErrorMessage(error)}`);
         } finally {
             //Console.debug(`airQuality: ${JSON.stringify(airQuality, null, 2)}`);
             Console.info("✅ AQI2");

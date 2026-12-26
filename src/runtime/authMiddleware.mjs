@@ -83,6 +83,8 @@ export async function appendAlertSignature(detailsUrl, secret) {
     }
 }
 
+const isWorkersRuntime = () => globalThis.navigator?.userAgent === "Cloudflare-Workers";
+
 const headerValue = (headers, name) => {
     if (!headers) return "";
     if (typeof headers.get === "function") return headers.get(name) || "";
@@ -127,9 +129,10 @@ export async function checkAccess({ url, method = "GET", headers, env }) {
         });
     }
 
-    // 可选预共享密钥鉴权：未配置 PROXY_AUTH_SECRET 时保持向后兼容；
+    // 预共享密钥鉴权：Workers 生产运行时未配置 PROXY_AUTH_SECRET 时 Fail-Closed；
     // 配置后要求 X-Proxy-Auth 头匹配，预警详情页另接受短时效签名查询参数。
     const expectedSecret = typeof env?.PROXY_AUTH_SECRET === "string" ? env.PROXY_AUTH_SECRET.trim() : "";
+    if (!expectedSecret && isWorkersRuntime()) return new Response("Forbidden", { status: 403 });
     if (expectedSecret) {
         const providedSecret = headerValue(headers, "x-proxy-auth");
         if (providedSecret && (await timingSafeEqualString(providedSecret, expectedSecret))) return null;

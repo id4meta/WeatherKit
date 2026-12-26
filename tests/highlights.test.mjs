@@ -127,9 +127,11 @@ test("跨天文案标注明天", () => {
     assert.match(items[0].summary, /明天02:00/);
 });
 
-test("畸形字节抛错供调用方回退原厂", () => {
+test("畸形字节安全返回 absent 且注入原样返回", () => {
     const items = aggregateHighlights([hour(1, 1, 80)], { nowSec: NOW });
-    assert.throws(() => injectHighlights(new Uint8Array([1, 2, 3]), items));
+    const malformed = new Uint8Array([1, 2, 3]);
+    assert.equal(inspectHighlightsSlot(malformed).state, "absent");
+    assert.equal(injectHighlights(malformed, items), malformed);
 });
 
 function allDetailsF32(bytes) {
