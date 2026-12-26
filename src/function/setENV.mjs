@@ -120,7 +120,8 @@ const argumentOverrideKeys = argument => {
 // 持久化覆盖检查（第 83 轮微调）：仅查 Settings 键。记忆化每次返回全新 Caches: {}，
 // 真正影响 Settings/Configs 的只有 BoxJS 的 Settings 键与 $argument；Surge 写过
 // Caches/Configs 不应永久禁用记忆化。Worker 无持久存储时为空，记忆化照常启用。
-const hasPersistentOverride = (name, platforms) => (Array.isArray(platforms) ? platforms : [platforms]).some(platform => Storage.getItem(`@${name}.${platform}.Settings`));
+const hasPersistentOverride = (name, platforms) =>
+    (Array.isArray(platforms) ? platforms : [platforms]).some(platform => Storage.getItem(`@${name}.${platform}.Settings`) || globalThis.$persistentStore?.read?.(`@${name}.${platform}.Settings`));
 
 // 记忆化返回：手写递归深拷贝 Settings/Configs（Map/Set/数组/普通对象/循环引用，
 // 与 structuredClone 对纯数据等价且显著更快），避免嵌套对象跨请求共享可变引用；

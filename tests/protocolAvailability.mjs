@@ -7,12 +7,8 @@ import { Console } from "@nsnanocat/util";
 import { WK2, WK3 } from "@nsringo/weatherkit";
 
 function flatBufferRootIsReal() {
-    try {
-        new FlatBufferRootProcessor({ name: "protocol-availability-probe", codecs: {}, rootClass: null }).encode({});
-        return true;
-    } catch (error) {
-        return !/stub: .* not implemented/.test(String(error?.message || error));
-    }
+    // 不构造实例（真实包会对无效配置打错误日志）；stub 的 encode 源码含未实现标记。
+    return !/not implemented/.test(String(FlatBufferRootProcessor.prototype?.encode || ""));
 }
 
 function consoleDebugIsReal() {
