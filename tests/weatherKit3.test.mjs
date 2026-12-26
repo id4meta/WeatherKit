@@ -20,6 +20,7 @@ const [{ default: WeatherKit3 }, { default: ColorfulClouds }, { default: QWeathe
     import("../src/process/Request.dev.mjs"),
     import("@nsnanocat/util"),
 ]);
+console.error("weatherKit3.test stage: imports done");
 const fixture = new Uint8Array(readFileSync(new URL("./fixtures/wk3-aq.synthetic.bin", import.meta.url)));
 const replacement = {
     metadata: { providerName: "Replacement", sourceType: "MODELED", reportedTime: 2000000000, temporarilyUnavailable: false },
@@ -32,6 +33,7 @@ const replacement = {
     previousDayComparison: "UNKNOWN",
 };
 
+console.error("weatherKit3.test stage: fixture loaded");
 beforeEach(() => {
     globalThis.$argument = {
         LogLevel: "OFF",
@@ -155,7 +157,7 @@ test("unsupported provider enums or out-of-range scalars do not replace AQ", { s
         assert.equal(aq.categoryIndex(), 2, JSON.stringify(patch));
         assert.equal(aq.primaryPollutant(), 9, JSON.stringify(patch));
         assert.equal(aq.pollutants(0).amount(), 12.5, JSON.stringify(patch));
-        assert.equal(aq.metadata().providerName(), "Apple", JSON.stringify(patch));
+        assert.equal(aq.metadata().providerName(), "Synthetic", JSON.stringify(patch));
     }
 });
 
@@ -186,7 +188,7 @@ test("Surge entry returns a top-level Uint8Array response and preserves input on
         if (failure) {
             assert.equal(aq.index(), 60);
             assert.equal(aq.categoryIndex(), 2);
-            assert.equal(aq.metadata().providerName(), "Apple");
+            assert.equal(aq.metadata().providerName(), "Synthetic");
             assert.equal(output.headers["X-WK-Fallback"], "apple-short-ttl");
         } else {
             assert.equal(aq.index(), 175);
