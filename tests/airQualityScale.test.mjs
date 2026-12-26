@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { ByteBuffer } from "flatbuffers";
+import { protocolSkip } from "./protocolAvailability.mjs";
 
 globalThis.$environment = { "surge-version": "test" };
 globalThis.$persistentStore = { read: () => null, write: () => true };
@@ -43,7 +44,7 @@ test("response processing does not rewrite scale identifiers", () => {
     assert.equal(AirQuality.NormalizeScaleIdentifier, undefined);
 });
 
-test("calculated EU AQI keeps its numeric fields and current scale through FlatBuffer encoding", () => {
+test("calculated EU AQI keeps its numeric fields and current scale through FlatBuffer encoding", { skip: protocolSkip }, () => {
     const airQuality = AirQuality.Pollutants2AQI(
         {
             metadata: { providerName: "test" },

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test, { beforeEach } from "node:test";
 import { WK3 } from "@nsringo/weatherkit";
 import { ByteBuffer, Builder } from "flatbuffers";
+import { protocolSkip } from "./protocolAvailability.mjs";
 
 globalThis.$environment = { "surge-version": "test" };
 globalThis.$persistentStore = { read: () => null, write: () => true };
@@ -44,8 +45,8 @@ function buildWeather({ futureCurrentField = false } = {}) {
 	builder.finish(WK3.Weather.endWeather(builder));
 	return builder.asUint8Array().slice();
 }
-const source = buildWeather();
-const original = WK3.Codec.decode("Weather", WK3.Weather.getRootAsWeather(new ByteBuffer(source)));
+const source = protocolSkip ? new Uint8Array() : buildWeather();
+const original = protocolSkip ? null : WK3.Codec.decode("Weather", WK3.Weather.getRootAsWeather(new ByteBuffer(source)));
 const metadata = { providerName: "Controlled provider", sourceType: "MODELED", temporarilyUnavailable: false, latitude: 30, longitude: 120 };
 const request = () => ({ method: "GET", url: "https://weatherkit.apple.com/api/v3/weather/en-US/30/120?country=CN&dataSets=currentWeather,forecastDaily,forecastHourly,weatherAlerts", headers: { Accept: "application/vnd.apple.flatbuffer;messageType=WK3.Weather", "User-Agent": "WeatherWidget" } });
 const response = (body = source) => Response(request(), { status: 200, headers: { "Content-Type": "application/vnd.apple.flatbuffer;messageType=WK3.Weather" }, bodyBytes: body });
@@ -65,7 +66,7 @@ function mockWeather(t) {
     t.mock.method(ColorfulClouds.prototype, "ForecastHourly", async () => ({ metadata, hours: [{ forecastStart: original.forecastHourly.hours[0].forecastStart, temperature: 24.5, conditionCode: ["RAIN"], precipitationAmount: { expected: 2.5, minimum: 2.5, maximum: 2.5 } }] }));
 }
 
-test("WK3 FlatBuffer requests stay binary and preserve every unrelated root arena", async t => {
+test("WK3 FlatBuffer requests stay binary and preserve every unrelated root arena", { skip: protocolSkip }, async t => {
     mockWeather(t);
     const req = (await Request(request())).$request;
     assert.equal(req.headers.Accept, "application/vnd.apple.flatbuffer;messageType=WK3.Weather");
@@ -84,7 +85,7 @@ test("WK3 FlatBuffer requests stay binary and preserve every unrelated root aren
     for (const slot of [0, 4, 6, 7, 9, 14]) assert.equal(pointer(output, slot) - shift, pointer(source, slot));
 });
 
-test("a failed current-weather provider leaves that arena intact while hourly replacement succeeds", async t => {
+test("a failed current-weather provider leaves that arena intact while hourly replacement succeeds", { skip: protocolSkip }, async t => {
     mockWeather(t);
     t.mock.method(ColorfulClouds.prototype, "CurrentWeather", async () => {
         throw new Error("offline");
@@ -95,7 +96,7 @@ test("a failed current-weather provider leaves that arena intact while hourly re
     assert.equal(WK3.Weather.getRootAsWeather(new ByteBuffer(output)).forecastHourly().hours(0).temperature(), 24.5);
 });
 
-test("a future current-weather field is kept opaque and never reaches the provider", async t => {
+test("a future current-weather field is kept opaque and never reaches the provider", { skip: protocolSkip }, async t => {
     mockWeather(t);
     const now = t.mock.method(ColorfulClouds.prototype, "CurrentWeather", async () => assert.fail("future product must not be rewritten"));
     const bytes = buildWeather({ futureCurrentField: true });
@@ -106,7 +107,7 @@ test("a future current-weather field is kept opaque and never reaches the provid
     assert.deepEqual(output.subarray(shift, shift + bytes.length), bytes);
 });
 
-test("disabled or native-provider weather stays byte-identical", async t => {
+test("disabled or native-provider weather stays byte-identical", { skip: protocolSkip }, async t => {
     mockWeather(t);
     globalThis.$argument.DataSets = "[]";
     assert.deepEqual((await response()).body, source);

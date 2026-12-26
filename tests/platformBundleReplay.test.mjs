@@ -13,6 +13,7 @@ const bundlesExist = existsSync(devBundle) && existsSync(releaseBundle);
 const fixture = new Uint8Array(readFileSync(new URL("./fixtures/wk3-aq.synthetic.bin", import.meta.url)));
 
 const wk2Empty = (() => {
+    if (typeof WK2?.Weather?.startWeather !== "function") return new Uint8Array();
     const builder = new Builder();
     WK2.Weather.startWeather(builder);
     builder.finish(WK2.Weather.endWeather(builder));

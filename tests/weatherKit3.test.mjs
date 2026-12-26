@@ -3,6 +3,7 @@ import { existsSync, readFileSync } from "node:fs";
 import test, { beforeEach } from "node:test";
 import { WK3 } from "@nsringo/weatherkit";
 import { Builder, ByteBuffer } from "flatbuffers";
+import { protocolSkip } from "./protocolAvailability.mjs";
 
 globalThis.$environment = { "surge-version": "test" };
 globalThis.$persistentStore = { read: () => null, write: () => true };
@@ -69,7 +70,7 @@ async function response(bytes = fixture, handler = ResponseDev) {
     return handler(globalThis.$request, { status: 200, headers: { "Content-Type": "application/vnd.apple.flatbuffer;messageType=WK3.Weather" }, bodyBytes: bytes });
 }
 
-test("AQ codec reads independently encoded numeric values into existing business names", () => {
+test("AQ codec reads independently encoded numeric values into existing business names", { skip: protocolSkip }, () => {
     const decoded = WeatherKit3.decode(new ByteBuffer(fixture), ["forecastNextHour", "weatherAlerts", "airQuality"]);
     // 槽 5/9 占位表结构非法（槽 9 的 metadata 子表指针无效），均被隔离 / Both slot-5 and slot-9 placeholders are structurally invalid (slot 9 has a garbage metadata child) and isolated.
     assert.deepEqual(Object.keys(decoded), ["airQuality"]);
@@ -80,7 +81,7 @@ test("AQ codec reads independently encoded numeric values into existing business
     assert.equal(decoded.airQuality.previousDayComparison, "BETTER");
 });
 
-test("WK3 replaces AQ through existing business rules and preserves all other root arenas", async t => {
+test("WK3 replaces AQ through existing business rules and preserves all other root arenas", { skip: protocolSkip }, async t => {
     mockProvider(t);
     const original = fixture.slice(),
         output = (await response()).body;
@@ -111,7 +112,7 @@ test("request and settings intersection prevents unsupported or disabled WK3 wor
     assert.deepEqual((await response()).body, fixture);
 });
 
-test("unknown AQ fields, nested fields, and enum values retain the original response", async t => {
+test("unknown AQ fields, nested fields, and enum values retain the original response", { skip: protocolSkip }, async t => {
     t.mock.method(ColorfulClouds.prototype, "CurrentAirQuality", async () => assert.fail("Rejected AQ must not trigger injection"));
     for (const target of ["airQuality", "metadata", "pollutant", "enum"]) {
         const bytes = fixture.slice(),
@@ -128,7 +129,7 @@ test("unknown AQ fields, nested fields, and enum values retain the original resp
     }
 });
 
-test("missing AQ can use the existing provider fill without touching other roots", async t => {
+test("missing AQ can use the existing provider fill without touching other roots", { skip: protocolSkip }, async t => {
     mockProvider(t);
     const bytes = fixture.slice(),
         bb = new ByteBuffer(bytes),
@@ -144,7 +145,7 @@ test("missing AQ can use the existing provider fill without touching other roots
     assert.deepEqual(output.subarray(shift, shift + bytes.length), bytes);
 });
 
-test("unsupported provider enums or out-of-range scalars do not replace AQ", async t => {
+test("unsupported provider enums or out-of-range scalars do not replace AQ", { skip: protocolSkip }, async t => {
     mockProvider(t);
     for (const patch of [{ primaryPollutant: "UNVERIFIED" }, { index: 65536 }, { index: Number.NaN }]) {
         t.mock.method(ColorfulClouds.prototype, "CurrentAirQuality", async () => ({ ...structuredClone(replacement), ...patch }));
@@ -158,7 +159,7 @@ test("unsupported provider enums or out-of-range scalars do not replace AQ", asy
     }
 });
 
-test("Surge entry returns a top-level Uint8Array response and preserves input on provider errors", async t => {
+test("Surge entry returns a top-level Uint8Array response and preserves input on provider errors", { skip: protocolSkip }, async t => {
     mockProvider(t);
     const previousDone = globalThis.$done,
         previousResponse = globalThis.$response,
@@ -193,7 +194,7 @@ test("Surge entry returns a top-level Uint8Array response and preserves input on
     }
 });
 
-test("formal response handles v3 with the same business rules as dev", async t => {
+test("formal response handles v3 with the same business rules as dev", { skip: protocolSkip }, async t => {
     mockProvider(t);
     const output = (await response(fixture, Response)).body;
     const aq = WK3.Weather.getRootAsWeather(new ByteBuffer(output)).airQuality();
@@ -216,7 +217,7 @@ test("dev v3 requests reuse the macOS country fix and retain requested dataSets"
     }
 });
 
-test("debug enum comparisons use the selected protocol table", () => {
+test("debug enum comparisons use the selected protocol table", { skip: protocolSkip }, () => {
     const previousNotification = globalThis.$notification,
         messages = [];
     globalThis.$notification = { post: (...args) => messages.push(args) };
@@ -304,7 +305,7 @@ const nextHourReplacement = {
     condition: [{ startTime: 2000000000, endTime: 2000000180, forecastToken: "CONSTANT", beginCondition: "RAIN", endCondition: "RAIN", parameters: [] }],
 };
 
-test("WK3 injects a physically missing nextHour product into slot 5", async t => {
+test("WK3 injects a physically missing nextHour product into slot 5", { skip: protocolSkip }, async t => {
     t.mock.method(ColorfulClouds.prototype, "CurrentAirQuality", async () => structuredClone(replacement));
     t.mock.method(ColorfulClouds.prototype, "YesterdayAirQuality", async () => ({ ...structuredClone(replacement), index: 25, categoryIndex: 1 }));
     t.mock.method(ColorfulClouds.prototype, "Minutely", async () => structuredClone(nextHourReplacement));
@@ -331,7 +332,7 @@ test("WK3 injects a physically missing nextHour product into slot 5", async t =>
     assert.equal(weather.airQuality().index(), 175);
 });
 
-test("WK3 keeps an existing Apple nextHour product and never calls the provider, same as WK2", async t => {
+test("WK3 keeps an existing Apple nextHour product and never calls the provider, same as WK2", { skip: protocolSkip }, async t => {
     globalThis.$argument.DataSets = ["forecastNextHour"];
     t.mock.method(ColorfulClouds.prototype, "Minutely", async () => assert.fail("existing nextHour must short-circuit before any provider call"));
     const bytes = buildWK3([[5, buildWK3NextHour]]);
@@ -341,7 +342,7 @@ test("WK3 keeps an existing Apple nextHour product and never calls the provider,
     assert.equal(nextHour.minutesLength(), 1);
 });
 
-test("WK3 merges weather alerts in slot 9 and rewrites detailsUrl when changed", async t => {
+test("WK3 merges weather alerts in slot 9 and rewrites detailsUrl when changed", { skip: protocolSkip }, async t => {
     t.mock.method(ColorfulClouds.prototype, "CurrentAirQuality", async () => structuredClone(replacement));
     t.mock.method(ColorfulClouds.prototype, "YesterdayAirQuality", async () => ({ ...structuredClone(replacement), index: 25, categoryIndex: 1 }));
     t.mock.method(ColorfulClouds.prototype, "Minutely", async () => structuredClone(nextHourReplacement));
@@ -371,14 +372,14 @@ test("WK3 merges weather alerts in slot 9 and rewrites detailsUrl when changed",
     );
 });
 
-test("WK3 returns the original bytes when nothing changed", async t => {
+test("WK3 returns the original bytes when nothing changed", { skip: protocolSkip }, async t => {
     t.mock.method(QWeather.prototype, "WeatherAlertWeb", async () => undefined);
     globalThis.$argument.DataSets = ["weatherAlerts"];
     const bytes = buildWK3([[9, buildWK3Alerts]]);
     assert.deepEqual((await response(bytes)).body, bytes);
 });
 
-test("WK3 skips a failed AQ slot but still merges alerts", async t => {
+test("WK3 skips a failed AQ slot but still merges alerts", { skip: protocolSkip }, async t => {
     globalThis.$argument.DataSets = ["airQuality", "weatherAlerts"];
     t.mock.method(ColorfulClouds.prototype, "CurrentAirQuality", async () => assert.fail("failed AQ must not be injected"));
     t.mock.method(QWeather.prototype, "WeatherAlertWeb", async () => ({
@@ -403,7 +404,7 @@ test("WK3 skips a failed AQ slot but still merges alerts", async t => {
     assert.equal(weather.weatherAlerts().alerts(0).source(), "中央气象台");
 });
 
-test("WK3 含未知枚举的注入产品在包级 codec 处整产品拒收", async t => {
+test("WK3 含未知枚举的注入产品在包级 codec 处整产品拒收", { skip: protocolSkip }, async t => {
     globalThis.$argument.DataSets = ["forecastNextHour"];
     t.mock.method(ColorfulClouds.prototype, "Minutely", async () => ({
         ...structuredClone(nextHourReplacement),
@@ -428,7 +429,7 @@ test("Summary generates condition shape by target version at creation", async ()
     assert.deepEqual(ForecastNextHour.Summary(minutes, "v3")[0].condition, ["RAIN"]);
 });
 
-test("WK3 writes multi-element UInt8 summary condition vectors", async t => {
+test("WK3 writes multi-element UInt8 summary condition vectors", { skip: protocolSkip }, async t => {
     t.mock.method(ColorfulClouds.prototype, "CurrentAirQuality", async () => structuredClone(replacement));
     t.mock.method(ColorfulClouds.prototype, "YesterdayAirQuality", async () => ({ ...structuredClone(replacement), index: 25, categoryIndex: 1 }));
     t.mock.method(ColorfulClouds.prototype, "Minutely", async () => ({

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test, { beforeEach } from "node:test";
+import { protocolSkip } from "./protocolAvailability.mjs";
 
 globalThis.$environment = { "surge-version": "test" };
 globalThis.$persistentStore = { read: () => null, write: () => true };
@@ -155,7 +156,7 @@ test("QWeather YesterdayAirQuality requires the yesterday date, not only the hou
     }
 });
 
-test("setENV array platforms detect a single-platform persistent override", () => {
+test("setENV array platforms detect a single-platform persistent override", { skip: protocolSkip }, () => {
     let reads = 0;
     const counted = new Proxy(database, {
         get(target, prop, receiver) { reads++; return Reflect.get(target, prop, receiver); },

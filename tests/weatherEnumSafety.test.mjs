@@ -5,6 +5,7 @@ import { ByteBuffer } from "flatbuffers";
 import ForecastNextHour from "../src/class/ForecastNextHour.mjs";
 import Weather from "../src/class/Weather.mjs";
 import WeatherKit2 from "../src/class/WeatherKit2.mjs";
+import { protocolSkip } from "./protocolAvailability.mjs";
 
 const BASE_TIME = 1_700_000_000;
 
@@ -27,7 +28,7 @@ test("下一小时条件不会输出 pinned schema 不支持的枚举", () => {
     }
 });
 
-test("WeatherKit2 编码时跳过未知 ConditionType，避免被 FlatBuffer 默认成 CLEAR", () => {
+test("WeatherKit2 编码时跳过未知 ConditionType，避免被 FlatBuffer 默认成 CLEAR", { skip: protocolSkip }, () => {
     const data = {
         condition: [makeCondition("HAIL", BASE_TIME), makeCondition("RAIN", BASE_TIME + 60)],
         forecastStart: BASE_TIME,

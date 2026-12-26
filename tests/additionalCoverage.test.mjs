@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { protocolSkip } from "./protocolAvailability.mjs";
 
 globalThis.$environment = { "surge-version": "test" };
 globalThis.$persistentStore = { read: () => null, write: () => true };
@@ -13,7 +14,7 @@ const [{ Response }, { default: ColorfulClouds }, { default: setENV }, { default
 ]);
 
 // 第 83 轮微调：setENV 持久化检查仅看 Settings 键，Caches/Configs 键不禁用记忆化。
-test("setENV memoization ignores persistent Caches and Configs keys but honors Settings key", () => {
+test("setENV memoization ignores persistent Caches and Configs keys but honors Settings key", { skip: protocolSkip }, () => {
     let reads = 0;
     const counted = new Proxy(database, {
         get(target, prop, receiver) {

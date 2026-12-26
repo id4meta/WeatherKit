@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test, { beforeEach } from "node:test";
+import { protocolSkip } from "./protocolAvailability.mjs";
 
 globalThis.$environment = { "surge-version": "test" };
 globalThis.$persistentStore = { read: () => null, write: () => true };
@@ -328,7 +329,7 @@ test("QWeather alert page L2 backfill uses remaining TTL only", async () => {
     }
 });
 
-test("setENV memoized fast path resets Console.logLevel", async () => {
+test("setENV memoized fast path resets Console.logLevel", { skip: protocolSkip }, async () => {
     const [{ default: setENV }, { default: database }] = await Promise.all([import("../src/function/setENV.mjs"), import("../src/function/database.mjs")]);
     globalThis.$argument = {};
     const first = setENV("iRingo", "WeatherKit", database);

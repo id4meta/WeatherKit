@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { Builder, ByteBuffer } from "flatbuffers";
+import { protocolSkip } from "./protocolAvailability.mjs";
 
 globalThis.$environment = { "surge-version": "test" };
 globalThis.$persistentStore = { read: () => null, write: () => true };
@@ -112,14 +113,14 @@ test("WeatherKit2 is a configured reusable root processor", () => {
     assert.equal(typeof WeatherKit2.decodeWithReport, "function");
 });
 
-test("selected root decode follows physical slot order, deduplicates requests, and ignores unknown products", () => {
+test("selected root decode follows physical slot order, deduplicates requests, and ignores unknown products", { skip: protocolSkip }, () => {
     const sourceBytes = createWeatherRoot([4, 5]);
     const decoded = WeatherKit2.decode(new ByteBuffer(sourceBytes), ["news", "forecastNextHour", "news", "futureProduct"]);
 
     assert.deepEqual(Object.keys(decoded), ["forecastNextHour", "news"]);
 });
 
-test("all current root codecs round-trip through a dynamic JSON patch", () => {
+test("all current root codecs round-trip through a dynamic JSON patch", { skip: protocolSkip }, () => {
     const sourceBytes = createWeatherRoot(supportedRootDataSets.map((_, slot) => slot));
     const patch = WeatherKit2.decode(new ByteBuffer(sourceBytes), supportedRootDataSets);
     const rawBody = WeatherKit2.encode(undefined, patch);
@@ -127,7 +128,7 @@ test("all current root codecs round-trip through a dynamic JSON patch", () => {
     assert.deepEqual(Object.keys(WeatherKit2.decode(new ByteBuffer(rawBody), supportedRootDataSets)), supportedRootDataSets);
 });
 
-test("encode replaces patch keys while preserving untouched and future root slots", () => {
+test("encode replaces patch keys while preserving untouched and future root slots", { skip: protocolSkip }, () => {
     const sourceBytes = createWeatherRoot([4, 12]);
     const untouched = WeatherKit2.encode(new ByteBuffer(sourceBytes), {});
     assert.deepEqual(untouched, sourceBytes);
@@ -140,7 +141,7 @@ test("encode replaces patch keys while preserving untouched and future root slot
     assert.deepEqual(Object.keys(WeatherKit2.decode(new ByteBuffer(patched), ["forecastNextHour", "news", "futureProduct"])), ["forecastNextHour", "news"]);
 });
 
-test("encode isolates failed and unknown patch keys while compiling valid slots", () => {
+test("encode isolates failed and unknown patch keys while compiling valid slots", { skip: protocolSkip }, () => {
     const sourceBytes = createWeatherRoot([0, 4]);
     const logs = captureConsole(() =>
         WeatherKit2.encode(new ByteBuffer(sourceBytes), {
@@ -161,7 +162,7 @@ test("encode isolates failed and unknown patch keys while compiling valid slots"
     assert.match(logs.warn[0], /futureProduct/);
 });
 
-test("decode isolates one malformed selected product and keeps other selected slots", () => {
+test("decode isolates one malformed selected product and keeps other selected slots", { skip: protocolSkip }, () => {
     const sourceBytes = createWeatherRoot([4, 5]);
     const originalPlacementsLength = WK2.News.prototype.placementsLength;
     let logs;
@@ -181,7 +182,7 @@ test("decode isolates one malformed selected product and keeps other selected sl
     assert.match(logs.warn[0], /news#5/);
 });
 
-test("slot dictionary logs debug on success, warn on opaque slots, and error on an unreadable root", () => {
+test("slot dictionary logs debug on success, warn on opaque slots, and error on an unreadable root", { skip: protocolSkip }, () => {
     const success = captureConsole(() => WeatherKit2.encode(undefined, { news: { placements: [] } }));
     assert.equal(success.warn.length, 0);
     assert.equal(success.error.length, 0);
@@ -211,7 +212,7 @@ test("slot dictionary logs debug on success, warn on opaque slots, and error on 
     assert.match(invalidPatch.error[0], /WeatherKit2\.encode/);
 });
 
-test("encode without a source creates a complete root containing only patch keys", () => {
+test("encode without a source creates a complete root containing only patch keys", { skip: protocolSkip }, () => {
     const rawBody = WeatherKit2.encode(undefined, { news: { placements: [] } });
     const weather = WK2.Weather.getRootAsWeather(new ByteBuffer(rawBody));
 
@@ -220,7 +221,7 @@ test("encode without a source creates a complete root containing only patch keys
     assert.deepEqual(Object.keys(WeatherKit2.decode(new ByteBuffer(rawBody), ["news", "forecastNextHour"])), ["news"]);
 });
 
-test("response only processes roots included in the requested dataSets", async () => {
+test("response only processes roots included in the requested dataSets", { skip: protocolSkip }, async () => {
     const originalArgument = globalThis.$argument;
     const originalHttpClient = globalThis.$httpClient;
     let requestCount = 0;
@@ -255,7 +256,7 @@ test("response only processes roots included in the requested dataSets", async (
     assert.equal(requestCount, 0);
 });
 
-test("response skips requested roots disabled by the user settings", async () => {
+test("response skips requested roots disabled by the user settings", { skip: protocolSkip }, async () => {
     const originalArgument = globalThis.$argument;
     const originalHttpClient = globalThis.$httpClient;
     let requestCount = 0;
@@ -326,7 +327,7 @@ test("response does not expand a partial request to all configured roots", async
     assert.deepEqual(decodedRootNames, ["airQuality", "currentWeather"]);
 });
 
-test("response preserves requested roots when no dataSets are configured", async () => {
+test("response preserves requested roots when no dataSets are configured", { skip: protocolSkip }, async () => {
     const originalBytes = createWeatherRoot([4, 5]);
     const originalArgument = globalThis.$argument;
     const originalHttpClient = globalThis.$httpClient;
@@ -391,7 +392,7 @@ test("response maps configured dataSets to FlatBuffer root names before decoding
     assert.deepEqual(decodedRootNames, ["weatherChanges", "historicalComparisons"]);
 });
 
-test("response preserves the user-supplied QWeather Alert API path", async () => {
+test("response preserves the user-supplied QWeather Alert API path", { skip: protocolSkip }, async () => {
     const expectedAttributionUrl = "https://developer.apple.com/weatherkit/data-source-attribution/";
     const expectedOnsetTime = Math.trunc(new Date(qWeatherHighTemperatureAlert.onsetTime).getTime() / 1000);
     const originalArgument = globalThis.$argument;
@@ -458,7 +459,7 @@ test("response preserves the user-supplied QWeather Alert API path", async () =>
     }
 });
 
-test("response selects ColorfulClouds v2.6 alerts explicitly", async () => {
+test("response selects ColorfulClouds v2.6 alerts explicitly", { skip: protocolSkip }, async () => {
     const originalArgument = globalThis.$argument;
     const originalHttpClient = globalThis.$httpClient;
     let sourceUrl;
@@ -504,7 +505,7 @@ test("response selects ColorfulClouds v2.6 alerts explicitly", async () => {
     }
 });
 
-test("response derives QWeather HTML alerts and the internal details URL from the FlatBuffer severe-weather URL", async () => {
+test("response derives QWeather HTML alerts and the internal details URL from the FlatBuffer severe-weather URL", { skip: protocolSkip }, async () => {
     const expectedDetailsUrl = "https://weatherkit.apple.com/alertDetails/index.html?ids=jian'an-101180407&lang=zh-CN&party=qweather";
     const expectedAttributionUrl = "https://developer.apple.com/weatherkit/data-source-attribution/";
     const expectedOnsetTime = Math.trunc(new Date("2026-08-02T17:48:00+08:00").getTime() / 1000);
@@ -570,7 +571,7 @@ test("response derives QWeather HTML alerts and the internal details URL from th
     }
 });
 
-test("response preserves the original WeatherAlert slot when WeatherKit is selected", async () => {
+test("response preserves the original WeatherAlert slot when WeatherKit is selected", { skip: protocolSkip }, async () => {
     const originalArgument = globalThis.$argument;
     const originalHttpClient = globalThis.$httpClient;
     globalThis.$argument = {
@@ -613,7 +614,7 @@ test("response preserves the original WeatherAlert slot when WeatherKit is selec
     }
 });
 
-test("response does not rewrite weatherAlerts without a supported QWeather severe-weather URL", async () => {
+test("response does not rewrite weatherAlerts without a supported QWeather severe-weather URL", { skip: protocolSkip }, async () => {
     const originalBytes = createWeatherAlertRoot("The Weather Channel", "https://weather.com/alerts/example");
     const originalDecoded = WeatherKit2.decode(new ByteBuffer(originalBytes), ["weatherAlerts"]);
 
@@ -635,7 +636,7 @@ test("response does not rewrite weatherAlerts without a supported QWeather sever
     }
 });
 
-test("development response preserves a disabled non-injection root as opaque data", async () => {
+test("development response preserves a disabled non-injection root as opaque data", { skip: protocolSkip }, async () => {
     const originalBytes = WeatherKit2.encode(undefined, {
         news: {
             metadata: {

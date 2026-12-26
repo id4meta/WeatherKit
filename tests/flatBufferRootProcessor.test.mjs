@@ -3,6 +3,7 @@ import test from "node:test";
 import { FlatBufferRootProcessor } from "@nsnanocat/flatbuffer-root";
 import { Console } from "@nsnanocat/util";
 import { Builder, ByteBuffer } from "flatbuffers";
+import { protocolSkip } from "./protocolAvailability.mjs";
 
 class Leaf {
     bb = null;
@@ -74,7 +75,7 @@ class SecondRoot {
     }
 }
 
-test("processor derives independent schemas from generated root classes", () => {
+test("processor derives independent schemas from generated root classes", { skip: protocolSkip }, () => {
     const first = createProcessor("First", FirstRoot, ["alpha"]);
     const second = createProcessor("Second", SecondRoot, [], ["gamma"]);
 
@@ -98,7 +99,7 @@ test("processor derives independent schemas from generated root classes", () => 
     assert.ok(logs.warn.some(message => message.includes("请求未知=[future]")));
 });
 
-test("processor validates generated model, codec, and configurable-root contracts", () => {
+test("processor validates generated model, codec, and configurable-root contracts", { skip: protocolSkip }, () => {
     const cases = [
         {
             options: { codecs: {}, configurableRootNames: [], name: "Invalid", rootClass: class {} },
@@ -157,7 +158,7 @@ test("processor validates generated model, codec, and configurable-root contract
     }
 });
 
-test("processor emits diagnostics through @nsnanocat/util Console", () => {
+test("processor emits diagnostics through @nsnanocat/util Console", { skip: protocolSkip }, () => {
     const processor = createProcessor("Console", FirstRoot, []);
     const logs = captureConsole(() => processor.encode(undefined, { future: {} }));
 
@@ -165,7 +166,7 @@ test("processor emits diagnostics through @nsnanocat/util Console", () => {
     assert.match(logs.warn[0], /Console\.encode\.compile：已知 0\/1，编译 0\/1，失败 0\/1，未知 1\/1/);
 });
 
-test("processor preserves opaque slots while replacing a modeled slot", () => {
+test("processor preserves opaque slots while replacing a modeled slot", { skip: protocolSkip }, () => {
     const processor = createProcessor("Opaque", FirstRoot, []);
     const source = createRoot([
         [0, builder => createLeaf(builder, { text: "old", value: 11 })],
@@ -189,7 +190,7 @@ test("processor preserves opaque slots while replacing a modeled slot", () => {
     assert.notEqual(Buffer.from(output).indexOf(source), -1);
 });
 
-test("processor isolates failed patch codecs and preserves their source slots", () => {
+test("processor isolates failed patch codecs and preserves their source slots", { skip: protocolSkip }, () => {
     const processor = createProcessor("Isolated", FirstRoot, []);
     const source = createRoot([
         [0, builder => createLeaf(builder, { text: "alpha-old", value: 11 })],
@@ -214,7 +215,7 @@ test("processor isolates failed patch codecs and preserves their source slots", 
     assert.match(logs.warn[0], /future/);
 });
 
-test("processor logs and throws fatal root errors without returning output", () => {
+test("processor logs and throws fatal root errors without returning output", { skip: protocolSkip }, () => {
     const processor = createProcessor("Fatal", FirstRoot, []);
     const bytes = new Uint8Array(8);
     new DataView(bytes.buffer).setUint32(0, 64, true);

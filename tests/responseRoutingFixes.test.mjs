@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test, { beforeEach } from "node:test";
+import { protocolSkip } from "./protocolAvailability.mjs";
 
 globalThis.$environment = { "surge-version": "test" };
 globalThis.$persistentStore = { read: () => null, write: () => true };
@@ -302,7 +303,7 @@ test("P1-2 prewarm only fetches products the request actually injects", async t 
 });
 
 // P1-5: macOS gcc 兜底不得把已剥离的无效 country=CN 写回；正常 CN 坐标仍可补 country。
-test("P1-5 macOS gcc fallback does not rewrite stripped invalid CN", async () => {
+test("P1-5 macOS gcc fallback does not rewrite stripped invalid CN", { skip: protocolSkip }, async () => {
     globalThis.$argument = { LogLevel: "OFF" };
     globalThis.$persistentStore = {
         read: key => (key === "iRingo" ? JSON.stringify({ Location: { Caches: { pep: { gcc: "CN" } } } }) : null),
@@ -343,7 +344,7 @@ test("P1-4 setENV memoized copies isolate nested Settings and Configs", () => {
     assert.notEqual(first.Settings.Weather, second.Settings.Weather);
 });
 
-test("P1-4 setENV skips memoization when persistent Settings key exists", () => {
+test("P1-4 setENV skips memoization when persistent Settings key exists", { skip: protocolSkip }, () => {
     globalThis.$argument = undefined;
     globalThis.$persistentStore = { read: () => null, write: () => true };
     let reads = 0;

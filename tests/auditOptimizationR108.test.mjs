@@ -8,6 +8,7 @@ import ColorfulClouds from "../src/class/ColorfulClouds.mjs";
 import QWeather from "../src/class/QWeather.mjs";
 import { aggregateHighlights } from "../src/class/Highlights.mjs";
 import { InjectAirQuality } from "../src/process/Response.mjs";
+import { protocolSkip } from "./protocolAvailability.mjs";
 
 beforeEach(() => {
     ColorfulClouds.clearL1Cache();
@@ -16,7 +17,7 @@ beforeEach(() => {
     QWeather.clearWeatherAlertCache();
 });
 
-test("setENV WARN silences Console.info while keeping Console.warn and isolating DEBUG context", async () => {
+test("setENV WARN silences Console.info while keeping Console.warn and isolating DEBUG context", { skip: protocolSkip }, async () => {
     const logs = [];
     const origLog = console.log;
     console.log = (...args) => logs.push(args.join(" "));

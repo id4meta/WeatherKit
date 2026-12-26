@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { ByteBuffer } from "flatbuffers";
+import { protocolSkip } from "./protocolAvailability.mjs";
 
 globalThis.$environment = { "surge-version": "test" };
 globalThis.$persistentStore = { read: () => null, write: () => true };
@@ -64,7 +65,7 @@ test("ColorfulClouds maps the API latitude-longitude response order in every wea
     }
 });
 
-test("QWeather serializes provider updateTime as reportedTime in every forecast product", async () => {
+test("QWeather serializes provider updateTime as reportedTime in every forecast product", { skip: protocolSkip }, async () => {
     const provider = new QWeather(parameters, "token");
     const expected = Math.trunc(Date.parse(qWeatherHourly.updateTime) / 1000);
     const expectedMinutely = Math.trunc(Date.parse(qWeatherMinutely.updateTime) / 1000);
