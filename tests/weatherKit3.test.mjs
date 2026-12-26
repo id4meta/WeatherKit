@@ -9,6 +9,7 @@ globalThis.$environment = { "surge-version": "test" };
 globalThis.$persistentStore = { read: () => null, write: () => true };
 globalThis.$argument = { LogLevel: "OFF", Storage: "Argument" };
 
+process.on("unhandledRejection", error => console.error("weatherKit3.test unhandledRejection:", error));
 const [{ default: WeatherKit3 }, { default: ColorfulClouds }, { default: QWeather }, { default: MatchEnum }, { Response }, { Response: ResponseDev }, { Request }, { Request: RequestDev }, { Storage }] = await Promise.all([
     import("../src/class/WeatherKit3.mjs"),
     import("../src/class/ColorfulClouds.mjs"),
@@ -19,7 +20,10 @@ const [{ default: WeatherKit3 }, { default: ColorfulClouds }, { default: QWeathe
     import("../src/process/Request.mjs"),
     import("../src/process/Request.dev.mjs"),
     import("@nsnanocat/util"),
-]);
+]).catch(error => {
+    console.error("weatherKit3.test import failed:", error);
+    throw error;
+});
 const fixture = new Uint8Array(readFileSync(new URL("./fixtures/wk3-aq.synthetic.bin", import.meta.url)));
 const replacement = {
     metadata: { providerName: "Replacement", sourceType: "MODELED", reportedTime: 2000000000, temporarilyUnavailable: false },
