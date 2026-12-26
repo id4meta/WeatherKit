@@ -14,7 +14,7 @@ const [{ Response }, { default: ColorfulClouds }, { default: setENV }, { default
 ]);
 
 // 第 83 轮微调：setENV 持久化检查仅看 Settings 键，Caches/Configs 键不禁用记忆化。
-test("setENV memoization ignores persistent Caches and Configs keys but honors Settings key", { skip: protocolSkip }, () => {
+test("setENV memoization ignores persistent Caches and Configs keys but honors Settings key", () => {
     let reads = 0;
     const counted = new Proxy(database, {
         get(target, prop, receiver) {
@@ -48,7 +48,7 @@ test("setENV memoization ignores persistent Caches and Configs keys but honors S
 
     // Settings 键存在：绕过快速路径，重新解析。
     globalThis.$persistentStore = {
-        read: key => (key === "iRingo" ? JSON.stringify({ WeatherKit: { Settings: { LogLevel: "DEBUG" } } }) : null),
+        read: key => (key === "iRingo" ? JSON.stringify({ WeatherKit: { Settings: { LogLevel: "DEBUG" } } }) : key === "@iRingo.WeatherKit.Settings" ? JSON.stringify({ LogLevel: "DEBUG" }) : null),
         write: () => true,
     };
     setENV("iRingo", "WeatherKit", counted);

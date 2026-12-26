@@ -173,7 +173,8 @@ export async function Request($request) {
                                         case $request.headers?.["user-agent"]?.startsWith("WeatherKit_Weather_macOS_Version"):
                                             if (url.searchParams.has("country") || strippedInvalidCN) {
                                             } else {
-                                                const gccRaw = Storage.getItem("@iRingo.Location.Caches")?.pep?.gcc;
+                                                const locationCaches = Storage.getItem("@iRingo.Location.Caches");
+                                                const gccRaw = (typeof locationCaches === "string" ? JSON.parse(locationCaches || "{}") : locationCaches)?.pep?.gcc;
                                                 const gcc = typeof gccRaw === "string" ? gccRaw.trim().toUpperCase() : "";
                                                 // 海外/海洋坐标不得用 gcc 把 country=CN 写回。
                                                 if (gcc && !(gcc === "CN" && resolvedCountry !== "CN")) url.searchParams.set("country", gcc);

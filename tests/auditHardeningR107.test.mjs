@@ -156,7 +156,7 @@ test("QWeather YesterdayAirQuality requires the yesterday date, not only the hou
     }
 });
 
-test("setENV array platforms detect a single-platform persistent override", { skip: protocolSkip }, () => {
+test("setENV array platforms detect a single-platform persistent override", () => {
     let reads = 0;
     const counted = new Proxy(database, {
         get(target, prop, receiver) { reads++; return Reflect.get(target, prop, receiver); },
@@ -165,7 +165,7 @@ test("setENV array platforms detect a single-platform persistent override", { sk
     });
     globalThis.$argument = {};
     globalThis.$persistentStore = {
-        read: key => (key === "iRingo" ? JSON.stringify({ WeatherKit: { Settings: { LogLevel: "DEBUG" } } }) : null),
+        read: key => (key === "iRingo" ? JSON.stringify({ WeatherKit: { Settings: { LogLevel: "DEBUG" } } }) : key === "@iRingo.WeatherKit.Settings" ? JSON.stringify({ LogLevel: "DEBUG" }) : null),
         write: () => true,
     };
     setENV("iRingo", ["WeatherKit", "Default"], counted);

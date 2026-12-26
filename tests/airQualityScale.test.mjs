@@ -10,6 +10,23 @@ globalThis.$argument = { LogLevel: "OFF", Storage: "database" };
 const [{ default: AirQuality }, { default: QWeather }, { default: WAQI }, { default: WeatherKit2 }, { Console }] = await Promise.all([import("../src/class/AirQuality.mjs"), import("../src/class/QWeather.mjs"), import("../src/class/WAQI.mjs"), import("../src/class/WeatherKit2.mjs"), import("@nsnanocat/util")]);
 Console.logLevel = "OFF";
 
+// 双路 mock：本地 stub util 走 $httpClient，CI 真实 util/原生 fetch 走 globalThis.fetch，
+// 用同一 handler 适配两条路径，避免环境差异导致用例只在一边通过。
+const installFetchFromHttpClient = () => {
+    const httpClient = globalThis.$httpClient;
+    globalThis.fetch = async (input, init) => {
+        const request = { url: typeof input === "string" ? input : input.url, headers: init?.headers ?? input?.headers ?? {} };
+        return new Promise((resolve, reject) =>
+            httpClient.get(request, (error, response, body) =>
+                error ? reject(error) : resolve(new globalThis.Response(body, { status: response?.status ?? 200, headers: response?.headers ?? {} })),
+            ),
+        );
+    };
+    // 删除 $httpClient 使 fetchWithTimeoutCompat 走原生 fetch 路径（CI 真实 util
+    // 不认 $httpClient mock）；本地 stub util 无 $httpClient 时同样委托 globalThis.fetch。
+    delete globalThis.$httpClient;
+};
+
 test("all built-in AQ algorithms use Apple versionless scale aliases", () => {
     const expectedScales = {
         UBA: "UBA",
@@ -86,6 +103,7 @@ test("WAQI normalizes category and stable scale alias before WeatherKit encoding
             );
         },
     };
+    installFetchFromHttpClient();
 
     const airQuality = await new WAQI({ country: "CN", language: "zh-Hans", latitude: 22.5, longitude: 113.9, version: "v2" }, "test-token").AQI2();
 
@@ -116,6 +134,7 @@ test("QWeather derives a valid category when its index level is null", async () 
             );
         },
     };
+    installFetchFromHttpClient();
 
     const airQuality = await new QWeather({ country: "US", language: "en", latitude: 40.7, longitude: -74, version: "v2" }, "test-token").CurrentAirQuality();
 
@@ -132,6 +151,7 @@ test("QWeather uses the exact historical air endpoint", async () => {
             callback(null, { headers: {}, status: 200 }, JSON.stringify({ code: "204" }));
         },
     };
+    installFetchFromHttpClient();
 
     const provider = new QWeather({ country: "CN", language: "zh-Hans", latitude: 39.9, longitude: 116.4, version: "v2" }, "test-token", "abc.qweatherapi.com");
     await provider.YesterdayAirQuality({ id: "101010100", iso: "CN" });
@@ -175,6 +195,7 @@ test("QWeather YesterdayAirQuality matches the CN hour by pubTime, not array ind
             callback(null, { headers: {}, status: 200 }, JSON.stringify({ code: "200", fxLink: "https://www.qweather.com/", airHourly }));
         },
     };
+    installFetchFromHttpClient();
     const provider = new QWeather({ country: "CN", language: "zh-Hans", latitude: 39.9, longitude: 116.4, version: "v2" }, "test-token", "abc.qweatherapi.com");
     const result = await provider.YesterdayAirQuality({ id: "101010100", iso: "CN" });
     assert.equal(result.index, 88);
@@ -192,6 +213,7 @@ test("QWeather YesterdayAirQuality matches the CN hour by pubTime, not array ind
             );
         },
     };
+    installFetchFromHttpClient();
     const missing = await provider.YesterdayAirQuality({ id: "101010100", iso: "CN" });
     assert.equal(missing.categoryIndex, -1);
     assert.deepEqual(missing.pollutants, []);

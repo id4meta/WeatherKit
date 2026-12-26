@@ -34,6 +34,24 @@ const [{ default: ColorfulClouds }, { default: QWeather }, { default: WeatherKit
 ]);
 Console.logLevel = "OFF";
 
+// 双路 mock：本地 stub util 走 $httpClient，CI 真实 util/原生 fetch 走 globalThis.fetch，
+// 用同一 handler 适配两条路径，避免环境差异导致用例只在一边通过。
+const installFetchFromHttpClient = () => {
+    const httpClient = globalThis.$httpClient;
+    globalThis.fetch = async (input, init) => {
+        const request = { url: typeof input === "string" ? input : input.url, headers: init?.headers ?? input?.headers ?? {} };
+        return new Promise((resolve, reject) =>
+            httpClient.get(request, (error, response, body) =>
+                error ? reject(error) : resolve(new globalThis.Response(body, { status: response?.status ?? 200, headers: response?.headers ?? {} })),
+            ),
+        );
+    };
+    // 删除 $httpClient 使 fetchWithTimeoutCompat 走原生 fetch 路径（CI 真实 util
+    // 不认 $httpClient mock）；本地 stub util 无 $httpClient 时同样委托 globalThis.fetch。
+    delete globalThis.$httpClient;
+};
+installFetchFromHttpClient();
+
 const parameters = {
     country: "CN",
     language: "zh-Hans",

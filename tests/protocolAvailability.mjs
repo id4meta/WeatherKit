@@ -8,7 +8,7 @@ import { WK2, WK3 } from "@nsringo/weatherkit";
 
 function flatBufferRootIsReal() {
     try {
-        new FlatBufferRootProcessor({ codecs: {}, rootClass: null }).encode({});
+        new FlatBufferRootProcessor({ name: "protocol-availability-probe", codecs: {}, rootClass: null }).encode({});
         return true;
     } catch (error) {
         return !/stub: .* not implemented/.test(String(error?.message || error));

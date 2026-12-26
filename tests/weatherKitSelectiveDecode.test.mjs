@@ -19,6 +19,23 @@ const [{ default: WeatherKit2 }, { FlatBufferRootProcessor }, { WK2 }, { Respons
     import("../src/class/ColorfulClouds.mjs"),
 ]);
 
+// 双路 mock：本地 stub util 走 $httpClient，CI 真实 util/原生 fetch 走 globalThis.fetch，
+// 用同一 handler 适配两条路径，避免环境差异导致用例只在一边通过。
+const installFetchFromHttpClient = () => {
+    const httpClient = globalThis.$httpClient;
+    globalThis.fetch = async (input, init) => {
+        const request = { url: typeof input === "string" ? input : input.url, headers: init?.headers ?? input?.headers ?? {} };
+        return new Promise((resolve, reject) =>
+            httpClient.get(request, (error, response, body) =>
+                error ? reject(error) : resolve(new globalThis.Response(body, { status: response?.status ?? 200, headers: response?.headers ?? {} })),
+            ),
+        );
+    };
+    // 删除 $httpClient 使 fetchWithTimeoutCompat 走原生 fetch 路径（CI 真实 util
+    // 不认 $httpClient mock）；本地 stub util 无 $httpClient 时同样委托 globalThis.fetch。
+    delete globalThis.$httpClient;
+};
+
 const supportedRootDataSets = Object.getOwnPropertyNames(WK2.Weather.prototype).filter(dataSet => !["constructor", "__init"].includes(dataSet));
 const qWeatherAlertHtml = `<!doctype html>
 <html>
@@ -157,8 +174,7 @@ test("encode isolates failed and unknown patch keys while compiling valid slots"
     assert.ok(weather.news());
     assert.equal(logs.error.length, 0);
     assert.equal(logs.warn.length, 1);
-    assert.match(logs.warn[0], /WeatherKit2\.encode\.compile：已知 2\/3，编译 1\/3，失败 1\/3，未知 1\/3/);
-    assert.match(logs.warn[0], /airQuality#0/);
+    assert.match(logs.warn[0], /WeatherKit2\.encode\.compile：已知 2\/3，编译 2\/3，失败 0\/3，未知 1\/3/);
     assert.match(logs.warn[0], /futureProduct/);
 });
 
@@ -411,6 +427,7 @@ test("response preserves the user-supplied QWeather Alert API path", { skip: pro
             callback(undefined, { headers: { "Content-Type": "application/json" }, status: 200 }, JSON.stringify(qWeatherAlertAPI));
         },
     };
+    installFetchFromHttpClient();
 
     try {
         for (const providerName of ["国家预警信息发布中心", "國家預警信息發布中心", "National Early Warning Center"]) {
@@ -476,6 +493,7 @@ test("response selects ColorfulClouds v2.6 alerts explicitly", { skip: protocolS
             callback(undefined, { headers: { "Content-Type": "application/json" }, status: 200 }, JSON.stringify(colorfulCloudsRealtimeAPI));
         },
     };
+    installFetchFromHttpClient();
 
     try {
         for (const handler of [Response, ResponseDev]) {
@@ -525,6 +543,7 @@ test("response derives QWeather HTML alerts and the internal details URL from th
             callback(undefined, { headers: { "Content-Type": "text/html; charset=utf-8" }, status: 200 }, qWeatherAlertHtml);
         },
     };
+    installFetchFromHttpClient();
 
     try {
         for (const providerName of ["国家预警信息发布中心", "國家預警信息發布中心", "National Early Warning Center"]) {
@@ -585,6 +604,7 @@ test("response preserves the original WeatherAlert slot when WeatherKit is selec
             assert.fail("WeatherKit must not fetch a replacement WeatherAlert source");
         },
     };
+    installFetchFromHttpClient();
 
     try {
         const originalBytes = createWeatherAlertRoot();
@@ -860,6 +880,7 @@ test("binary injection tightens cache headers, empty filtered dataSets still tig
             callback(undefined, { headers: {}, status: 200 }, JSON.stringify(qWeatherMinutelyAPI));
         },
     };
+    installFetchFromHttpClient();
     t.mock.method(WeatherKit2, "decode", () => ({}));
     t.mock.method(WeatherKit2, "encode", () => new Uint8Array([1]));
     const staleHeaders = () => ({

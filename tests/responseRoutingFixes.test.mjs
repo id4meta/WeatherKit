@@ -303,10 +303,10 @@ test("P1-2 prewarm only fetches products the request actually injects", async t 
 });
 
 // P1-5: macOS gcc 兜底不得把已剥离的无效 country=CN 写回；正常 CN 坐标仍可补 country。
-test("P1-5 macOS gcc fallback does not rewrite stripped invalid CN", { skip: protocolSkip }, async () => {
+test("P1-5 macOS gcc fallback does not rewrite stripped invalid CN", async () => {
     globalThis.$argument = { LogLevel: "OFF" };
     globalThis.$persistentStore = {
-        read: key => (key === "iRingo" ? JSON.stringify({ Location: { Caches: { pep: { gcc: "CN" } } } }) : null),
+        read: key => (key === "@iRingo.Location.Caches" ? JSON.stringify({ pep: { gcc: "CN" } }) : key === "iRingo" ? JSON.stringify({ Location: { Caches: { pep: { gcc: "CN" } } } }) : null),
         write: () => true,
     };
     const macHeaders = { "User-Agent": "WeatherKit_Weather_macOS_Version_27.3" };
@@ -344,7 +344,7 @@ test("P1-4 setENV memoized copies isolate nested Settings and Configs", () => {
     assert.notEqual(first.Settings.Weather, second.Settings.Weather);
 });
 
-test("P1-4 setENV skips memoization when persistent Settings key exists", { skip: protocolSkip }, () => {
+test("P1-4 setENV skips memoization when persistent Settings key exists", () => {
     globalThis.$argument = undefined;
     globalThis.$persistentStore = { read: () => null, write: () => true };
     let reads = 0;
@@ -367,7 +367,7 @@ test("P1-4 setENV skips memoization when persistent Settings key exists", { skip
     setENV("iRingo", "WeatherKit", counted);
     assert.equal(reads, memoizedReads, "default environment must hit the memo fast path");
     globalThis.$persistentStore = {
-        read: key => (key === "iRingo" ? JSON.stringify({ WeatherKit: { Settings: { LogLevel: "DEBUG" } } }) : null),
+        read: key => (key === "iRingo" ? JSON.stringify({ WeatherKit: { Settings: { LogLevel: "DEBUG" } } }) : key === "@iRingo.WeatherKit.Settings" ? JSON.stringify({ LogLevel: "DEBUG" }) : null),
         write: () => true,
     };
     setENV("iRingo", "WeatherKit", counted);
