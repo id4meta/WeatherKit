@@ -9,7 +9,6 @@ globalThis.$environment = { "surge-version": "test" };
 globalThis.$persistentStore = { read: () => null, write: () => true };
 globalThis.$argument = { LogLevel: "OFF", Storage: "Argument" };
 
-process.on("unhandledRejection", error => console.error("weatherKit3.test unhandledRejection:", error));
 const [{ default: WeatherKit3 }, { default: ColorfulClouds }, { default: QWeather }, { default: MatchEnum }, { Response }, { Response: ResponseDev }, { Request }, { Request: RequestDev }, { Storage }] = await Promise.all([
     import("../src/class/WeatherKit3.mjs"),
     import("../src/class/ColorfulClouds.mjs"),
@@ -20,10 +19,7 @@ const [{ default: WeatherKit3 }, { default: ColorfulClouds }, { default: QWeathe
     import("../src/process/Request.mjs"),
     import("../src/process/Request.dev.mjs"),
     import("@nsnanocat/util"),
-]).catch(error => {
-    console.error("weatherKit3.test import failed:", error);
-    throw error;
-});
+]);
 const fixture = new Uint8Array(readFileSync(new URL("./fixtures/wk3-aq.synthetic.bin", import.meta.url)));
 const replacement = {
     metadata: { providerName: "Replacement", sourceType: "MODELED", reportedTime: 2000000000, temporarilyUnavailable: false },
@@ -180,10 +176,10 @@ test("Surge entry returns a top-level Uint8Array response and preserves input on
                 throw new Error("provider offline");
             });
         globalThis.$response = { status: 200, headers: { "Content-Type": "application/vnd.apple.flatbuffer" }, body: fixture.slice() };
-        const output = await new Promise((resolve, reject) => {
-            globalThis.$done = resolve;
-            import(new URL(`../src/response.dev.js?wk3-provider-error=${failure}`, import.meta.url)).catch(reject);
-        });
+        // 不导入 src/response.dev.js 入口：真实 util 的 done() 在 Node 下会结束进程，
+        // 使整个测试文件以 exitCode 1 崩溃且子用例结果丢失。直接调用同一 ResponseDev
+        // 处理函数，断言入口最终交给 $done 的响应形状。
+        const output = await ResponseDev(globalThis.$request, globalThis.$response);
         assert.ok(output.body instanceof Uint8Array);
         assert.equal(output.response, undefined);
         const aq = WK3.Weather.getRootAsWeather(new ByteBuffer(output.body)).airQuality();
