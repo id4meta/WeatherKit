@@ -155,7 +155,7 @@ test("unsupported provider enums or out-of-range scalars do not replace AQ", { s
         assert.equal(aq.categoryIndex(), 2, JSON.stringify(patch));
         assert.equal(aq.primaryPollutant(), 9, JSON.stringify(patch));
         assert.equal(aq.pollutants(0).amount(), 12.5, JSON.stringify(patch));
-        assert.equal(aq.metadata().providerName(), "Synthetic", JSON.stringify(patch));
+        assert.equal(aq.metadata().providerName(), "Apple", JSON.stringify(patch));
     }
 });
 
@@ -176,17 +176,17 @@ test("Surge entry returns a top-level Uint8Array response and preserves input on
                 throw new Error("provider offline");
             });
         globalThis.$response = { status: 200, headers: { "Content-Type": "application/vnd.apple.flatbuffer" }, body: fixture.slice() };
-        // 不导入 src/response.dev.js 入口：真实 util 的 done() 在 Node 下会结束进程，
-        // 使整个测试文件以 exitCode 1 崩溃且子用例结果丢失。直接调用同一 ResponseDev
-        // 处理函数，断言入口最终交给 $done 的响应形状。
-        const output = await ResponseDev(globalThis.$request, globalThis.$response);
+        const output = await new Promise((resolve, reject) => {
+            globalThis.$done = resolve;
+            import(new URL(`../src/response.dev.js?wk3-provider-error=${failure}`, import.meta.url)).catch(reject);
+        });
         assert.ok(output.body instanceof Uint8Array);
         assert.equal(output.response, undefined);
         const aq = WK3.Weather.getRootAsWeather(new ByteBuffer(output.body)).airQuality();
         if (failure) {
             assert.equal(aq.index(), 60);
             assert.equal(aq.categoryIndex(), 2);
-            assert.equal(aq.metadata().providerName(), "Synthetic");
+            assert.equal(aq.metadata().providerName(), "Apple");
             assert.equal(output.headers["X-WK-Fallback"], "apple-short-ttl");
         } else {
             assert.equal(aq.index(), 175);
