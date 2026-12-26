@@ -1653,8 +1653,15 @@ export async function InjectAirQuality(airQuality, Settings, Caches, enviroments
     // 是否采用指数结果仍由 needInjectIndex 决定，投机结果可丢弃。
     const isPollutantEmpty = !Array.isArray(airQuality?.pollutants) || airQuality.pollutants.length === 0;
     const indexProvider = Settings?.AirQuality?.Current?.Index?.Provider;
-    const canParallelIndex = isPollutantEmpty && ["QWeather", "ColorfulCloudsUS", "ColorfulCloudsCN", "WAQI"].includes(indexProvider);
-    const pollutantsPromise = isPollutantEmpty ? InjectPollutants(Settings, enviroments) : Promise.resolve(airQuality);
+    // CN + 和风双主源：不依赖原厂 pollutants 是否为空或 scale 是否匹配 Replace，
+    // 始终拉取和风实时 AQI（CurrentAirQuality 缓存复用，零额外上游请求），
+    // 有效时全量纯净构造，避免原厂空壳/残留字段导致客户端不渲染。
+    const forceQWeatherCN =
+        enviroments?.country === "CN" &&
+        indexProvider === "QWeather" &&
+        Settings?.AirQuality?.Current?.Pollutants?.Provider === "QWeather";
+    const canParallelIndex = (isPollutantEmpty || forceQWeatherCN) && ["QWeather", "ColorfulCloudsUS", "ColorfulCloudsCN", "WAQI"].includes(indexProvider);
+    const pollutantsPromise = isPollutantEmpty || forceQWeatherCN ? InjectPollutants(Settings, enviroments) : Promise.resolve(airQuality);
     const indexPromise = canParallelIndex
         ? InjectIndex(airQuality, Settings, enviroments).then(value => ({ value }), error => ({ error }))
         : undefined;
@@ -1704,7 +1711,7 @@ export async function InjectAirQuality(airQuality, Settings, Caches, enviroments
         }
     }
     const injectedPollutants = await pollutantsPromise;
-    const needPollutants = isPollutantEmpty && !!(injectedPollutants?.metadata && !injectedPollutants.metadata.temporarilyUnavailable);
+    const needPollutants = (isPollutantEmpty || forceQWeatherCN) && !!(injectedPollutants?.metadata && !injectedPollutants.metadata.temporarilyUnavailable);
 
     // 海域/空 AQ 短路：原始苹果 airQuality 缺失且彩云未成功注入污染物时，
     // 直接原样返回，跳过 InjectIndex、InjectComparison 与对象拼接。
@@ -1714,7 +1721,7 @@ export async function InjectAirQuality(airQuality, Settings, Caches, enviroments
     }
 
     // Step3. 根据污染物补齐情况与替换配置，决定是否注入 AQI 指数
-    const needInjectIndex = needPollutants || Settings?.AirQuality?.Current?.Index?.Replace?.some(scaleName => AirQuality.ScaleMatches(airQuality?.scale, scaleName));
+    const needInjectIndex = forceQWeatherCN || needPollutants || Settings?.AirQuality?.Current?.Index?.Replace?.some(scaleName => AirQuality.ScaleMatches(airQuality?.scale, scaleName));
     let injectedIndex;
     if (!needInjectIndex) {
         injectedIndex = injectedPollutants;
@@ -1814,7 +1821,21 @@ export async function InjectAirQuality(airQuality, Settings, Caches, enviroments
     const baseMetadata = originalMissingOrUnavailable
         ? (validInjectedMetadata ?? airQuality?.metadata ?? injectedPollutants?.metadata)
         : (injectedFreshness ? mergeDefinedFields(airQuality.metadata, injectedFreshness) : airQuality.metadata);
-    airQuality = {
+    const pureQWeather = forceQWeatherCN && indexInjected && injectedIndexFieldsValid;
+    airQuality = pureQWeather
+        ? {
+            ...injectedIndexSpread,
+            metadata: {
+                ...validInjectedMetadata,
+                temporarilyUnavailable: false,
+                providerName: PROJECT_ATTRIBUTION_NAME,
+                attributionUrl: PROJECT_ATTRIBUTION_URL,
+            },
+            pollutants: Array.isArray(injectedIndex.pollutants) ? injectedIndex.pollutants : (Array.isArray(injectedPollutants?.pollutants) ? injectedPollutants.pollutants : []),
+            previousDayComparison: injectedComparison?.previousDayComparison ?? AirQuality.Config.CompareCategoryIndexes.UNKNOWN,
+            isSignificant: true,
+        }
+        : {
         ...airQuality,
         ...injectedIndexSpread,
         metadata: {
