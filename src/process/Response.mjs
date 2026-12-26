@@ -1859,7 +1859,6 @@ export async function InjectAirQuality(airQuality, Settings, Caches, enviroments
     else if ((needPollutants || indexInjected) && hasUsableIndex) airQuality.metadata.temporarilyUnavailable = false;
     // 方案 A：国内 HJ6332012 有效时 isSignificant 固定 true（原厂紧凑横幅）。
     if (hasUsableIndex && airQuality.metadata.temporarilyUnavailable !== true && AirQuality.ScaleMatches(airQuality.scale, AirQuality.Config.Scales.HJ6332012.weatherKitScale.name)) airQuality.isSignificant = true;
-    Console.warn("InjectAirQuality.outcome", `country=${enviroments?.country ?? "-"} force=${forceQWeatherCN} pure=${pureQWeather} origScale=${originalAirQuality?.scale ?? "-"} origIndex=${originalAirQuality?.index ?? "-"} origPollutants=${Array.isArray(originalAirQuality?.pollutants) ? originalAirQuality.pollutants.length : "-"} origUnavailable=${originalAirQuality?.metadata?.temporarilyUnavailable ?? "-"} outScale=${airQuality.scale ?? "-"} outIndex=${airQuality.index ?? "-"} outCategory=${airQuality.categoryIndex ?? "-"} outPollutants=${Array.isArray(airQuality.pollutants) ? airQuality.pollutants.length : "-"} outUnavailable=${airQuality.metadata?.temporarilyUnavailable ?? "-"} outSignificant=${airQuality.isSignificant ?? "-"} comparison=${airQuality.previousDayComparison ?? "-"}`);
     if (Console.logLevel === "DEBUG" || Console.logLevel === "ALL") Console.debug(`airQuality: ${JSON.stringify(airQuality, null, 2)}`);
     return airQuality;
 }
