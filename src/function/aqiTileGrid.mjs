@@ -277,18 +277,10 @@ function getFineActiveMask() {
     return active;
 }
 
-// 惰性平滑 0.1° ETOPO1 地形高程、突起度与中尺度谷脊起伏 + 确定性双八度平滑大气微扰场（单 isolate 仅计算 1 次）：
-// - elev/prominence（2 次平滑）保留长白/太行/山东丘陵/秦岭/邛崃等真实阻隔且无 11 km 噪点；
-// - microField = 55% 真实地形带通起伏（河谷略积聚、山脊略洁净）+ 45% 26–52 km C2 平滑大气涡旋微扰，
-//   在站点间纯插值区域提供零均值微小自然肌理，彻底打破大片单色平涂同时严守 0 磨砂噪点与 0 瓦片拼缝。
+// 惰性平滑 0.1° ETOPO1 地形高程、突起度与纯真实地形谷脊起伏（单 isolate 仅计算 1 次，零人工噪声斑点）：
+// - elev/prominence（1 次轻平滑）完整保留天山/昆仑/长白/太行/丘陵等真实山脊阻隔且无 11 km 锯齿；
+// - microField = 100% 真实 ETOPO1 中尺度谷脊起伏（河谷略积聚、山脊略洁净），彻底消除伪随机 Perlin 斑驳迷彩。
 let smoothDemCache = null;
-
-function hashGrid2D(ix, iy, seed) {
-    let h = Math.imul(ix, 374761393) ^ Math.imul(iy, 668265263) ^ Math.imul(seed, 1442695041);
-    h = Math.imul(h ^ (h >>> 13), 1274126177);
-    h = h ^ (h >>> 16);
-    return ((h >>> 0) / 2147483647.5) - 1;
-}
 
 function smoothDemField2D(src, rows, cols, passes) {
     const cur = new Float32Array(src);
@@ -321,12 +313,12 @@ function smoothDemField2D(src, rows, cols, passes) {
 function getSmoothChinaDem(activeMask) {
     if (smoothDemCache) return smoothDemCache;
     const { elev: rawElev, prominence: rawProm } = getChinaElevationDem();
-    const { LAT_MIN, LON_MIN, STEP, ROWS, COLS } = AQI_GRID_SPEC;
-    // V11 高清地形降尺度 DEM（保持全精度 0.1° 山脊与双尺度河谷起伏）：
-    // - 保留未平滑的 rawElev 与 rawProm（prominence 自身已采用 3×3 平滑山谷基底），完整保留 11 km 小兴安岭/完达山/太行/丘陵脊线；
-    // - 双尺度真实地形起伏：细尺度（elevSmooth1 - rawElev，11–25 km 树枝状河谷）+ 中尺度（macro - rawElev，25–55 km 盆地/山间谷地），
-    //   68% 真实地形 + 32% 细尺度 C2 大气涡旋微扰，彻底消除柔焦大斑并自然刻画沿山谷/山脊的洁净缝隙。
-    const elevSmooth1 = smoothDemField2D(rawElev, ROWS, COLS, 1);
+    const { ROWS, COLS } = AQI_GRID_SPEC;
+    // V12 纯净真实地形 DEM（零人工 Perlin 噪声斑驳）：
+    // - 1 次轻平滑保留真实 11–20 km 山脊/河谷轮廓并消除单格毛刺；
+    // - 2× 降采样网做 3 次平滑构造 ~45 km 宏观基线，与当前高程求纯地形谷脊起伏 topoRelief ∈ (-1, 1)。
+    const elev = smoothDemField2D(rawElev, ROWS, COLS, 1);
+    const prominence = smoothDemField2D(rawProm, ROWS, COLS, 1);
 
     const mRows = (ROWS + 1) >> 1;
     const mCols = (COLS + 1) >> 1;
@@ -340,52 +332,16 @@ function getSmoothChinaDem(activeMask) {
         for (let mc = 0; mc < mCols; mc++) {
             const sc = mc << 1;
             const sc1 = sc + 1 < COLS ? sc + 1 : sc;
-            macroRaw[mOff + mc] = 0.25 * (elevSmooth1[o0 + sc] + elevSmooth1[o0 + sc1] + elevSmooth1[o1 + sc] + elevSmooth1[o1 + sc1]);
+            macroRaw[mOff + mc] = 0.25 * (elev[o0 + sc] + elev[o0 + sc1] + elev[o1 + sc] + elev[o1 + sc1]);
         }
     }
-    const elevMacroHalf = smoothDemField2D(macroRaw, mRows, mCols, 2);
+    const elevMacroHalf = smoothDemField2D(macroRaw, mRows, mCols, 3);
     const microField = new Float32Array(ROWS * COLS);
-
-    const invLatA = 1 / 0.32;
-    const invLonA = 1 / 0.40;
-    const invLatB = 1 / 0.13;
-    const invLonB = 1 / 0.16;
     const mMaxR = mRows - 1;
     const mMaxC = mCols - 1;
 
-    // 预计算列方向噪声坐标与 C2 五次插值权重，消除 241k 次重复除法与 Math.floor
-    const cx0A = new Int32Array(COLS);
-    const cuA = new Float32Array(COLS);
-    const cx0B = new Int32Array(COLS);
-    const cuB = new Float32Array(COLS);
-    for (let c = 0; c < COLS; c++) {
-        const lon = LON_MIN + c * STEP;
-        const xA = lon * invLonA;
-        const iA = Math.floor(xA);
-        const fA = xA - iA;
-        cx0A[c] = iA;
-        cuA[c] = fA * fA * fA * (fA * (fA * 6 - 15) + 10);
-
-        const xB = lon * invLonB;
-        const iB = Math.floor(xB);
-        const fB = xB - iB;
-        cx0B[c] = iB;
-        cuB[c] = fB * fB * fB * (fB * (fB * 6 - 15) + 10);
-    }
-
     for (let r = 0; r < ROWS; r++) {
-        const lat = LAT_MIN + r * STEP;
         const rowOff = r * COLS;
-        const yA = lat * invLatA;
-        const iyA = Math.floor(yA);
-        const fyA = yA - iyA;
-        const vA = fyA * fyA * fyA * (fyA * (fyA * 6 - 15) + 10);
-
-        const yB = lat * invLatB;
-        const iyB = Math.floor(yB);
-        const fyB = yB - iyB;
-        const vB = fyB * fyB * fyB * (fyB * (fyB * 6 - 15) + 10);
-
         const mrF = r * 0.5;
         const mr0 = mrF | 0;
         const mr1 = mr0 < mMaxR ? mr0 + 1 : mMaxR;
@@ -403,37 +359,12 @@ function getSmoothChinaDem(activeMask) {
             const macro =
                 (elevMacroHalf[mRow0 + mc0] * (1 - mtc) + elevMacroHalf[mRow0 + mc1] * mtc) * (1 - mtr) +
                 (elevMacroHalf[mRow1 + mc0] * (1 - mtc) + elevMacroHalf[mRow1 + mc1] * mtc) * mtr;
-            const curElev = rawElev[idx];
-            const dFine = elevSmooth1[idx] - curElev;
-            const reliefFine = dFine / (42 + Math.abs(dFine));
-            const dMed = macro - curElev;
-            const reliefMed = dMed / (75 + Math.abs(dMed));
-            const topoRelief = 0.55 * reliefFine + 0.45 * reliefMed;
-
-            const ixA = cx0A[c];
-            const uA = cuA[c];
-            const nA00 = hashGrid2D(iyA, ixA, 17);
-            const nA10 = hashGrid2D(iyA + 1, ixA, 17);
-            const nA01 = hashGrid2D(iyA, ixA + 1, 17);
-            const nA11 = hashGrid2D(iyA + 1, ixA + 1, 17);
-            const nA = (nA00 + (nA10 - nA00) * vA) * (1 - uA) + (nA01 + (nA11 - nA01) * vA) * uA;
-
-            const ixB = cx0B[c];
-            const uB = cuB[c];
-            const nB00 = hashGrid2D(iyB, ixB, 53);
-            const nB10 = hashGrid2D(iyB + 1, ixB, 53);
-            const nB01 = hashGrid2D(iyB, ixB + 1, 53);
-            const nB11 = hashGrid2D(iyB + 1, ixB + 1, 53);
-            const nB = (nB00 + (nB10 - nB00) * vB) * (1 - uB) + (nB01 + (nB11 - nB01) * vB) * uB;
-
-            const nCurl = 0.55 * nA + 0.45 * nB;
-            const reliefMag = topoRelief < 0 ? -topoRelief : topoRelief;
-            const topoWeight = 0.52 + 0.28 * (reliefMag > 0.4 ? 1 : reliefMag * 2.5);
-            microField[idx] = topoWeight * topoRelief + (1 - topoWeight) * nCurl;
+            const dMed = macro - elev[idx];
+            microField[idx] = dMed / (110 + (dMed < 0 ? -dMed : dMed));
         }
     }
 
-    smoothDemCache = { elev: rawElev, prominence: rawProm, microField };
+    smoothDemCache = { elev, prominence, microField };
     return smoothDemCache;
 }
 
@@ -1179,31 +1110,34 @@ export function interpolateStationsToFineGrid(stations, { official = false, skip
         }
     }
     const globalMean = Math.min(500, Math.max(0, globalSum / n));
-    const bgSigmaKm = 105;
-    const cwBlur = trueCircularGaussianBlur2D(cw, cRows, cCols, LAT_MIN, cStep, bgSigmaKm);
-    const cvBlur = trueCircularGaussianBlur2D(cv, cRows, cCols, LAT_MIN, cStep, bgSigmaKm);
+    // 双尺度圆形真高斯背景（115 km + 340 km）：彻底消除塔克拉玛干/羌塘高原等西部稀疏区掉回东部全国均值导致的假黄斑与硬截断边
+    const cwNear = trueCircularGaussianBlur2D(cw, cRows, cCols, LAT_MIN, cStep, 115);
+    const cvNear = trueCircularGaussianBlur2D(cv, cRows, cCols, LAT_MIN, cStep, 115);
+    const cwFar = trueCircularGaussianBlur2D(cw, cRows, cCols, LAT_MIN, cStep, 340);
+    const cvFar = trueCircularGaussianBlur2D(cv, cRows, cCols, LAT_MIN, cStep, 340);
     const bgCoarse = new Float32Array(cRows * cCols);
     for (let i = 0; i < bgCoarse.length; i++) {
-        bgCoarse[i] = (cvBlur[i] + 0.002 * globalMean) / (cwBlur[i] + 0.002);
+        const farVal = (cvFar[i] + 0.0005 * globalMean) / (cwFar[i] + 0.0005);
+        bgCoarse[i] = (cvNear[i] + 0.015 * farVal) / (cwNear[i] + 0.015);
     }
 
-    // 2. V11 紧致城市热点核 + 敏锐丘陵/山脉地形阻隔：
-    // p=6 陡峭城市核（9.5 km）+ 低尾羽流（22 km, gain 0.13）让城市热点像东京原厂核一样紧凑锐利，
-    // 55 m 地形软膝 + 0.115 阻隔斜率使小兴安岭/完达山/太行/江南丘陵自然切分盆地雾霾与山地洁净空气。
+    // 2. V12 丝滑纯净地形阻隔核（135 km 平滑衰减，零塔克拉玛干截断硬边）：
+    // p=6 局部城市核（12 km）+ 平滑羽流（30 km, gain 0.18），70 m 高程软膝 + 0.105 阻隔斜率，
+    // 兼顾天山/昆仑/四川盆地/长白山脉锐利地形切分与东部城市群自然过渡。
     const wAcc = new Float32Array(totalCells);
     const vAcc = new Float32Array(totalCells);
     const wNear = new Float32Array(totalCells);
 
-    const rMaxKm = 105;
+    const rMaxKm = 135;
     const rMaxSq = rMaxKm * rMaxKm;
     const invRMaxSq = 1 / rMaxSq;
-    const elevDeadzone = 55;
-    const barrierKmPerM = 0.115;
-    const invCoreSq = 1 / (9.5 * 9.5);
-    const invPlumeSq = 1 / (22 * 22);
-    const coreGain = 3.6;
-    const plumeGain = 0.13;
-    const bgPrior = 0.025;
+    const elevDeadzone = 70;
+    const barrierKmPerM = 0.105;
+    const invCoreSq = 1 / (12 * 12);
+    const invPlumeSq = 1 / (30 * 30);
+    const coreGain = 3.4;
+    const plumeGain = 0.18;
+    const bgPrior = 0.028;
 
     const cellLatKm = STEP * 110.574;
     const radRows = Math.ceil(rMaxKm / cellLatKm);
@@ -1289,28 +1223,42 @@ export function interpolateStationsToFineGrid(stations, { official = false, skip
                 (bgCoarse[bgRow0 + cc0] * (1 - ctc) + bgCoarse[bgRow0 + cc0 + 1] * ctc) * (1 - ctr) +
                 (bgCoarse[bgRow1 + cc0] * (1 - ctc) + bgCoarse[bgRow1 + cc0 + 1] * ctc) * ctr;
 
-            let val = (vAcc[idx] + bgPrior * bg) / (wAcc[idx] + bgPrior);
+            const curElev = elev[idx];
+            const anchor = wNear[idx] / (wNear[idx] + 0.30);
 
-            const prom = prominence[idx];
-            if (prom > 75 && val > 24) {
-                // V11 树枝状山脊洁净雕刻：从 75m 中低山脊开始生效（覆盖小兴安岭/张广才岭/完达山/丘陵脊线），
-                // 按区域雾霾强度平滑门控（洁净平原零偏移、黄橙污染区刻出清晰的深绿山脉缝隙），监测站点处强锚定保真。
-                const anchor = wNear[idx] / (wNear[idx] + 0.25);
-                const hazeGate = val <= 38
-                    ? 0.22 * ((val - 24) / 14)
-                    : Math.min(1, 0.22 + 0.78 * ((val - 38) / 28));
-                const ridgeClean = Math.exp(-(prom - 75) / 520);
-                const ridgeDrop = (1 - anchor) * hazeGate * (1 - (0.28 + 0.72 * ridgeClean));
-                val = 24 + (val - 24) * (1 - ridgeDrop);
+            // 高原边界层洁净背景（> 2600 m 无站高原区不再继承华北/塔里木低海拔雾霾背景）
+            let effBg = bg;
+            if (curElev > 2600 && effBg > 26) {
+                const altClean = Math.exp(-(curElev - 2600) / 1300);
+                effBg = 26 + (effBg - 26) * (0.12 + 0.88 * altClean);
             }
 
-            // V11 站点锁定双尺度谷脊地形肌理（68% 真实河谷/盆地起伏 + 32% C2 细尺度大气涡旋）：
-            // 站点处强衰减（< ±1.0 AQI 保真），站间区域随地形与污染梯度形成自然山谷脉络，彻底打破喷枪雾感。
+            let val = (vAcc[idx] + bgPrior * effBg) / (wAcc[idx] + bgPrior);
+
+            // 极高海拔无人高原区（> 3200 m，如羌塘/可可西里/昆仑腹地）脱离低层污染边界层，站点处仍强锚定实测值
+            if (curElev > 3200 && val > 26) {
+                const altClean = Math.exp(-(curElev - 3200) / 1500);
+                const altFactor = anchor + (1 - anchor) * (0.25 + 0.75 * altClean);
+                val = 26 + (val - 26) * altFactor;
+            }
+
+            // V12 丝滑真实山脊洁净雕刻（prom > 90 m，覆盖长白/天山/昆仑/太行/丘陵脊线，洁净平原零偏移）
+            const prom = prominence[idx];
+            if (prom > 90 && val > 22) {
+                const hazeGate = val <= 36
+                    ? 0.22 * ((val - 22) / 14)
+                    : Math.min(1, 0.22 + 0.78 * ((val - 36) / 28));
+                const ridgeClean = Math.exp(-(prom - 90) / 560);
+                const ridgeDrop = (1 - anchor) * hazeGate * (1 - (0.30 + 0.70 * ridgeClean));
+                val = 22 + (val - 22) * (1 - ridgeDrop);
+            }
+
+            // 100% 纯真实 DEM 谷脊起伏调制（零人工 Perlin 噪声斑点，站点处强锚定 < ±1.0 AQI）
             if (val > 4) {
-                const stationAnchor = wNear[idx] / (wNear[idx] + 0.55);
+                const stationAnchor = wNear[idx] / (wNear[idx] + 0.60);
                 const interpGap = 1 - 0.88 * stationAnchor;
                 const lowFade = val < 10 ? (val - 4) / 6 : 1;
-                const amp = Math.min(14.0, 3.6 + 0.105 * val) * interpGap * lowFade;
+                const amp = Math.min(6.5, 2.4 + 0.045 * val) * interpGap * lowFade;
                 val += microField[idx] * amp;
             }
 
@@ -1678,7 +1626,7 @@ export function fuseWaqiWithQWeatherStations(waqiStations, qwStations) {
 function upsampleCoarseToFineGrid(coarseValues) {
     const { LAT_MIN, LON_MIN, STEP, ROWS, COLS } = AQI_GRID_SPEC;
     const activeMask = getFineActiveMask();
-    const { prominence, microField } = getSmoothChinaDem(activeMask);
+    const { elev, prominence, microField } = getSmoothChinaDem(activeMask);
     const fine = new Float32Array(ROWS * COLS);
     for (let r = 0; r < ROWS; r++) {
         const lat = LAT_MIN + r * STEP;
@@ -1686,17 +1634,22 @@ function upsampleCoarseToFineGrid(coarseValues) {
         for (let c = 0; c < COLS; c++) {
             const idx = rowOff + c;
             let val = sampleCoarseBicubic(coarseValues, lat, LON_MIN + c * STEP);
-            if (activeMask[idx] === 1 && val > 24) {
-                const prom = prominence[idx];
-                if (prom > 75) {
-                    const hazeGate = val <= 38
-                        ? 0.22 * ((val - 24) / 14)
-                        : Math.min(1, 0.22 + 0.78 * ((val - 38) / 28));
-                    const ridgeClean = Math.exp(-(prom - 75) / 560);
-                    const ridgeDrop = hazeGate * (1 - (0.34 + 0.66 * ridgeClean));
-                    val = 24 + (val - 24) * (1 - ridgeDrop);
+            if (activeMask[idx] === 1 && val > 22) {
+                const curElev = elev[idx];
+                if (curElev > 3200 && val > 26) {
+                    const altClean = Math.exp(-(curElev - 3200) / 1500);
+                    val = 26 + (val - 26) * (0.28 + 0.72 * altClean);
                 }
-                const amp = Math.min(12.0, 3.2 + 0.085 * val);
+                const prom = prominence[idx];
+                if (prom > 90 && val > 22) {
+                    const hazeGate = val <= 36
+                        ? 0.22 * ((val - 22) / 14)
+                        : Math.min(1, 0.22 + 0.78 * ((val - 36) / 28));
+                    const ridgeClean = Math.exp(-(prom - 90) / 560);
+                    const ridgeDrop = hazeGate * (1 - (0.34 + 0.66 * ridgeClean));
+                    val = 22 + (val - 22) * (1 - ridgeDrop);
+                }
+                const amp = Math.min(6.0, 2.2 + 0.04 * val);
                 val += microField[idx] * amp;
                 if (val < 0) val = 0;
                 else if (val > 500) val = 500;

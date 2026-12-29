@@ -734,53 +734,16 @@ export function rasterizeMainlandLandMask(z, x, y, size = 512) {
 // 确保深港/珠澳/东北-韩国等跨境合成处零亮度断层。
 export const AQI_TILE_LAND_ALPHA = 255;
 
-const HASH_X_MUL = 374761393;
-const HASH_Y_MUL = 668265263;
-const HASH_SEED_MUL = 1442695041;
-const HASH_MIX_MUL = 1274126177;
-const INV_HALF_U32 = 1 / 2147483647.5;
-
-const SEED_101 = Math.imul(101, HASH_SEED_MUL);
-const SEED_211 = Math.imul(211, HASH_SEED_MUL);
-const SEED_307 = Math.imul(307, HASH_SEED_MUL);
-const SEED_409 = Math.imul(409, HASH_SEED_MUL);
-const SEED_521 = Math.imul(521, HASH_SEED_MUL);
-const SEED_631 = Math.imul(631, HASH_SEED_MUL);
-
-function smoothNoisePrecomputed(ix0, ix1, u, iy0, iy1, v, seedMul) {
-    let h = ix0 ^ iy0 ^ seedMul;
-    h = Math.imul(h ^ (h >>> 13), HASH_MIX_MUL);
-    const n00 = (h ^ (h >>> 16)) >>> 0;
-
-    h = ix1 ^ iy0 ^ seedMul;
-    h = Math.imul(h ^ (h >>> 13), HASH_MIX_MUL);
-    const n10 = (h ^ (h >>> 16)) >>> 0;
-
-    h = ix0 ^ iy1 ^ seedMul;
-    h = Math.imul(h ^ (h >>> 13), HASH_MIX_MUL);
-    const n01 = (h ^ (h >>> 16)) >>> 0;
-
-    h = ix1 ^ iy1 ^ seedMul;
-    h = Math.imul(h ^ (h >>> 13), HASH_MIX_MUL);
-    const n11 = (h ^ (h >>> 16)) >>> 0;
-
-    const nx0 = n00 + (n10 - n00) * u;
-    const nx1 = n01 + (n11 - n01) * u;
-    return (nx0 + (nx1 - nx0) * v) * INV_HALF_U32 - 1;
-}
-
 const GRID_LAT_MIN = AQI_GRID_SPEC.LAT_MIN;
 const GRID_LON_MIN = AQI_GRID_SPEC.LON_MIN;
 const GRID_INV_STEP = 1 / AQI_GRID_SPEC.STEP;
 const GRID_ROWS = AQI_GRID_SPEC.ROWS;
 const GRID_COLS = AQI_GRID_SPEC.COLS;
-const GRID_MAX_R = GRID_ROWS - 2;
-const GRID_MAX_C = GRID_COLS - 2;
 const GRID_MAX_FR = GRID_ROWS - 1.0001;
 const GRID_MAX_FC = GRID_COLS - 1.0001;
 
 /**
- * 基于全局统一 0.1° 中国大陆 AQI 网格执行地理流场域扭曲 + Catmull-Rom 双三次采样 + 细尺度有机微肌理、
+ * 基于全局统一 0.1° 中国大陆 AQI 网格执行单调限幅 Catmull-Rom 双三次采样（零伪噪声斑驳、零域扭曲拉丝、零三次过冲黑洞）、
  * 海岸线抗锯齿裁剪，并在跨境瓦片无缝合成 Apple 原厂境外/港澳台像素，编码为 Apple weather-map2 16-bit 灰度 agr PNG。
  * @param {{ z: number, x: number, y: number, size?: number, gridValues: Float32Array | Uint16Array, landMask?: ReturnType<typeof rasterizeMainlandLandMask>, applePixels?: Uint8Array | null }} input
  * @returns {Promise<{ png: Uint8Array, minAqi: number, maxAqi: number, nonZeroPixels: number }>}
@@ -890,78 +853,41 @@ export async function renderAqiTilePng({ z, x, y, size = 512, gridValues, landMa
         }
     }
 
-    // 预计算 X 方向经度、网格索引与噪声哈希/五次插值权重，消除内层循环重复 Math.floor 与多项式计算
-    // z<=4 单像素即 >= 4 km，跳过低于奈奎斯特采样率的第二高频八度（~4 km），减少 50% 噪声开销并消除混叠
-    const useSecondOctave = z >= 5;
-    const lonArr = new Float64Array(valGridSize);
-    const gcArr = new Int32Array(valGridSize);
-    const lonW1y0 = new Int32Array(valGridSize);
-    const lonW1y1 = new Int32Array(valGridSize);
-    const lonW1v = new Float32Array(valGridSize);
-    const lonF1y0 = new Int32Array(valGridSize);
-    const lonF1y1 = new Int32Array(valGridSize);
-    const lonF1v = new Float32Array(valGridSize);
-    const lonW2y0 = useSecondOctave ? new Int32Array(valGridSize) : null;
-    const lonW2y1 = useSecondOctave ? new Int32Array(valGridSize) : null;
-    const lonW2v = useSecondOctave ? new Float32Array(valGridSize) : null;
-    const lonF2y0 = useSecondOctave ? new Int32Array(valGridSize) : null;
-    const lonF2y1 = useSecondOctave ? new Int32Array(valGridSize) : null;
-    const lonF2v = useSecondOctave ? new Float32Array(valGridSize) : null;
-
-    const invW1Lon = 1 / 0.22;
-    const invW2Lon = 1 / 0.075;
-    const invF1Lon = 1 / 0.065;
-    const invF2Lon = 1 / 0.028;
+    // 预计算 X 方向 Catmull-Rom 经度列索引与三次权重，彻底消除内层循环重复乘法与伪随机噪声开销
+    const colC0 = new Int32Array(valGridSize);
+    const colC1 = new Int32Array(valGridSize);
+    const colC2 = new Int32Array(valGridSize);
+    const colC3 = new Int32Array(valGridSize);
+    const colW0 = new Float32Array(valGridSize);
+    const colW1 = new Float32Array(valGridSize);
+    const colW2 = new Float32Array(valGridSize);
+    const colW3 = new Float32Array(valGridSize);
 
     let firstValidGx = valGridSize;
     let lastValidGx = -1;
     for (let gx = 0; gx < valGridSize; gx++) {
         const lon = bounds.west + gx * dLon;
-        lonArr[gx] = lon;
         if (lon < 72.0 || lon > 137.0) continue;
         if (firstValidGx === valGridSize) firstValidGx = gx;
         lastValidGx = gx;
 
-        let gc = Math.floor((lon - GRID_LON_MIN) * GRID_INV_STEP);
-        if (gc < 0) gc = 0;
-        else if (gc > GRID_MAX_C) gc = GRID_MAX_C;
-        gcArr[gx] = gc;
+        let fc = (lon - GRID_LON_MIN) * GRID_INV_STEP;
+        if (fc < 0) fc = 0;
+        else if (fc > GRID_MAX_FC) fc = GRID_MAX_FC;
+        const c1 = fc | 0;
+        const tc = fc - c1;
+        const tc2 = tc * tc;
+        const tc3 = tc2 * tc;
 
-        let q = lon * invW1Lon;
-        let i0 = Math.floor(q);
-        let f = q - i0;
-        lonW1y0[gx] = Math.imul(i0, HASH_Y_MUL);
-        lonW1y1[gx] = Math.imul(i0 + 1, HASH_Y_MUL);
-        lonW1v[gx] = f * f * f * (f * (f * 6 - 15) + 10);
-
-        q = lon * invF1Lon;
-        i0 = Math.floor(q);
-        f = q - i0;
-        lonF1y0[gx] = Math.imul(i0, HASH_Y_MUL);
-        lonF1y1[gx] = Math.imul(i0 + 1, HASH_Y_MUL);
-        lonF1v[gx] = f * f * f * (f * (f * 6 - 15) + 10);
-
-        if (useSecondOctave) {
-            q = lon * invW2Lon;
-            i0 = Math.floor(q);
-            f = q - i0;
-            lonW2y0[gx] = Math.imul(i0, HASH_Y_MUL);
-            lonW2y1[gx] = Math.imul(i0 + 1, HASH_Y_MUL);
-            lonW2v[gx] = f * f * f * (f * (f * 6 - 15) + 10);
-
-            q = lon * invF2Lon;
-            i0 = Math.floor(q);
-            f = q - i0;
-            lonF2y0[gx] = Math.imul(i0, HASH_Y_MUL);
-            lonF2y1[gx] = Math.imul(i0 + 1, HASH_Y_MUL);
-            lonF2v[gx] = f * f * f * (f * (f * 6 - 15) + 10);
-        }
+        colC0[gx] = c1 > 0 ? c1 - 1 : 0;
+        colC1[gx] = c1;
+        colC2[gx] = c1 + 1 < GRID_COLS ? c1 + 1 : GRID_COLS - 1;
+        colC3[gx] = c1 + 2 < GRID_COLS ? c1 + 2 : GRID_COLS - 1;
+        colW0[gx] = -0.5 * tc + tc2 - 0.5 * tc3;
+        colW1[gx] = 1 - 2.5 * tc2 + 1.5 * tc3;
+        colW2[gx] = 0.5 * tc + 2 * tc2 - 1.5 * tc3;
+        colW3[gx] = -0.5 * tc2 + 0.5 * tc3;
     }
-
-    const invW1Lat = 1 / 0.18;
-    const invW2Lat = 1 / 0.060;
-    const invF1Lat = 1 / 0.052;
-    const invF2Lat = 1 / 0.022;
 
     const scale2z = 2 ** z;
     const vgScaleN = (2 * Math.PI * step) / scale2z;
@@ -978,138 +904,60 @@ export async function renderAqiTilePng({ z, x, y, size = 512, gridValues, landMa
             if (lat < 17.0 || lat > 55.5) continue;
 
             const rowOff = gy * valGridSize;
-            let gr = Math.floor((lat - GRID_LAT_MIN) * GRID_INV_STEP);
-            if (gr < 0) gr = 0;
-            else if (gr > GRID_MAX_R) gr = GRID_MAX_R;
-            const gRow0 = gr * GRID_COLS;
-            const gRow1 = gRow0 + GRID_COLS;
+            let fr = (lat - GRID_LAT_MIN) * GRID_INV_STEP;
+            if (fr < 0) fr = 0;
+            else if (fr > GRID_MAX_FR) fr = GRID_MAX_FR;
+            const r1 = fr | 0;
+            const tr = fr - r1;
+            const tr2 = tr * tr;
+            const tr3 = tr2 * tr;
+            const v0w = -0.5 * tr + tr2 - 0.5 * tr3;
+            const v1w = 1 - 2.5 * tr2 + 1.5 * tr3;
+            const v2w = 0.5 * tr + 2 * tr2 - 1.5 * tr3;
+            const v3w = -0.5 * tr2 + 0.5 * tr3;
 
-            let q = lat * invW1Lat;
-            let i0 = Math.floor(q);
-            let f = q - i0;
-            const latW1x0 = Math.imul(i0, HASH_X_MUL);
-            const latW1x1 = Math.imul(i0 + 1, HASH_X_MUL);
-            const latW1u = f * f * f * (f * (f * 6 - 15) + 10);
-
-            q = lat * invF1Lat;
-            i0 = Math.floor(q);
-            f = q - i0;
-            const latF1x0 = Math.imul(i0, HASH_X_MUL);
-            const latF1x1 = Math.imul(i0 + 1, HASH_X_MUL);
-            const latF1u = f * f * f * (f * (f * 6 - 15) + 10);
-
-            let latW2x0 = 0;
-            let latW2x1 = 0;
-            let latW2u = 0;
-            let latF2x0 = 0;
-            let latF2x1 = 0;
-            let latF2u = 0;
-            if (useSecondOctave) {
-                q = lat * invW2Lat;
-                i0 = Math.floor(q);
-                f = q - i0;
-                latW2x0 = Math.imul(i0, HASH_X_MUL);
-                latW2x1 = Math.imul(i0 + 1, HASH_X_MUL);
-                latW2u = f * f * f * (f * (f * 6 - 15) + 10);
-
-                q = lat * invF2Lat;
-                i0 = Math.floor(q);
-                f = q - i0;
-                latF2x0 = Math.imul(i0, HASH_X_MUL);
-                latF2x1 = Math.imul(i0 + 1, HASH_X_MUL);
-                latF2u = f * f * f * (f * (f * 6 - 15) + 10);
-            }
+            const r0 = (r1 > 0 ? r1 - 1 : 0) * GRID_COLS;
+            const r1o = r1 * GRID_COLS;
+            const r2 = (r1 + 1 < GRID_ROWS ? r1 + 1 : GRID_ROWS - 1) * GRID_COLS;
+            const r3 = (r1 + 2 < GRID_ROWS ? r1 + 2 : GRID_ROWS - 1) * GRID_COLS;
 
             for (let gx = firstValidGx; gx <= lastValidGx; gx++) {
                 if (activeVal && activeVal[rowOff + gx] === 0) continue;
 
-                const lon = lonArr[gx];
-                const y1a = lonW1y0[gx];
-                const y1b = lonW1y1[gx];
-                const v1 = lonW1v[gx];
+                const c0 = colC0[gx];
+                const c1 = colC1[gx];
+                const c2 = colC2[gx];
+                const c3 = colC3[gx];
+                const w0 = colW0[gx];
+                const w1 = colW1[gx];
+                const w2 = colW2[gx];
+                const w3 = colW3[gx];
 
-                let wLat;
-                let wLon;
-                if (useSecondOctave) {
-                    const y2a = lonW2y0[gx];
-                    const y2b = lonW2y1[gx];
-                    const v2 = lonW2v[gx];
-                    wLat = lat + (0.52 * smoothNoisePrecomputed(latW1x0, latW1x1, latW1u, y1a, y1b, v1, SEED_101) + 0.48 * smoothNoisePrecomputed(latW2x0, latW2x1, latW2u, y2a, y2b, v2, SEED_211)) * 0.025;
-                    wLon = lon + (0.52 * smoothNoisePrecomputed(latW1x0, latW1x1, latW1u, y1a, y1b, v1, SEED_307) + 0.48 * smoothNoisePrecomputed(latW2x0, latW2x1, latW2u, y2a, y2b, v2, SEED_409)) * 0.031;
-                } else {
-                    wLat = lat + smoothNoisePrecomputed(latW1x0, latW1x1, latW1u, y1a, y1b, v1, SEED_101) * 0.016;
-                    wLon = lon + smoothNoisePrecomputed(latW1x0, latW1x1, latW1u, y1a, y1b, v1, SEED_307) * 0.020;
-                }
-
-                // 内联锐化 Cardinal/Catmull-Rom 双三次采样（s=0.62：权和严格恒为 1 保持平场零漂移，边界过渡更利落）
-                let fr = (wLat - GRID_LAT_MIN) * GRID_INV_STEP;
-                if (fr < 0) fr = 0;
-                else if (fr > GRID_MAX_FR) fr = GRID_MAX_FR;
-                let fc = (wLon - GRID_LON_MIN) * GRID_INV_STEP;
-                if (fc < 0) fc = 0;
-                else if (fc > GRID_MAX_FC) fc = GRID_MAX_FC;
-
-                const r1 = fr | 0;
-                const c1 = fc | 0;
-                const tr = fr - r1;
-                const tc = fc - c1;
-                const tc2 = tc * tc;
-                const tc3 = tc2 * tc;
-                const w0 = -0.62 * tc + 1.24 * tc2 - 0.62 * tc3;
-                const w1 = 1 - 2.38 * tc2 + 1.38 * tc3;
-                const w2 = 0.62 * tc + 1.76 * tc2 - 1.38 * tc3;
-                const w3 = -0.62 * tc2 + 0.62 * tc3;
-
-                const c0 = c1 > 0 ? c1 - 1 : 0;
-                const c2 = c1 + 1 < GRID_COLS ? c1 + 1 : GRID_COLS - 1;
-                const c3 = c1 + 2 < GRID_COLS ? c1 + 2 : GRID_COLS - 1;
-
-                const r0 = (r1 > 0 ? r1 - 1 : 0) * GRID_COLS;
-                const r1o = r1 * GRID_COLS;
-                const r2 = (r1 + 1 < GRID_ROWS ? r1 + 1 : GRID_ROWS - 1) * GRID_COLS;
-                const r3 = (r1 + 2 < GRID_ROWS ? r1 + 2 : GRID_ROWS - 1) * GRID_COLS;
+                const g11 = gridValues[r1o + c1];
+                const g12 = gridValues[r1o + c2];
+                const g21 = gridValues[r2 + c1];
+                const g22 = gridValues[r2 + c2];
 
                 const q0 = gridValues[r0 + c0] * w0 + gridValues[r0 + c1] * w1 + gridValues[r0 + c2] * w2 + gridValues[r0 + c3] * w3;
-                const q1 = gridValues[r1o + c0] * w0 + gridValues[r1o + c1] * w1 + gridValues[r1o + c2] * w2 + gridValues[r1o + c3] * w3;
-                const q2 = gridValues[r2 + c0] * w0 + gridValues[r2 + c1] * w1 + gridValues[r2 + c2] * w2 + gridValues[r2 + c3] * w3;
+                const q1 = gridValues[r1o + c0] * w0 + g11 * w1 + g12 * w2 + gridValues[r1o + c3] * w3;
+                const q2 = gridValues[r2 + c0] * w0 + g21 * w1 + g22 * w2 + gridValues[r2 + c3] * w3;
                 const q3 = gridValues[r3 + c0] * w0 + gridValues[r3 + c1] * w1 + gridValues[r3 + c2] * w2 + gridValues[r3 + c3] * w3;
 
-                const tr2 = tr * tr;
-                const tr3 = tr2 * tr;
-                const v0w = -0.62 * tr + 1.24 * tr2 - 0.62 * tr3;
-                const v1w = 1 - 2.38 * tr2 + 1.38 * tr3;
-                const v2w = 0.62 * tr + 1.76 * tr2 - 1.38 * tr3;
-                const v3w = -0.62 * tr2 + 0.62 * tr3;
-                let aqi = (q0 * v0w + q1 * v1w + q2 * v2w + q3 * v3w) * unitScale;
+                // 严格 2×2 局部单调限幅 Catmull-Rom：既保丝滑 C1 曲线，又杜绝高反差陡坡（如乌鲁木齐 313→25）产生过冲黑洞或振铃环
+                let rawVal = q0 * v0w + q1 * v1w + q2 * v2w + q3 * v3w;
+                let lo = g11 < g12 ? g11 : g12;
+                if (g21 < lo) lo = g21;
+                if (g22 < lo) lo = g22;
+                let hi = g11 > g12 ? g11 : g12;
+                if (g21 > hi) hi = g21;
+                if (g22 > hi) hi = g22;
+                if (rawVal < lo) rawVal = lo;
+                else if (rawVal > hi) rawVal = hi;
+
+                let aqi = rawVal * unitScale;
                 if (aqi < 0) aqi = 0;
                 else if (aqi > 500) aqi = 500;
                 else if (!(aqi >= 0)) aqi = 45;
-
-                // 局部活跃度门控细尺度有机微肌理（常数场 localSpan=0 零改动，去雾感且贴近苹果原厂细粒度）
-                const gc = gcArr[gx];
-                const v00 = gridValues[gRow0 + gc];
-                const v01 = gridValues[gRow0 + gc + 1];
-                const v10 = gridValues[gRow1 + gc];
-                const v11 = gridValues[gRow1 + gc + 1];
-                let lo = v00 < v01 ? v00 : v01;
-                if (v10 < lo) lo = v10;
-                if (v11 < lo) lo = v11;
-                let hi = v00 > v01 ? v00 : v01;
-                if (v10 > hi) hi = v10;
-                if (v11 > hi) hi = v11;
-                const localSpan = (hi - lo) * unitScale;
-
-                if (localSpan > 0.05 && aqi > 4) {
-                    const activity = localSpan >= 1.6 ? 1 : (localSpan - 0.05) / 1.55;
-                    const fine = useSecondOctave
-                        ? 0.60 * smoothNoisePrecomputed(latF1x0, latF1x1, latF1u, lonF1y0[gx], lonF1y1[gx], lonF1v[gx], SEED_521) +
-                          0.40 * smoothNoisePrecomputed(latF2x0, latF2x1, latF2u, lonF2y0[gx], lonF2y1[gx], lonF2v[gx], SEED_631)
-                        : smoothNoisePrecomputed(latF1x0, latF1x1, latF1u, lonF1y0[gx], lonF1y1[gx], lonF1v[gx], SEED_521) * 0.85;
-                    const fineAmp = Math.min(4.8, 1.4 + 0.030 * aqi) * activity;
-                    aqi += fine * fineAmp;
-                    if (aqi < 0) aqi = 0;
-                    else if (aqi > 500) aqi = 500;
-                }
 
                 const byteVal = aqi * scaleToByte;
                 valGrid[rowOff + gx] = byteVal;

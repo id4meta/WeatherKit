@@ -1690,6 +1690,23 @@ test("V11 offlineMode & foreground CNEMC wait avoid 500ms CAMS drop, mid-mountai
     const changbaiVal = sampleGlobalAqiBicubic(neGrid, 42.0, 128.05);
     assert.ok(changbaiVal < 62, `Changbai mountain ridge (${changbaiVal.toFixed(1)}) must carve clean green channel through 92 haze`);
 
+    // 2b. Unmonitored high-altitude Tibetan Plateau (Changtang ~5000m at 33.5, 86.0) must stay clean (< 42)
+    //     even when lowland eastern stations average > 130 AQI, and monotone-clamped Catmull-Rom must never overshoot steep cliffs!
+    const pollutedEast = [
+        { lat: 39.90, lon: 116.40, aqi: 150 },
+        { lat: 34.75, lon: 113.62, aqi: 145 },
+        { lat: 31.23, lon: 121.47, aqi: 130 },
+        { lat: 43.83, lon: 87.62, aqi: 310 },
+        { lat: 43.55, lon: 87.45, aqi: 25 },
+    ];
+    const eastGrid = interpolateStationsToFineGrid(pollutedEast, { official: true });
+    const changtangVal = sampleGlobalAqiBicubic(eastGrid, 33.5, 86.0);
+    assert.ok(changtangVal < 45, `High-altitude unmonitored Tibet (${changtangVal.toFixed(1)}) must NOT inherit polluted eastern globalMean`);
+    let gridMaxAqi = 0;
+    for (let i = 0; i < eastGrid.length; i++) if (eastGrid[i] > gridMaxAqi) gridMaxAqi = eastGrid[i];
+    const urumqiTile = await renderAqiTilePng({ z: 5, x: 23, y: 11, size: 256, gridValues: eastGrid });
+    assert.ok(urumqiTile.maxAqi <= gridMaxAqi + 2.5, `Monotone-clamped Catmull-Rom must NOT overshoot steep 310->25 cliff (tile max=${urumqiTile.maxAqi.toFixed(1)}, grid max=${gridMaxAqi.toFixed(1)})`);
+
     // 3. Slow CNEMC (~620ms > 500ms headstart) without WAQI/QW must NEVER drop into CAMS in either offlineMode or foreground mode
     const origFetch = globalThis.fetch;
     const nowMs = Date.parse("2026-12-29T06:00:00Z");
