@@ -71,6 +71,7 @@ export async function runPrebuild(argv = process.argv.slice(2), env = process.en
               qweatherToken,
               prebuiltGridUrl: "",
               cache: undefined,
+              offlineMode: true,
           });
 
     if (!grid?.values || grid.values.length !== AQI_GRID_SPEC.ROWS * AQI_GRID_SPEC.COLS) {
@@ -123,6 +124,8 @@ export async function runPrebuild(argv = process.argv.slice(2), env = process.en
         meanAqi,
         sha256,
         buildMs: Date.now() - startedAt,
+        hasWaqiToken: Boolean(waqiToken),
+        hasQWeatherToken: Boolean(qweatherToken),
     };
 
     if (!opts.dryRun) {

@@ -4,6 +4,14 @@ on:
   schedule:
     - cron: '*/30 * * * *'
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'scripts/prebuild-aqi-grid.mjs'
+      - '.github/workflows/prebuild-aqi-grid.yml'
+      - 'src/function/aqiTileGrid.mjs'
+      - 'src/function/aqiTileGridStore.mjs'
+      - 'src/function/chinaElevationDem.mjs'
 
 permissions:
   contents: write

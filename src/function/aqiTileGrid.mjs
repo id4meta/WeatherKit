@@ -322,12 +322,11 @@ function getSmoothChinaDem(activeMask) {
     if (smoothDemCache) return smoothDemCache;
     const { elev: rawElev, prominence: rawProm } = getChinaElevationDem();
     const { LAT_MIN, LON_MIN, STEP, ROWS, COLS } = AQI_GRID_SPEC;
-    // V10.1 锐利地形阻隔 + 高速冷启动 DEM：
-    // - 1 次轻量平滑保留真实 11–20 km 山麓/河谷边界；
-    // - 35 km 宏观地形基线改在 2× 降采样网（188×321）执行 2 次平滑再双线性采样，数学等价且省 ~80% CPU；
-    // - 涡旋噪声行参数外提，跳过境外海域格点，大幅压低 Workers 冷启动 CPU。
-    const elev = smoothDemField2D(rawElev, ROWS, COLS, 1);
-    const prominence = smoothDemField2D(rawProm, ROWS, COLS, 1);
+    // V11 高清地形降尺度 DEM（保持全精度 0.1° 山脊与双尺度河谷起伏）：
+    // - 保留未平滑的 rawElev 与 rawProm（prominence 自身已采用 3×3 平滑山谷基底），完整保留 11 km 小兴安岭/完达山/太行/丘陵脊线；
+    // - 双尺度真实地形起伏：细尺度（elevSmooth1 - rawElev，11–25 km 树枝状河谷）+ 中尺度（macro - rawElev，25–55 km 盆地/山间谷地），
+    //   68% 真实地形 + 32% 细尺度 C2 大气涡旋微扰，彻底消除柔焦大斑并自然刻画沿山谷/山脊的洁净缝隙。
+    const elevSmooth1 = smoothDemField2D(rawElev, ROWS, COLS, 1);
 
     const mRows = (ROWS + 1) >> 1;
     const mCols = (COLS + 1) >> 1;
@@ -341,16 +340,16 @@ function getSmoothChinaDem(activeMask) {
         for (let mc = 0; mc < mCols; mc++) {
             const sc = mc << 1;
             const sc1 = sc + 1 < COLS ? sc + 1 : sc;
-            macroRaw[mOff + mc] = 0.25 * (elev[o0 + sc] + elev[o0 + sc1] + elev[o1 + sc] + elev[o1 + sc1]);
+            macroRaw[mOff + mc] = 0.25 * (elevSmooth1[o0 + sc] + elevSmooth1[o0 + sc1] + elevSmooth1[o1 + sc] + elevSmooth1[o1 + sc1]);
         }
     }
     const elevMacroHalf = smoothDemField2D(macroRaw, mRows, mCols, 2);
     const microField = new Float32Array(ROWS * COLS);
 
-    const invLatA = 1 / 0.38;
-    const invLonA = 1 / 0.48;
-    const invLatB = 1 / 0.16;
-    const invLonB = 1 / 0.20;
+    const invLatA = 1 / 0.32;
+    const invLonA = 1 / 0.40;
+    const invLatB = 1 / 0.13;
+    const invLonB = 1 / 0.16;
     const mMaxR = mRows - 1;
     const mMaxC = mCols - 1;
 
@@ -404,8 +403,12 @@ function getSmoothChinaDem(activeMask) {
             const macro =
                 (elevMacroHalf[mRow0 + mc0] * (1 - mtc) + elevMacroHalf[mRow0 + mc1] * mtc) * (1 - mtr) +
                 (elevMacroHalf[mRow1 + mc0] * (1 - mtc) + elevMacroHalf[mRow1 + mc1] * mtc) * mtr;
-            const dElev = macro - elev[idx];
-            const relief = dElev / (85 + Math.abs(dElev));
+            const curElev = rawElev[idx];
+            const dFine = elevSmooth1[idx] - curElev;
+            const reliefFine = dFine / (42 + Math.abs(dFine));
+            const dMed = macro - curElev;
+            const reliefMed = dMed / (75 + Math.abs(dMed));
+            const topoRelief = 0.55 * reliefFine + 0.45 * reliefMed;
 
             const ixA = cx0A[c];
             const uA = cuA[c];
@@ -423,11 +426,14 @@ function getSmoothChinaDem(activeMask) {
             const nB11 = hashGrid2D(iyB + 1, ixB + 1, 53);
             const nB = (nB00 + (nB10 - nB00) * vB) * (1 - uB) + (nB01 + (nB11 - nB01) * vB) * uB;
 
-            microField[idx] = 0.50 * relief + 0.50 * (0.60 * nA + 0.40 * nB);
+            const nCurl = 0.55 * nA + 0.45 * nB;
+            const reliefMag = topoRelief < 0 ? -topoRelief : topoRelief;
+            const topoWeight = 0.52 + 0.28 * (reliefMag > 0.4 ? 1 : reliefMag * 2.5);
+            microField[idx] = topoWeight * topoRelief + (1 - topoWeight) * nCurl;
         }
     }
 
-    smoothDemCache = { elev, prominence, microField };
+    smoothDemCache = { elev: rawElev, prominence: rawProm, microField };
     return smoothDemCache;
 }
 
@@ -623,7 +629,7 @@ function qwBundleCacheKey(endpoint) {
     return `${QW_BUNDLE_CACHE_PREFIX}${encodeURIComponent(endpoint)}`;
 }
 
-async function fetchSingleQWeatherStationDirect({ endpoint, headers, breakerKey, lat, lon, now }) {
+async function fetchSingleQWeatherStationDirect({ endpoint, headers, breakerKey, lat, lon, now, timeoutMs = AQI_GRID_LIMITS.QWEATHER_TIMEOUT_MS }) {
     const nowMs = now();
     const breakerUntil = qwBreaker.get(breakerKey);
     if (breakerUntil && nowMs < breakerUntil) return undefined;
@@ -631,7 +637,7 @@ async function fetchSingleQWeatherStationDirect({ endpoint, headers, breakerKey,
 
     const url = `${endpoint}/airquality/v1/current/${lat.toFixed(2)}/${lon.toFixed(2)}`;
     try {
-        const response = await fetchWithTimeoutCompat({ url, headers }, AQI_GRID_LIMITS.QWEATHER_TIMEOUT_MS);
+        const response = await fetchWithTimeoutCompat({ url, headers }, timeoutMs);
         const status = Number(response?.statusCode ?? response?.status);
         if (status === 429 || status === 403) {
             boundedMapSet(qwBreaker, breakerKey, now() + AQI_GRID_LIMITS.BREAKER_TTL_MS, MAX_BREAKER_ENTRIES);
@@ -663,7 +669,7 @@ async function fetchSingleQWeatherStationDirect({ endpoint, headers, breakerKey,
     }
 }
 
-async function fetchQWeatherCalibrationPoints({ qweatherHost, qweatherToken, cache, waitUntil, now, extraPoints }) {
+async function fetchQWeatherCalibrationPoints({ qweatherHost, qweatherToken, cache, waitUntil, now, extraPoints, timeoutMs = AQI_GRID_LIMITS.QWEATHER_TIMEOUT_MS }) {
     const anchors = [];
     if (qweatherToken) {
         const endpoint = `https://${sanitizeQWeatherHost(qweatherHost)}`;
@@ -709,6 +715,7 @@ async function fetchQWeatherCalibrationPoints({ qweatherHost, qweatherToken, cac
                         lat: st.lat,
                         lon: st.lon,
                         now,
+                        timeoutMs,
                     });
                     if (aqi !== undefined) fetched.push({ lat: st.lat, lon: st.lon, aqi });
                 }
@@ -849,7 +856,7 @@ export async function fetchCnemcChinaStations({ now = Date.now, timeoutMs = AQI_
  * @param {{ waqiToken: string, now?: () => number }} opts
  * @returns {Promise<Array<{ lat: number, lon: number, aqi: number }>>}
  */
-export async function fetchWaqiChinaStations({ waqiToken, now = Date.now }) {
+export async function fetchWaqiChinaStations({ waqiToken, now = Date.now, timeoutMs = AQI_GRID_LIMITS.WAQI_TIMEOUT_MS }) {
     const token = typeof waqiToken === "string" ? waqiToken.trim() : "";
     if (!token) return [];
     const breakerKey = `waqi#${tokenShortHash(token)}`;
@@ -869,7 +876,7 @@ export async function fetchWaqiChinaStations({ waqiToken, now = Date.now }) {
         const url = `${WAQI_MAP_BOUNDS_ENDPOINT}?latlng=${bounds}&networks=official&token=${encodeURIComponent(token)}`;
         for (let attempt = 0; attempt < 2; attempt++) {
             try {
-                const res = await fetchWithTimeoutCompat({ url }, AQI_GRID_LIMITS.WAQI_TIMEOUT_MS);
+                const res = await fetchWithTimeoutCompat({ url }, timeoutMs);
                 const status = Number(res?.statusCode ?? res?.status);
                 if (status === 401 || status === 403) {
                     authErrorCount++;
@@ -1180,9 +1187,9 @@ export function interpolateStationsToFineGrid(stations, { official = false, skip
         bgCoarse[i] = (cvBlur[i] + 0.002 * globalMean) / (cwBlur[i] + 0.002);
     }
 
-    // 2. V10.1 陡峭局部主导地形核（去雾 + 稀疏高原地形塑形）：
-    // p=6 陡峭城市核（11 km）+ 压低长尾羽流（26 km, gain 0.16），将相邻污染区模糊过渡带从 ~40 km 压缩到 ~13 km，
-    // 70 m 地形软膝与 0.095 阻隔斜率使青藏/新疆稀疏区单站受真实山脊塑形，避免孤立大圆斑。
+    // 2. V11 紧致城市热点核 + 敏锐丘陵/山脉地形阻隔：
+    // p=6 陡峭城市核（9.5 km）+ 低尾羽流（22 km, gain 0.13）让城市热点像东京原厂核一样紧凑锐利，
+    // 55 m 地形软膝 + 0.115 阻隔斜率使小兴安岭/完达山/太行/江南丘陵自然切分盆地雾霾与山地洁净空气。
     const wAcc = new Float32Array(totalCells);
     const vAcc = new Float32Array(totalCells);
     const wNear = new Float32Array(totalCells);
@@ -1190,13 +1197,13 @@ export function interpolateStationsToFineGrid(stations, { official = false, skip
     const rMaxKm = 105;
     const rMaxSq = rMaxKm * rMaxKm;
     const invRMaxSq = 1 / rMaxSq;
-    const elevDeadzone = 70;
-    const barrierKmPerM = 0.095;
-    const invCoreSq = 1 / (11 * 11);
-    const invPlumeSq = 1 / (26 * 26);
-    const coreGain = 3.2;
-    const plumeGain = 0.16;
-    const bgPrior = 0.03;
+    const elevDeadzone = 55;
+    const barrierKmPerM = 0.115;
+    const invCoreSq = 1 / (9.5 * 9.5);
+    const invPlumeSq = 1 / (22 * 22);
+    const coreGain = 3.6;
+    const plumeGain = 0.13;
+    const bgPrior = 0.025;
 
     const cellLatKm = STEP * 110.574;
     const radRows = Math.ceil(rMaxKm / cellLatKm);
@@ -1285,20 +1292,25 @@ export function interpolateStationsToFineGrid(stations, { official = false, skip
             let val = (vAcc[idx] + bgPrior * bg) / (wAcc[idx] + bgPrior);
 
             const prom = prominence[idx];
-            if (prom > 260 && val > 22) {
-                const anchor = wNear[idx] / (wNear[idx] + 0.35);
-                const ridgeClean = Math.exp(-(prom - 260) / 1300);
-                const factor = anchor + (1 - anchor) * (0.42 + 0.58 * ridgeClean);
-                val = 22 + (val - 22) * factor;
+            if (prom > 75 && val > 24) {
+                // V11 树枝状山脊洁净雕刻：从 75m 中低山脊开始生效（覆盖小兴安岭/张广才岭/完达山/丘陵脊线），
+                // 按区域雾霾强度平滑门控（洁净平原零偏移、黄橙污染区刻出清晰的深绿山脉缝隙），监测站点处强锚定保真。
+                const anchor = wNear[idx] / (wNear[idx] + 0.25);
+                const hazeGate = val <= 38
+                    ? 0.22 * ((val - 24) / 14)
+                    : Math.min(1, 0.22 + 0.78 * ((val - 38) / 28));
+                const ridgeClean = Math.exp(-(prom - 75) / 520);
+                const ridgeDrop = (1 - anchor) * hazeGate * (1 - (0.28 + 0.72 * ridgeClean));
+                val = 24 + (val - 24) * (1 - ridgeDrop);
             }
 
-            // V10 站点锁定零均值有机肌理（真实中尺度谷脊起伏 + 双八度 C2 平滑大气涡旋）：
-            // 站点处强衰减（< ±1.0 AQI 保真），插值空白区适度放大至 ±3.5..7 AQI，与渲染层域扭曲联动呈现自然层次
+            // V11 站点锁定双尺度谷脊地形肌理（68% 真实河谷/盆地起伏 + 32% C2 细尺度大气涡旋）：
+            // 站点处强衰减（< ±1.0 AQI 保真），站间区域随地形与污染梯度形成自然山谷脉络，彻底打破喷枪雾感。
             if (val > 4) {
-                const stationAnchor = wNear[idx] / (wNear[idx] + 0.65);
-                const interpGap = 1 - 0.86 * stationAnchor;
+                const stationAnchor = wNear[idx] / (wNear[idx] + 0.55);
+                const interpGap = 1 - 0.88 * stationAnchor;
                 const lowFade = val < 10 ? (val - 4) / 6 : 1;
-                const amp = Math.min(8.5, 3.8 + 0.06 * val) * interpGap * lowFade;
+                const amp = Math.min(14.0, 3.6 + 0.105 * val) * interpGap * lowFade;
                 val += microField[idx] * amp;
             }
 
@@ -1665,12 +1677,31 @@ export function fuseWaqiWithQWeatherStations(waqiStations, qwStations) {
 
 function upsampleCoarseToFineGrid(coarseValues) {
     const { LAT_MIN, LON_MIN, STEP, ROWS, COLS } = AQI_GRID_SPEC;
+    const activeMask = getFineActiveMask();
+    const { prominence, microField } = getSmoothChinaDem(activeMask);
     const fine = new Float32Array(ROWS * COLS);
     for (let r = 0; r < ROWS; r++) {
         const lat = LAT_MIN + r * STEP;
         const rowOff = r * COLS;
         for (let c = 0; c < COLS; c++) {
-            fine[rowOff + c] = sampleCoarseBicubic(coarseValues, lat, LON_MIN + c * STEP);
+            const idx = rowOff + c;
+            let val = sampleCoarseBicubic(coarseValues, lat, LON_MIN + c * STEP);
+            if (activeMask[idx] === 1 && val > 24) {
+                const prom = prominence[idx];
+                if (prom > 75) {
+                    const hazeGate = val <= 38
+                        ? 0.22 * ((val - 24) / 14)
+                        : Math.min(1, 0.22 + 0.78 * ((val - 38) / 28));
+                    const ridgeClean = Math.exp(-(prom - 75) / 560);
+                    const ridgeDrop = hazeGate * (1 - (0.34 + 0.66 * ridgeClean));
+                    val = 24 + (val - 24) * (1 - ridgeDrop);
+                }
+                const amp = Math.min(12.0, 3.2 + 0.085 * val);
+                val += microField[idx] * amp;
+                if (val < 0) val = 0;
+                else if (val > 500) val = 500;
+            }
+            fine[idx] = val;
         }
     }
     return fine;
@@ -1694,6 +1725,8 @@ export async function getGlobalChinaAqiGrid({
     prewarmMode = false,
     forceRebuild = false,
     swrBackground = false,
+    offlineMode = false,
+    cnemcTimeoutMs,
 } = {}) {
     const nowMs = now();
     const effectivePrebuiltUrl = typeof prebuiltGridUrl === "string" ? prebuiltGridUrl.trim() : resolvePrebuiltGridUrl();
@@ -1709,10 +1742,11 @@ export async function getGlobalChinaAqiGrid({
         }
 
         // Tier 1（主源）：并行检查边缘节点熔断与 L2 构建锁，杜绝多瓦片冷启动惊群打爆 WAQI 429；
-        // CNEMC 前台 500ms 抢跑窗口未返回时即并行起跑 WAQI + 和风（省 ~1.7s 亚太冷启动延迟）。
+        // CNEMC 前台 500ms 抢跑窗口未返回时即并行起跑 WAQI + 和风（省 ~1.7s 亚太冷启动延迟）；
+        // 离线预构建模式（GitHub Actions）跳过 500ms 截断，完整等待 CNEMC 1,500+ 国控真站（含 1 次自动重试）。
         const [cnemcBlocked, gotBuildLock] = await Promise.all([
-            isCnemcBlockedOnColo(cache, now()),
-            !background && cache ? tryAcquireGridBuildLock(cache, now(), waitUntil) : Promise.resolve(true),
+            offlineMode ? Promise.resolve(false) : isCnemcBlockedOnColo(cache, now()),
+            !background && !offlineMode && cache ? tryAcquireGridBuildLock(cache, now(), waitUntil) : Promise.resolve(true),
         ]);
         if (!gotBuildLock) {
             const peerGrid = await waitForPeerGridInL2(cache, now);
@@ -1723,9 +1757,11 @@ export async function getGlobalChinaAqiGrid({
         }
 
         const hasWaqi = typeof waqiToken === "string" && waqiToken.trim().length > 0;
+        const waqiTimeout = offlineMode ? 12000 : AQI_GRID_LIMITS.WAQI_TIMEOUT_MS;
+        const qwTimeout = offlineMode ? 8000 : AQI_GRID_LIMITS.QWEATHER_TIMEOUT_MS;
         const fetchTier2 = () => Promise.all([
-            hasWaqi ? fetchWaqiChinaStations({ waqiToken, now }) : Promise.resolve([]),
-            fetchQWeatherCalibrationPoints({ qweatherHost, qweatherToken, cache, waitUntil, now, extraPoints: cleanUserPins }),
+            hasWaqi ? fetchWaqiChinaStations({ waqiToken, now, timeoutMs: waqiTimeout }) : Promise.resolve([]),
+            fetchQWeatherCalibrationPoints({ qweatherHost, qweatherToken, cache, waitUntil, now, extraPoints: cleanUserPins, timeoutMs: qwTimeout }),
         ]);
 
         const cnemcStartMs = Date.now();
@@ -1734,30 +1770,48 @@ export async function getGlobalChinaAqiGrid({
         let pendingCnemcTask = null;
 
         if (!cnemcBlocked) {
-            let cnemcSettled = false;
-            const cnemcTask = fetchCnemcChinaStations({
-                now,
-                timeoutMs: background ? AQI_GRID_LIMITS.CNEMC_BG_TIMEOUT_MS : AQI_GRID_LIMITS.CNEMC_TIMEOUT_MS,
-                tripBreakerOnTimeout: background,
-            }).then(stations => {
-                cnemcSettled = true;
-                cnemcStations = stations;
-                return stations;
-            });
-
-            if (background) {
-                await cnemcTask;
+            if (offlineMode) {
+                const offlineCnemcTimeout = Number.isFinite(cnemcTimeoutMs) && cnemcTimeoutMs > 0 ? cnemcTimeoutMs : 18000;
+                for (let attempt = 0; attempt < 2; attempt++) {
+                    cnemcBreakerUntil = 0;
+                    cnemcConsecutiveTimeouts = 0;
+                    cnemcStations = await fetchCnemcChinaStations({
+                        now,
+                        timeoutMs: offlineCnemcTimeout,
+                        tripBreakerOnTimeout: false,
+                    });
+                    if (cnemcStations.length >= 400) break;
+                    if (attempt === 0) await new Promise(resolve => setTimeout(resolve, 1200));
+                }
             } else {
-                let headTimer;
-                const headstart = new Promise(resolve => {
-                    headTimer = setTimeout(() => resolve("headstart"), AQI_GRID_LIMITS.CNEMC_HEADSTART_MS);
+                let cnemcSettled = false;
+                const effectiveCnemcTimeout = Number.isFinite(cnemcTimeoutMs) && cnemcTimeoutMs > 0
+                    ? cnemcTimeoutMs
+                    : (background ? AQI_GRID_LIMITS.CNEMC_BG_TIMEOUT_MS : AQI_GRID_LIMITS.CNEMC_TIMEOUT_MS);
+                const cnemcTask = fetchCnemcChinaStations({
+                    now,
+                    timeoutMs: effectiveCnemcTimeout,
+                    tripBreakerOnTimeout: background,
+                }).then(stations => {
+                    cnemcSettled = true;
+                    cnemcStations = stations;
+                    return stations;
                 });
-                const outcome = await Promise.race([cnemcTask.then(() => "settled"), headstart]);
-                clearTimeout(headTimer);
-                if (outcome === "headstart" && !cnemcSettled) {
-                    // CNEMC 500ms 仍无响应（典型 HKG :18007 黑洞）：立即并行起跑 WAQI + 和风，不再串行干等 2.2s
-                    tier2Promise = fetchTier2();
-                    pendingCnemcTask = cnemcTask;
+
+                if (background) {
+                    await cnemcTask;
+                } else {
+                    let headTimer;
+                    const headstart = new Promise(resolve => {
+                        headTimer = setTimeout(() => resolve("headstart"), AQI_GRID_LIMITS.CNEMC_HEADSTART_MS);
+                    });
+                    const outcome = await Promise.race([cnemcTask.then(() => "settled"), headstart]);
+                    clearTimeout(headTimer);
+                    if (outcome === "headstart" && !cnemcSettled) {
+                        // CNEMC 500ms 仍无响应（典型 HKG :18007 黑洞）：立即并行起跑 WAQI + 和风，不再串行干等 2.2s
+                        tier2Promise = fetchTier2();
+                        pendingCnemcTask = cnemcTask;
+                    }
                 }
             }
         }
@@ -1766,7 +1820,7 @@ export async function getGlobalChinaAqiGrid({
 
         // 若后台 6s 探针仍失败或接口报 HTTP 错误，写入 2h 节点级 L2 熔断，后续 2h 零 CNEMC 阻塞；
         // 后台分支本身已在 waitUntil 内，必须直接 await 落盘，防止外层 waitUntil 提前结束取消内嵌写入。
-        if (!cnemcBlocked && !pendingCnemcTask && cnemcStations.length < 400 && (background || (cnemcBreakerUntil && now() < cnemcBreakerUntil))) {
+        if (!offlineMode && !cnemcBlocked && !pendingCnemcTask && cnemcStations.length < 400 && (background || (cnemcBreakerUntil && now() < cnemcBreakerUntil))) {
             await markCnemcBlockedOnColo(cache, now(), background ? undefined : waitUntil);
         }
 
@@ -1804,6 +1858,13 @@ export async function getGlobalChinaAqiGrid({
             const [waqiStations, qwResult] = await (tier2Promise ?? fetchTier2());
             const qwStations = qwResult.anchors;
             const userPins = qwResult.userPins;
+
+            // 若 Tier 2 无可用 WAQI 站点（如未配置 WAQI_TOKEN）且 CNEMC 仍在途，完整等待 CNEMC 结束再决定是否降级 CAMS，
+            // 杜绝 500ms 抢跑把仅需 ~900ms 即可返回的 1,600 站 CNEMC 白白丢弃。
+            if (cnemcStations.length < 400 && waqiStations.length < 40 && pendingCnemcTask) {
+                await pendingCnemcTask;
+                pendingCnemcTask = null;
+            }
 
             // 若并行抢跑期间 CNEMC 恰好成功返回，优先采用原生 CNEMC 国控网
             if (cnemcStations.length >= 400) {

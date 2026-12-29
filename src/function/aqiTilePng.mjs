@@ -810,17 +810,22 @@ export async function renderAqiTilePng({ z, x, y, size = 512, gridValues, landMa
     const invScale = cells / size;
     const isPowerDivisible = size % cells === 0;
     const pxPerCell = isPowerDivisible ? (size / cells) | 0 : 0;
-    const gxArr = new Int32Array(size);
-    const wxArr = new Float32Array(size);
-    for (let px = 0; px < size; px++) {
-        const fx = (px + 0.5) * invScale;
-        const g = fx >= cells ? cells - 1 : fx | 0;
-        gxArr[px] = g;
-        wxArr[px] = fx - g;
+    const isFull = mode === "full";
+    const hasApple = !isFull && applePixels instanceof Uint8Array && applePixels.byteLength === size * size * 2;
+    let gxArr = null;
+    let wxArr = null;
+    if (!isPowerDivisible || hasApple) {
+        gxArr = new Int32Array(size);
+        wxArr = new Float32Array(size);
+        for (let px = 0; px < size; px++) {
+            const fx = (px + 0.5) * invScale;
+            const g = fx >= cells ? cells - 1 : fx | 0;
+            gxArr[px] = g;
+            wxArr[px] = fx - g;
+        }
     }
 
     // 海岸/边界瓦片按陆地蒙版稀疏裁剪：海面与境外单元不进入域扭曲/双三次采样（像素结果 100% 比特等价）
-    const isFull = mode === "full";
     let activeVal = null;
     if (!isFull && inside < size * size * 0.85) {
         activeVal = new Uint8Array(valGridSize * valGridSize);
@@ -903,10 +908,10 @@ export async function renderAqiTilePng({ z, x, y, size = 512, gridValues, landMa
     const lonF2y1 = useSecondOctave ? new Int32Array(valGridSize) : null;
     const lonF2v = useSecondOctave ? new Float32Array(valGridSize) : null;
 
-    const invW1Lon = 1 / 0.28;
-    const invW2Lon = 1 / 0.105;
-    const invF1Lon = 1 / 0.095;
-    const invF2Lon = 1 / 0.048;
+    const invW1Lon = 1 / 0.22;
+    const invW2Lon = 1 / 0.075;
+    const invF1Lon = 1 / 0.065;
+    const invF2Lon = 1 / 0.028;
 
     let firstValidGx = valGridSize;
     let lastValidGx = -1;
@@ -953,10 +958,10 @@ export async function renderAqiTilePng({ z, x, y, size = 512, gridValues, landMa
         }
     }
 
-    const invW1Lat = 1 / 0.22;
-    const invW2Lat = 1 / 0.085;
-    const invF1Lat = 1 / 0.075;
-    const invF2Lat = 1 / 0.038;
+    const invW1Lat = 1 / 0.18;
+    const invW2Lat = 1 / 0.060;
+    const invF1Lat = 1 / 0.052;
+    const invF2Lat = 1 / 0.022;
 
     const scale2z = 2 ** z;
     const vgScaleN = (2 * Math.PI * step) / scale2z;
@@ -1029,14 +1034,14 @@ export async function renderAqiTilePng({ z, x, y, size = 512, gridValues, landMa
                     const y2a = lonW2y0[gx];
                     const y2b = lonW2y1[gx];
                     const v2 = lonW2v[gx];
-                    wLat = lat + (0.7 * smoothNoisePrecomputed(latW1x0, latW1x1, latW1u, y1a, y1b, v1, SEED_101) + 0.3 * smoothNoisePrecomputed(latW2x0, latW2x1, latW2u, y2a, y2b, v2, SEED_211)) * 0.044;
-                    wLon = lon + (0.7 * smoothNoisePrecomputed(latW1x0, latW1x1, latW1u, y1a, y1b, v1, SEED_307) + 0.3 * smoothNoisePrecomputed(latW2x0, latW2x1, latW2u, y2a, y2b, v2, SEED_409)) * 0.056;
+                    wLat = lat + (0.52 * smoothNoisePrecomputed(latW1x0, latW1x1, latW1u, y1a, y1b, v1, SEED_101) + 0.48 * smoothNoisePrecomputed(latW2x0, latW2x1, latW2u, y2a, y2b, v2, SEED_211)) * 0.025;
+                    wLon = lon + (0.52 * smoothNoisePrecomputed(latW1x0, latW1x1, latW1u, y1a, y1b, v1, SEED_307) + 0.48 * smoothNoisePrecomputed(latW2x0, latW2x1, latW2u, y2a, y2b, v2, SEED_409)) * 0.031;
                 } else {
-                    wLat = lat + smoothNoisePrecomputed(latW1x0, latW1x1, latW1u, y1a, y1b, v1, SEED_101) * 0.036;
-                    wLon = lon + smoothNoisePrecomputed(latW1x0, latW1x1, latW1u, y1a, y1b, v1, SEED_307) * 0.046;
+                    wLat = lat + smoothNoisePrecomputed(latW1x0, latW1x1, latW1u, y1a, y1b, v1, SEED_101) * 0.016;
+                    wLon = lon + smoothNoisePrecomputed(latW1x0, latW1x1, latW1u, y1a, y1b, v1, SEED_307) * 0.020;
                 }
 
-                // 内联 Catmull-Rom 双三次采样
+                // 内联锐化 Cardinal/Catmull-Rom 双三次采样（s=0.62：权和严格恒为 1 保持平场零漂移，边界过渡更利落）
                 let fr = (wLat - GRID_LAT_MIN) * GRID_INV_STEP;
                 if (fr < 0) fr = 0;
                 else if (fr > GRID_MAX_FR) fr = GRID_MAX_FR;
@@ -1050,10 +1055,10 @@ export async function renderAqiTilePng({ z, x, y, size = 512, gridValues, landMa
                 const tc = fc - c1;
                 const tc2 = tc * tc;
                 const tc3 = tc2 * tc;
-                const w0 = -0.5 * tc + tc2 - 0.5 * tc3;
-                const w1 = 1 - 2.5 * tc2 + 1.5 * tc3;
-                const w2 = 0.5 * tc + 2 * tc2 - 1.5 * tc3;
-                const w3 = -0.5 * tc2 + 0.5 * tc3;
+                const w0 = -0.62 * tc + 1.24 * tc2 - 0.62 * tc3;
+                const w1 = 1 - 2.38 * tc2 + 1.38 * tc3;
+                const w2 = 0.62 * tc + 1.76 * tc2 - 1.38 * tc3;
+                const w3 = -0.62 * tc2 + 0.62 * tc3;
 
                 const c0 = c1 > 0 ? c1 - 1 : 0;
                 const c2 = c1 + 1 < GRID_COLS ? c1 + 1 : GRID_COLS - 1;
@@ -1071,12 +1076,16 @@ export async function renderAqiTilePng({ z, x, y, size = 512, gridValues, landMa
 
                 const tr2 = tr * tr;
                 const tr3 = tr2 * tr;
-                let aqi = 0.5 * (2 * q1 + (-q0 + q2) * tr + (2 * q0 - 5 * q1 + 4 * q2 - q3) * tr2 + (-q0 + 3 * q1 - 3 * q2 + q3) * tr3) * unitScale;
+                const v0w = -0.62 * tr + 1.24 * tr2 - 0.62 * tr3;
+                const v1w = 1 - 2.38 * tr2 + 1.38 * tr3;
+                const v2w = 0.62 * tr + 1.76 * tr2 - 1.38 * tr3;
+                const v3w = -0.62 * tr2 + 0.62 * tr3;
+                let aqi = (q0 * v0w + q1 * v1w + q2 * v2w + q3 * v3w) * unitScale;
                 if (aqi < 0) aqi = 0;
                 else if (aqi > 500) aqi = 500;
                 else if (!(aqi >= 0)) aqi = 45;
 
-                // 局部活跃度门控平滑有机微肌理（常数场 localSpan=0 零改动）
+                // 局部活跃度门控细尺度有机微肌理（常数场 localSpan=0 零改动，去雾感且贴近苹果原厂细粒度）
                 const gc = gcArr[gx];
                 const v00 = gridValues[gRow0 + gc];
                 const v01 = gridValues[gRow0 + gc + 1];
@@ -1093,10 +1102,10 @@ export async function renderAqiTilePng({ z, x, y, size = 512, gridValues, landMa
                 if (localSpan > 0.05 && aqi > 4) {
                     const activity = localSpan >= 1.6 ? 1 : (localSpan - 0.05) / 1.55;
                     const fine = useSecondOctave
-                        ? 0.65 * smoothNoisePrecomputed(latF1x0, latF1x1, latF1u, lonF1y0[gx], lonF1y1[gx], lonF1v[gx], SEED_521) +
-                          0.35 * smoothNoisePrecomputed(latF2x0, latF2x1, latF2u, lonF2y0[gx], lonF2y1[gx], lonF2v[gx], SEED_631)
-                        : smoothNoisePrecomputed(latF1x0, latF1x1, latF1u, lonF1y0[gx], lonF1y1[gx], lonF1v[gx], SEED_521) * 0.8;
-                    const fineAmp = Math.min(4.2, 1.5 + 0.025 * aqi) * activity;
+                        ? 0.60 * smoothNoisePrecomputed(latF1x0, latF1x1, latF1u, lonF1y0[gx], lonF1y1[gx], lonF1v[gx], SEED_521) +
+                          0.40 * smoothNoisePrecomputed(latF2x0, latF2x1, latF2u, lonF2y0[gx], lonF2y1[gx], lonF2v[gx], SEED_631)
+                        : smoothNoisePrecomputed(latF1x0, latF1x1, latF1u, lonF1y0[gx], lonF1y1[gx], lonF1v[gx], SEED_521) * 0.85;
+                    const fineAmp = Math.min(4.8, 1.4 + 0.030 * aqi) * activity;
                     aqi += fine * fineAmp;
                     if (aqi < 0) aqi = 0;
                     else if (aqi > 500) aqi = 500;
@@ -1116,7 +1125,6 @@ export async function renderAqiTilePng({ z, x, y, size = 512, gridValues, landMa
     let minByte = 255;
     let maxByte = 0;
     let nonZeroPixels = 0;
-    const hasApple = !isFull && applePixels instanceof Uint8Array && applePixels.byteLength === size * size * 2;
     const rowBuf = new Float32Array(valGridSize);
 
     if (isFull && isPowerDivisible) {
@@ -1206,7 +1214,6 @@ export async function renderAqiTilePng({ z, x, y, size = 512, gridValues, landMa
                     if (a !== 0) {
                         raw[p] = a;
                         raw[p + 1] = v | 0;
-                        nonZeroPixels++;
                     }
                     v += dv;
                     p += 2;
@@ -1215,6 +1222,7 @@ export async function renderAqiTilePng({ z, x, y, size = 512, gridValues, landMa
         }
         minByte = gridMinByte;
         maxByte = gridMaxByte;
+        nonZeroPixels = inside;
     } else if (!hasApple) {
         // 无 Apple 境外底图时的单态快速路径：按行包络 [rowMinPx, rowMaxPx] 跳过纯海面像素与整行
         for (let py = 0; py < size; py++) {

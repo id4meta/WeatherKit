@@ -1664,3 +1664,70 @@ test("D8 border compositing sums complementary AA alphas to prevent 1px 50% seam
         globalThis.fetch = origFetch;
     }
 });
+
+test("V11 offlineMode & foreground CNEMC wait avoid 500ms CAMS drop, mid-mountain ridges carve clean channels, and borders stay >=0.004 deg dense", async () => {
+    // 1. High-density WGS-84 border polygon check (~0.004 deg DP simplification, >= 6500 total vertices)
+    const polys = getChinaMainlandHighResPolygons();
+    const totalPts = polys.reduce((acc, [, ring]) => acc + ring.length / 2, 0);
+    assert.ok(totalPts >= 6500, `high-density China Mainland border must have >= 6500 vertices, got ${totalPts}`);
+    // Heilongjiang/Ussuri border & Lake Khanka north shore still cleanly inside Mainland China, Khanka south shore outside
+    assert.equal(isInHighResMainlandChina(45.35, 132.45), true);
+    assert.equal(isInHighResMainlandChina(44.85, 132.45), false);
+
+    // 2. Medium-elevation mountain ridge (Changbai / Zhangguangcai range, prom > 150m) carves clean air through regional yellow haze
+    //    while Harbin & Mudanjiang monitoring stations stay tightly locked.
+    const neStations = [
+        { lat: 45.80, lon: 126.53, aqi: 96 }, // Harbin plain
+        { lat: 44.55, lon: 129.63, aqi: 92 }, // Mudanjiang basin
+        { lat: 46.80, lon: 130.35, aqi: 88 }, // Jiamusi plain
+        { lat: 43.88, lon: 125.32, aqi: 94 }, // Changchun plain
+        { lat: 41.80, lon: 123.43, aqi: 90 }, // Shenyang plain
+    ];
+    const neGrid = interpolateStationsToFineGrid(neStations, { official: true });
+    const harbinVal = sampleGlobalAqiBicubic(neGrid, 45.80, 126.53);
+    assert.ok(Math.abs(harbinVal - 96) < 2.5, `Harbin station must stay locked near 96, got ${harbinVal.toFixed(1)}`);
+    // Changbai main ridge (~42.0, 128.05, prom > 1000m) must carve significantly cleaner than surrounding 90+ haze
+    const changbaiVal = sampleGlobalAqiBicubic(neGrid, 42.0, 128.05);
+    assert.ok(changbaiVal < 62, `Changbai mountain ridge (${changbaiVal.toFixed(1)}) must carve clean green channel through 92 haze`);
+
+    // 3. Slow CNEMC (~620ms > 500ms headstart) without WAQI/QW must NEVER drop into CAMS in either offlineMode or foreground mode
+    const origFetch = globalThis.fetch;
+    const nowMs = Date.parse("2026-12-29T06:00:00Z");
+    const now = () => nowMs;
+    const mockCnemc = [];
+    for (let i = 0; i < 450; i++) {
+        mockCnemc.push({
+            StationCode: `V11_${i}`,
+            Latitude: String((24 + ((i * 37) % 180) * 0.1).toFixed(4)),
+            Longitude: String((104 + ((i * 71) % 150) * 0.1).toFixed(4)),
+            AQI: "58",
+            TimePoint: `/Date(${nowMs - 1800_000})/`,
+        });
+    }
+    let camsCalls = 0;
+    globalThis.fetch = async url => {
+        const href = String(url);
+        if (href.startsWith("https://air.cnemc.cn:18007/")) {
+            await new Promise(resolve => setTimeout(resolve, 620));
+            return new Response(JSON.stringify(mockCnemc), { status: 200 });
+        }
+        if (href.startsWith("https://air-quality-api.open-meteo.com/")) {
+            camsCalls++;
+            return new Response("should not fall back to CAMS when CNEMC succeeds", { status: 500 });
+        }
+        return new Response("unexpected", { status: 500 });
+    };
+    try {
+        clearAqiGridCaches();
+        const offlineGrid = await getGlobalChinaAqiGrid({ prebuiltGridUrl: "", cache: undefined, now, offlineMode: true, cnemcTimeoutMs: 5000 });
+        assert.equal(offlineGrid.source, "cnemc");
+        assert.equal(camsCalls, 0);
+
+        clearAqiGridCaches();
+        const fgGrid = await getGlobalChinaAqiGrid({ prebuiltGridUrl: "", cache: createMockCache(), now, offlineMode: false, cnemcTimeoutMs: 5000 });
+        assert.equal(fgGrid.source, "cnemc", "foreground mode without WAQI must await in-flight CNEMC instead of dropping into CAMS at 500ms");
+        assert.equal(camsCalls, 0);
+    } finally {
+        globalThis.fetch = origFetch;
+    }
+});
