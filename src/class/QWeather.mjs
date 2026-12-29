@@ -211,13 +211,14 @@ const writeLocationsGridL2 = (entry, waitUntil, rawBodyText = undefined) => {
     const task = Promise.resolve()
         .then(async () => {
             try {
-                // 直接缓存原始响应字符串并把 etag/lastUpdated 放在响应头，避免 518 KB JSON.stringify 消耗 ~3.7 ms CPU
-                const payload = typeof rawBodyText === "string" ? rawBodyText : JSON.stringify(entry.data);
+                // 直接包裹原始响应字符串，免去 518 KB 对象的 JSON.stringify（省 ~3.7 ms CPU）并保持 { etag, lastUpdated, data } 结构兼容
+                const payload = typeof rawBodyText === "string"
+                    ? `{"etag":${JSON.stringify(entry.etag ?? null)},"lastUpdated":${entry.lastUpdated},"data":${rawBodyText}}`
+                    : JSON.stringify(entry);
                 const headers = {
                     "Content-Type": "application/json; charset=utf-8",
                     "Cache-Control": "public, max-age=2592000",
                     "X-Cached-At": String(entry.lastUpdated),
-                    "X-Grid-Format": "raw",
                 };
                 if (entry.etag) headers["X-Grid-ETag"] = String(entry.etag);
                 await putCacheWithTimeout(
