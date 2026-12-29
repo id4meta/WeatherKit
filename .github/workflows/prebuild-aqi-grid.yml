@@ -8,6 +8,8 @@ on:
     branches: [main]
     paths:
       - 'scripts/prebuild-aqi-grid.mjs'
+      - 'scripts/lib/aqiGrid0p05Builder.mjs'
+      - 'scripts/data/china-dem-0p05.bin.gz'
       - '.github/workflows/prebuild-aqi-grid.yml'
       - 'src/function/aqiTileGrid.mjs'
       - 'src/function/aqiTileGridStore.mjs'

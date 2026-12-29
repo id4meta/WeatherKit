@@ -16,8 +16,8 @@ import { createHash } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { AQI_GRID_SPEC, getGlobalChinaAqiGrid } from "../src/function/aqiTileGrid.mjs";
-import { decodePrebuiltAqiGrid, encodePrebuiltAqiGrid } from "../src/function/aqiTileGridStore.mjs";
+import { AQI_GRID_SPEC_0P05, decodePrebuiltAqiGrid, encodePrebuiltAqiGrid } from "../src/function/aqiTileGridStore.mjs";
+import { buildOffline0p05ChinaAqiGrid } from "./lib/aqiGrid0p05Builder.mjs";
 
 function parseArgs(argv) {
     const opts = {
@@ -37,7 +37,7 @@ function parseArgs(argv) {
 }
 
 function buildSyntheticGrid(nowMs) {
-    const { ROWS, COLS, LAT_MIN, LON_MIN, STEP } = AQI_GRID_SPEC;
+    const { ROWS, COLS, LAT_MIN, LON_MIN, STEP } = AQI_GRID_SPEC_0P05;
     const values = new Float32Array(ROWS * COLS);
     for (let r = 0; r < ROWS; r++) {
         const lat = LAT_MIN + r * STEP;
@@ -49,9 +49,13 @@ function buildSyntheticGrid(nowMs) {
     }
     return {
         values,
+        rows: ROWS,
+        cols: COLS,
+        step: STEP,
         cachedAt: nowMs,
-        source: "cnemc",
+        source: "cnemc+cams",
         stationCount: 1500,
+        camsFilled: 1100,
     };
 }
 
@@ -65,17 +69,15 @@ export async function runPrebuild(argv = process.argv.slice(2), env = process.en
 
     const grid = opts.synthetic
         ? buildSyntheticGrid(startedAt)
-        : await getGlobalChinaAqiGrid({
+        : await buildOffline0p05ChinaAqiGrid({
               waqiToken,
               qweatherHost,
               qweatherToken,
-              prebuiltGridUrl: "",
-              cache: undefined,
-              offlineMode: true,
           });
 
-    if (!grid?.values || grid.values.length !== AQI_GRID_SPEC.ROWS * AQI_GRID_SPEC.COLS) {
-        throw new Error("Failed to build China AQI grid from all upstream sources (CNEMC/WAQI/QWeather/CAMS)");
+    const expectedCells = AQI_GRID_SPEC_0P05.ROWS * AQI_GRID_SPEC_0P05.COLS;
+    if (!grid?.values || grid.values.length !== expectedCells) {
+        throw new Error("Failed to build 0.05-deg China AQI grid from all upstream sources (CNEMC/WAQI/QWeather/CAMS)");
     }
 
     const generatedAt = Number.isFinite(grid.cachedAt) && grid.cachedAt > 0 ? grid.cachedAt : Date.now();
@@ -87,8 +89,8 @@ export async function runPrebuild(argv = process.argv.slice(2), env = process.en
     });
 
     const verified = decodePrebuiltAqiGrid(binary);
-    if (!verified || verified.values.length !== AQI_GRID_SPEC.ROWS * AQI_GRID_SPEC.COLS) {
-        throw new Error("Encoded prebuilt AQI grid failed round-trip verification");
+    if (!verified || verified.values.length !== expectedCells) {
+        throw new Error("Encoded 0.05-deg prebuilt AQI grid failed round-trip verification");
     }
 
     let minAqi = 500;
@@ -109,14 +111,15 @@ export async function runPrebuild(argv = process.argv.slice(2), env = process.en
         generatedAtIso: new Date(generatedAt).toISOString(),
         source: verified.rawSource,
         stationCount: verified.stationCount,
-        rows: AQI_GRID_SPEC.ROWS,
-        cols: AQI_GRID_SPEC.COLS,
-        step: AQI_GRID_SPEC.STEP,
+        camsFilled: Number(grid.camsFilled) || 0,
+        rows: AQI_GRID_SPEC_0P05.ROWS,
+        cols: AQI_GRID_SPEC_0P05.COLS,
+        step: AQI_GRID_SPEC_0P05.STEP,
         bounds: {
-            latMin: AQI_GRID_SPEC.LAT_MIN,
-            latMax: AQI_GRID_SPEC.LAT_MAX,
-            lonMin: AQI_GRID_SPEC.LON_MIN,
-            lonMax: AQI_GRID_SPEC.LON_MAX,
+            latMin: AQI_GRID_SPEC_0P05.LAT_MIN,
+            latMax: AQI_GRID_SPEC_0P05.LAT_MAX,
+            lonMin: AQI_GRID_SPEC_0P05.LON_MIN,
+            lonMax: AQI_GRID_SPEC_0P05.LON_MAX,
         },
         byteLength: binary.byteLength,
         minAqi: Number(minAqi.toFixed(1)),

@@ -22,11 +22,13 @@ import {
 } from "../src/function/aqiTileGrid.mjs";
 import { AQI_TILE_LAND_ALPHA, aqiToAgrValueByte, crc32, decodeGrayscale16Png as decodeRuntimeGrayscale16Png, encodeGrayscale16Png, rasterizeMainlandLandMask, renderAqiTilePng, tileBounds } from "../src/function/aqiTilePng.mjs";
 import {
+    AQI_GRID_SPEC_0P05,
     decodePrebuiltAqiGrid,
     DEFAULT_PREBUILT_GRID_URL,
     encodePrebuiltAqiGrid,
     GLOBAL_GRID_BUILD_LOCK_KEY,
     GLOBAL_GRID_CACHE_KEY,
+    isPrimaryQualitySource,
 } from "../src/function/aqiTileGridStore.mjs";
 import { clearAqiTileL1Cache, handleAirQualityTileRequest, parseAirQualityTileParams, prewarmChinaAqiGridInBackground } from "../src/function/aqiTileHandler.mjs";
 import { checkAccess } from "../src/runtime/authMiddleware.mjs";
@@ -1747,4 +1749,99 @@ test("V11 offlineMode & foreground CNEMC wait avoid 500ms CAMS drop, mid-mountai
     } finally {
         globalThis.fetch = origFetch;
     }
+});
+
+test("V13 0.05-deg WKAQ zero-copy encode/decode, z=3 1:1 direct-pixel Apple compositing, and offline SRTM DEM CAMS assimilation", async () => {
+    const { ROWS, COLS, LAT_MIN, LON_MIN, STEP } = AQI_GRID_SPEC_0P05;
+    const total = ROWS * COLS;
+    const syn05 = new Float32Array(total);
+    for (let r = 0; r < ROWS; r++) {
+        const lat = LAT_MIN + r * STEP;
+        const off = r * COLS;
+        for (let c = 0; c < COLS; c++) {
+            const lon = LON_MIN + c * STEP;
+            syn05[off + c] = Math.min(500, Math.max(8, 48 + 30 * Math.sin((lon - 95) * 0.25) * Math.cos((lat - 32) * 0.28)));
+        }
+    }
+    const generatedAt = 1_798_530_000_000;
+    const bin05 = encodePrebuiltAqiGrid({ values: syn05, generatedAt, source: "cnemc+cams", stationCount: 1583 });
+    assert.equal(bin05.byteLength, 32 + total * 2);
+
+    const decoded05 = decodePrebuiltAqiGrid(bin05.buffer);
+    assert.ok(decoded05, "0.05-deg WKAQ binary must decode cleanly");
+    assert.equal(decoded05.values.buffer, bin05.buffer, "0.05-deg decode must be zero-copy");
+    assert.equal(decoded05.rows, 751);
+    assert.equal(decoded05.cols, 1281);
+    assert.equal(decoded05.step, 0.05);
+    assert.equal(decoded05.source, "prebuilt:cnemc+cams");
+    assert.equal(isPrimaryQualitySource(decoded05.source), true);
+    assert.ok(Math.abs(sampleGlobalAqiBicubic(decoded05.values, 39.9, 116.4) - sampleGlobalAqiBicubic(syn05, 39.9, 116.4)) < 0.2);
+
+    // z=3 1:1 direct-pixel path with Apple overlay compositing (3/6/2) + seamless z=3 x=5|6 boundary
+    const apple256 = new Uint8Array(256 * 256 * 2);
+    for (let i = 0; i < 256 * 256; i++) {
+        apple256[i * 2] = 255;
+        apple256[i * 2 + 1] = 18;
+    }
+    const maskZ3 = rasterizeMainlandLandMask(3, 6, 2, 256);
+    const tileZ3Comp = await renderAqiTilePng({ z: 3, x: 6, y: 2, size: 256, gridValues: decoded05.values, landMask: maskZ3, applePixels: apple256 });
+    const decZ3 = await decodeRuntimeGrayscale16Png(tileZ3Comp.png, 256);
+    assert.ok(decZ3 && decZ3.byteLength === 256 * 256 * 2);
+    let keptOutside = 0;
+    let keptInside = 0;
+    for (let i = 0; i < 256 * 256; i++) {
+        const ma = maskZ3.alpha[i];
+        if (ma === 0) {
+            assert.equal(decZ3[i * 2], 255);
+            assert.equal(decZ3[i * 2 + 1], 18);
+            keptOutside++;
+        } else if (ma === 255) {
+            assert.equal(decZ3[i * 2], AQI_TILE_LAND_ALPHA);
+            keptInside++;
+        }
+    }
+    assert.ok(keptOutside > 30000 && keptInside > 8000, "z=3 direct path must preserve Apple foreign pixels and render Mainland pixels");
+
+    // Seamless z=4 adjacent boundary on 0.05-deg grid (257 valGrid)
+    const tL = decodeGrayscale16Png((await renderAqiTilePng({ z: 4, x: 12, y: 6, size: 512, gridValues: decoded05.values })).png).raw;
+    const tR = decodeGrayscale16Png((await renderAqiTilePng({ z: 4, x: 13, y: 6, size: 512, gridValues: decoded05.values })).png).raw;
+    const rowBytes = 512 * 2 + 1;
+    let maxSeam = 0;
+    for (let py = 0; py < 512; py++) {
+        const lo = py * rowBytes + 1 + 511 * 2;
+        const ro = py * rowBytes + 1;
+        if (tL[lo] === AQI_TILE_LAND_ALPHA && tR[ro] === AQI_TILE_LAND_ALPHA) {
+            maxSeam = Math.max(maxSeam, Math.abs(tL[lo + 1] - tR[ro + 1]));
+        }
+    }
+    assert.ok(maxSeam <= 2, `0.05-deg z=4 seam diff must stay <= 2 bytes, got ${maxSeam}`);
+
+    // Verify offline 0.05-deg SRTM DEM asset decodes cleanly and CAMS assimilation caps unmonitored desert dust spikes
+    const { loadChinaDem0p05, interpolateStationsTo0p05Grid } = await import("../scripts/lib/aqiGrid0p05Builder.mjs");
+    const dem05 = await loadChinaDem0p05();
+    assert.equal(dem05.rows, 751);
+    assert.equal(dem05.cols, 1281);
+    const lhasaIdx = Math.round((29.65 - LAT_MIN) / STEP) * COLS + Math.round((91.13 - LON_MIN) / STEP);
+    assert.ok(dem05.elev[lhasaIdx] > 3500, `0.05-deg SRTM Lhasa must exceed 3500m, got ${dem05.elev[lhasaIdx]}`);
+
+    const fakeCams = new Float32Array(38 * 65).fill(50);
+    // Inject a wild Gobi border CAMS spike (320) far from real stations reporting ~95
+    fakeCams[Math.round(42.5 - 17.5) * 65 + Math.round(108.5 - 72.5)] = 320;
+    const stations = [
+        { lat: 40.55, lon: 110.0, aqi: 95 },
+        { lat: 40.82, lon: 111.6, aqi: 92 },
+        { lat: 39.01, lon: 106.4, aqi: 98 },
+        { lat: 39.90, lon: 116.4, aqi: 65 },
+        { lat: 45.80, lon: 126.5, aqi: 35 },
+        { lat: 46.04, lon: 124.81, aqi: 30 },
+        { lat: 47.72, lon: 128.87, aqi: 52 },
+        { lat: 46.64, lon: 126.98, aqi: 160 },
+    ];
+    const grid05 = await interpolateStationsTo0p05Grid(stations, { camsCoarse: fakeCams, official: true, dem: dem05 });
+    const gobiBorder = sampleGlobalAqiBicubic(grid05, 42.5, 108.5);
+    assert.ok(gobiBorder < 200, `Unmonitored Gobi CAMS spike must be capped against regional CNEMC (~95), got ${gobiBorder.toFixed(1)}`);
+    const suihuaAtCity = sampleGlobalAqiBicubic(grid05, 46.64, 126.98);
+    const suihuaFar = sampleGlobalAqiBicubic(grid05, 46.2, 126.4);
+    assert.ok(suihuaAtCity > 135, `Suihua station core must remain accurate (> 135), got ${suihuaAtCity.toFixed(1)}`);
+    assert.ok(suihuaFar < 70, `Isolated Suihua spike must taper tightly 55km away (< 70), got ${suihuaFar.toFixed(1)}`);
 });

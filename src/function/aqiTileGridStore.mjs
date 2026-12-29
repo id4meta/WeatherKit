@@ -14,6 +14,33 @@ export const AQI_GRID_SPEC = {
     COLS: 641, // (136.5 - 72.5) / 0.1 + 1
 };
 
+export const AQI_GRID_SPEC_0P05 = {
+    LAT_MIN: 17.5,
+    LAT_MAX: 55.0,
+    LON_MIN: 72.5,
+    LON_MAX: 136.5,
+    STEP: 0.05,
+    ROWS: 751, // (55.0 - 17.5) / 0.05 + 1
+    COLS: 1281, // (136.5 - 72.5) / 0.05 + 1
+};
+
+const SUPPORTED_GRID_SPECS = [AQI_GRID_SPEC, AQI_GRID_SPEC_0P05];
+
+export function resolveGridSpecByLength(length) {
+    if (length === AQI_GRID_SPEC_0P05.ROWS * AQI_GRID_SPEC_0P05.COLS) return AQI_GRID_SPEC_0P05;
+    if (length === AQI_GRID_SPEC.ROWS * AQI_GRID_SPEC.COLS) return AQI_GRID_SPEC;
+    return null;
+}
+
+function resolveGridSpecByHeader(rows, cols, stepX1000) {
+    for (const spec of SUPPORTED_GRID_SPECS) {
+        if (rows === spec.ROWS && cols === spec.COLS && stepX1000 === Math.round(spec.STEP * 1000)) {
+            return spec;
+        }
+    }
+    return null;
+}
+
 export const DEFAULT_PREBUILT_GRID_URL = "https://raw.githubusercontent.com/id4meta/WeatherKit/aqi-grid-data/china-aqi-grid.bin";
 export const PREBUILT_GRID_HEADER_BYTES = 32;
 const PREBUILT_GRID_MAGIC = [0x57, 0x4b, 0x41, 0x51]; // "WKAQ"
@@ -28,6 +55,7 @@ const PREBUILT_SOURCE_TO_CODE = {
     "cams+qw": 4,
     cams: 5,
     qw: 6,
+    "cnemc+cams": 7,
 };
 const PREBUILT_CODE_TO_SOURCE = {
     1: "cnemc",
@@ -36,6 +64,7 @@ const PREBUILT_CODE_TO_SOURCE = {
     4: "cams+qw",
     5: "cams",
     6: "qw",
+    7: "cnemc+cams",
 };
 
 export const AQI_GRID_LIMITS = {
@@ -43,7 +72,7 @@ export const AQI_GRID_LIMITS = {
     HARD_TTL_MS: 3600 * 1000, // 60 min
     DEGRADED_SOFT_TTL_MS: 180 * 1000, // 3 min（仅限 CAMS/单源紧急降级快速自愈）
     DEGRADED_HARD_TTL_MS: 300 * 1000, // 5 min
-    PREBUILT_TIMEOUT_MS: 2500, // GitHub Raw 预构建网格单次拉取超时（1 次子请求，< 0.3 ms 解码）
+    PREBUILT_TIMEOUT_MS: 3500, // GitHub Raw 预构建网格单次拉取超时（1 次子请求，< 0.3 ms 解码）
     PREBUILT_MAX_AGE_MS: 3 * 3600 * 1000, // 预构建网格超过 3h 视为陈旧，自动回退实时构建
     PREBUILT_STALE_RECHECK_MS: 5 * 60 * 1000, // 预构建网格处于 30..180min 窗口时，每 5min 复查一次远端更新
     PREBUILT_SWR_COOLDOWN_MS: 60 * 1000, // 预构建 SWR 后台刷新 60s 单飞行冷却
@@ -53,7 +82,7 @@ export const AQI_GRID_LIMITS = {
     CNEMC_COLO_BREAKER_TTL_MS: 2 * 3600 * 1000, // 2h 按 Cloudflare 边缘节点独立熔断不可达的 :18007 端口（如 HKG）
     CNEMC_PROBE_COOLDOWN_MS: 90 * 1000, // 90s 单飞行探针冷却，防止多瓦片并发惊群探测 CNEMC
     GRID_BUILD_LOCK_TTL_MS: 6 * 1000, // 6s L2 冷网格构建锁，防止并发冷瓦片惊群打爆 WAQI 429
-    L2_UPGRADE_CHECK_INTERVAL_MS: 30 * 1000, // 至少间隔 30s 才复查 L2 升格，避免热 L1 下每张瓦片重复解码 482KB 网格
+    L2_UPGRADE_CHECK_INTERVAL_MS: 30 * 1000, // 至少间隔 30s 才复查 L2 升格，避免热 L1 下每张瓦片重复解码网格
     WAQI_TIMEOUT_MS: 5000,
     WAQI_CONCURRENCY: 3, // 限 3 路并发池拉取 8 区块，避免瞬间突发并发触发 api.waqi.info HTTP 429
     WAQI_RATE_LIMIT_BACKOFF_MS: 45 * 1000, // 429 临时限流仅短退避 45s（区别于 401/403 密钥无效的 5 分钟熔断）
@@ -68,11 +97,18 @@ export const AQI_GRID_LIMITS = {
     STATION_MAX_AGE_MS: 6 * 3600 * 1000,
 };
 
-export const GLOBAL_GRID_CACHE_KEY = "https://cache.internal/weatherkit/aqi-grid/v7/cn-0p1-6";
+export const GLOBAL_GRID_CACHE_KEY = "https://cache.internal/weatherkit/aqi-grid/v7/cn-v13-0p05";
 export const GLOBAL_GRID_BUILD_LOCK_KEY = "https://cache.internal/weatherkit/aqi-grid-lock/v1";
 
 export function isPrimaryQualitySource(source) {
-    return source === "cnemc" || source === "waqi+qw" || source === "prebuilt:cnemc" || source === "prebuilt:waqi+qw";
+    return (
+        source === "cnemc" ||
+        source === "cnemc+cams" ||
+        source === "waqi+qw" ||
+        source === "prebuilt:cnemc" ||
+        source === "prebuilt:cnemc+cams" ||
+        source === "prebuilt:waqi+qw"
+    );
 }
 
 let gridL1 = null;
@@ -125,33 +161,31 @@ export function clearGridStoreCaches() {
     lastPrebuiltSwrAt = 0;
 }
 
-const INV_STEP = 1 / AQI_GRID_SPEC.STEP;
-const MAX_R = AQI_GRID_SPEC.ROWS - 1.0001;
-const MAX_C = AQI_GRID_SPEC.COLS - 1.0001;
-const GRID_ROWS = AQI_GRID_SPEC.ROWS;
-const GRID_COLS = AQI_GRID_SPEC.COLS;
-const GRID_LAT_MIN = AQI_GRID_SPEC.LAT_MIN;
-const GRID_LON_MIN = AQI_GRID_SPEC.LON_MIN;
-const EXPECTED_GRID_CELLS = GRID_ROWS * GRID_COLS;
-const EXPECTED_LAT_MIN_X10 = Math.round(GRID_LAT_MIN * 10);
-const EXPECTED_LON_MIN_X10 = Math.round(GRID_LON_MIN * 10);
-const EXPECTED_STEP_X1000 = Math.round(AQI_GRID_SPEC.STEP * 1000);
+const EXPECTED_LAT_MIN_X10 = Math.round(AQI_GRID_SPEC.LAT_MIN * 10);
+const EXPECTED_LON_MIN_X10 = Math.round(AQI_GRID_SPEC.LON_MIN * 10);
 
 /**
- * 在全局 0.1°（376×641）中国大陆 AQI 规则网格上执行零闭包分配 C1 连续 Catmull-Rom 双三次插值。
- * 同时支持 Float32Array（单位：AQI 0..500）与 L2 零拷贝 Uint16Array（单位：0.1 AQI 0..5000）。
+ * 在全局中国大陆 AQI 规则网格（自动适配 0.1° 376×641 与 0.05° 751×1281）上执行零闭包分配 C1 连续 Catmull-Rom 双三次插值。
+ * 同时支持 Float32Array（单位：AQI 0..500）与 L2/预构建零拷贝 Uint16Array（单位：0.1 AQI 0..5000）。
  * @param {Float32Array | Uint16Array} values
  * @param {number} lat
  * @param {number} lon
  * @returns {number}
  */
 export function sampleGlobalAqiBicubic(values, lat, lon) {
-    let fr = (lat - GRID_LAT_MIN) * INV_STEP;
+    const spec = resolveGridSpecByLength(values?.length) ?? AQI_GRID_SPEC;
+    const rows = spec.ROWS;
+    const cols = spec.COLS;
+    const invStep = 1 / spec.STEP;
+    const maxR = rows - 1.0001;
+    const maxC = cols - 1.0001;
+
+    let fr = (lat - spec.LAT_MIN) * invStep;
     if (fr < 0) fr = 0;
-    else if (fr > MAX_R) fr = MAX_R;
-    let fc = (lon - GRID_LON_MIN) * INV_STEP;
+    else if (fr > maxR) fr = maxR;
+    let fc = (lon - spec.LON_MIN) * invStep;
     if (fc < 0) fc = 0;
-    else if (fc > MAX_C) fc = MAX_C;
+    else if (fc > maxC) fc = maxC;
 
     const r1 = fr | 0;
     const c1 = fc | 0;
@@ -166,13 +200,13 @@ export function sampleGlobalAqiBicubic(values, lat, lon) {
     const w3 = -0.5 * tc2 + 0.5 * tc3;
 
     const c0 = c1 > 0 ? c1 - 1 : 0;
-    const c2 = c1 + 1 < GRID_COLS ? c1 + 1 : GRID_COLS - 1;
-    const c3 = c1 + 2 < GRID_COLS ? c1 + 2 : GRID_COLS - 1;
+    const c2 = c1 + 1 < cols ? c1 + 1 : cols - 1;
+    const c3 = c1 + 2 < cols ? c1 + 2 : cols - 1;
 
-    const r0 = (r1 > 0 ? r1 - 1 : 0) * GRID_COLS;
-    const r1o = r1 * GRID_COLS;
-    const r2 = (r1 + 1 < GRID_ROWS ? r1 + 1 : GRID_ROWS - 1) * GRID_COLS;
-    const r3 = (r1 + 2 < GRID_ROWS ? r1 + 2 : GRID_ROWS - 1) * GRID_COLS;
+    const r0 = (r1 > 0 ? r1 - 1 : 0) * cols;
+    const r1o = r1 * cols;
+    const r2 = (r1 + 1 < rows ? r1 + 1 : rows - 1) * cols;
+    const r3 = (r1 + 2 < rows ? r1 + 2 : rows - 1) * cols;
 
     const q0 = values[r0 + c0] * w0 + values[r0 + c1] * w1 + values[r0 + c2] * w2 + values[r0 + c3] * w3;
     const q1 = values[r1o + c0] * w0 + values[r1o + c1] * w1 + values[r1o + c2] * w2 + values[r1o + c3] * w3;
@@ -200,21 +234,26 @@ export function encodeFineGridBinary(values) {
 }
 
 export function decodeFineGridBinaryZeroCopy(buf) {
-    if (!buf || buf.byteLength !== EXPECTED_GRID_CELLS * 2) return null;
+    if (!buf) return null;
+    if ((buf.byteLength & 1) !== 0) return null;
+    const spec = resolveGridSpecByLength(buf.byteLength >>> 1);
+    if (!spec) return null;
     return new Uint16Array(buf);
 }
 
 /**
- * 将 0.1° 中国大陆 AQI 网格编码为紧凑 WKAQ v1 二进制格式（32B 对齐头 + Uint16Array AQI×10 = 482,064 B）。
- * 32 字节头保证小端运行时零拷贝 `new Uint16Array(buf, 32, 241016)` 解码仅需 < 0.05 ms CPU。
+ * 将中国大陆 AQI 网格（支持 0.1° 376×641 = 482 KB 与 0.05° 751×1281 = 1.92 MB）编码为紧凑 WKAQ v1 二进制格式。
+ * 32 字节对齐头保证小端运行时零拷贝 `new Uint16Array(buf, 32, cells)` 解码仅需 < 0.05 ms CPU。
  * @param {{ values: Float32Array | Uint16Array, generatedAt?: number, cachedAt?: number, source?: string, stationCount?: number }} entry
  * @returns {Uint8Array}
  */
 export function encodePrebuiltAqiGrid(entry) {
     const values = entry?.values;
-    if (!values || values.length !== EXPECTED_GRID_CELLS) {
-        throw new RangeError(`Expected ${EXPECTED_GRID_CELLS} grid cells, got ${values?.length ?? 0}`);
+    const spec = resolveGridSpecByLength(values?.length);
+    if (!values || !spec) {
+        throw new RangeError(`Unsupported grid cell count: ${values?.length ?? 0}`);
     }
+    const cellCount = spec.ROWS * spec.COLS;
     const generatedAt = Number(entry?.generatedAt ?? entry?.cachedAt ?? Date.now());
     if (!Number.isFinite(generatedAt) || generatedAt <= 0) {
         throw new RangeError("Invalid generatedAt timestamp");
@@ -223,7 +262,7 @@ export function encodePrebuiltAqiGrid(entry) {
     const sourceCode = PREBUILT_SOURCE_TO_CODE[rawSource] ?? 0;
     const stationCount = Math.min(65535, Math.max(0, Math.round(Number(entry?.stationCount) || 0)));
 
-    const out = new Uint8Array(PREBUILT_GRID_HEADER_BYTES + EXPECTED_GRID_CELLS * 2);
+    const out = new Uint8Array(PREBUILT_GRID_HEADER_BYTES + cellCount * 2);
     const dv = new DataView(out.buffer);
     out[0] = PREBUILT_GRID_MAGIC[0];
     out[1] = PREBUILT_GRID_MAGIC[1];
@@ -232,28 +271,28 @@ export function encodePrebuiltAqiGrid(entry) {
     dv.setUint16(4, PREBUILT_GRID_VERSION, true);
     dv.setUint16(6, 0, true); // flags
     dv.setFloat64(8, generatedAt, true);
-    dv.setUint16(16, GRID_ROWS, true);
-    dv.setUint16(18, GRID_COLS, true);
+    dv.setUint16(16, spec.ROWS, true);
+    dv.setUint16(18, spec.COLS, true);
     dv.setUint16(20, stationCount, true);
     out[22] = sourceCode;
     out[23] = PREBUILT_QUANT_SCALE;
     dv.setInt16(24, EXPECTED_LAT_MIN_X10, true);
     dv.setInt16(26, EXPECTED_LON_MIN_X10, true);
-    dv.setUint16(28, EXPECTED_STEP_X1000, true);
+    dv.setUint16(28, Math.round(spec.STEP * 1000), true);
     dv.setUint16(30, 0, true); // reserved
 
     if (IS_LITTLE_ENDIAN) {
-        const dst = new Uint16Array(out.buffer, PREBUILT_GRID_HEADER_BYTES, EXPECTED_GRID_CELLS);
+        const dst = new Uint16Array(out.buffer, PREBUILT_GRID_HEADER_BYTES, cellCount);
         if (values instanceof Uint16Array) {
             dst.set(values);
         } else {
-            for (let i = 0; i < EXPECTED_GRID_CELLS; i++) {
+            for (let i = 0; i < cellCount; i++) {
                 const v = Math.round(values[i] * PREBUILT_QUANT_SCALE);
                 dst[i] = v < 0 ? 0 : v > 5000 ? 5000 : v;
             }
         }
     } else {
-        for (let i = 0; i < EXPECTED_GRID_CELLS; i++) {
+        for (let i = 0; i < cellCount; i++) {
             const rawVal = values instanceof Uint16Array ? values[i] : Math.round(values[i] * PREBUILT_QUANT_SCALE);
             dv.setUint16(PREBUILT_GRID_HEADER_BYTES + i * 2, rawVal < 0 ? 0 : rawVal > 5000 ? 5000 : rawVal, true);
         }
@@ -262,9 +301,9 @@ export function encodePrebuiltAqiGrid(entry) {
 }
 
 /**
- * 零拷贝解码 WKAQ v1 预构建二进制 AQI 网格（< 0.05 ms CPU，畸形/版本不符安全返回 null）。
+ * 零拷贝解码 WKAQ v1 预构建二进制 AQI 网格（同时兼容 0.1° 与 0.05° 超清网，< 0.05 ms CPU，畸形/版本不符安全返回 null）。
  * @param {ArrayBuffer | ArrayBufferView} input
- * @returns {{ values: Uint16Array, generatedAt: number, cachedAt: number, source: string, rawSource: string, stationCount: number } | null}
+ * @returns {{ values: Uint16Array, generatedAt: number, cachedAt: number, source: string, rawSource: string, stationCount: number, rows: number, cols: number, step: number } | null}
  */
 export function decodePrebuiltAqiGrid(input) {
     let buffer;
@@ -280,8 +319,7 @@ export function decodePrebuiltAqiGrid(input) {
     } else {
         return null;
     }
-    const expectedBytes = PREBUILT_GRID_HEADER_BYTES + EXPECTED_GRID_CELLS * 2;
-    if (byteLength !== expectedBytes) return null;
+    if (byteLength < PREBUILT_GRID_HEADER_BYTES + 2) return null;
 
     const bytes = new Uint8Array(buffer, byteOffset, PREBUILT_GRID_HEADER_BYTES);
     if (
@@ -297,25 +335,27 @@ export function decodePrebuiltAqiGrid(input) {
     if (dv.getUint16(6, true) !== 0) return null;
     const generatedAt = dv.getFloat64(8, true);
     if (!Number.isFinite(generatedAt) || generatedAt <= 0) return null;
-    if (dv.getUint16(16, true) !== GRID_ROWS || dv.getUint16(18, true) !== GRID_COLS) return null;
+    const rows = dv.getUint16(16, true);
+    const cols = dv.getUint16(18, true);
     const stationCount = dv.getUint16(20, true);
     const sourceCode = bytes[22];
     if (bytes[23] !== PREBUILT_QUANT_SCALE) return null;
-    if (
-        dv.getInt16(24, true) !== EXPECTED_LAT_MIN_X10 ||
-        dv.getInt16(26, true) !== EXPECTED_LON_MIN_X10 ||
-        dv.getUint16(28, true) !== EXPECTED_STEP_X1000
-    ) {
+    if (dv.getInt16(24, true) !== EXPECTED_LAT_MIN_X10 || dv.getInt16(26, true) !== EXPECTED_LON_MIN_X10) {
         return null;
     }
+    const stepX1000 = dv.getUint16(28, true);
+    const spec = resolveGridSpecByHeader(rows, cols, stepX1000);
+    if (!spec) return null;
+    const cellCount = spec.ROWS * spec.COLS;
+    if (byteLength !== PREBUILT_GRID_HEADER_BYTES + cellCount * 2) return null;
 
     let values;
     const payloadOffset = byteOffset + PREBUILT_GRID_HEADER_BYTES;
     if (IS_LITTLE_ENDIAN && (payloadOffset & 1) === 0) {
-        values = new Uint16Array(buffer, payloadOffset, EXPECTED_GRID_CELLS);
+        values = new Uint16Array(buffer, payloadOffset, cellCount);
     } else {
-        values = new Uint16Array(EXPECTED_GRID_CELLS);
-        for (let i = 0; i < EXPECTED_GRID_CELLS; i++) {
+        values = new Uint16Array(cellCount);
+        for (let i = 0; i < cellCount; i++) {
             values[i] = dv.getUint16(PREBUILT_GRID_HEADER_BYTES + i * 2, true);
         }
     }
@@ -328,6 +368,9 @@ export function decodePrebuiltAqiGrid(input) {
         source: `prebuilt:${rawSource}`,
         rawSource,
         stationCount,
+        rows: spec.ROWS,
+        cols: spec.COLS,
+        step: spec.STEP,
     };
 }
 
