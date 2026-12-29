@@ -86,9 +86,12 @@ const parseCachedAt = headerVal => {
 // begin 解析：null/undefined/空串/非有限一律 undefined，避免 Number("") 强转 0。
 // 长周期逐小时 begin 归一到东八区当日零点：与预热 dailyStart 键一致，
 // 独立逐小时请求不再按当前小时分片缓存；合并按 forecastStart 对齐跳过更早源项。
+// 仅当 begin 落在昨日 21..23 时（即 dayStart + 86400 <= now + 1800，Apple dailyStart - 2h 偏移）才进位至今日零点，
+// 防止夜间 21:00–23:59 CST 实时请求被误进位到次日零点而丢失当晚 2 小时数据。
 const normalizeHourlyBegin = begin => {
     const dayStart = Math.floor((begin + 8 * 3600) / 86400) * 86400 - 8 * 3600;
-    return begin - dayStart >= 21 * 3600 ? dayStart + 86400 : dayStart;
+    const nowSec = Math.floor(Date.now() / 1000);
+    return begin - dayStart >= 21 * 3600 && dayStart + 86400 <= nowSec + 1800 ? dayStart + 86400 : dayStart;
 };
 const parseBegin = begin => {
     if (begin === undefined || begin === null || begin === "") return undefined;

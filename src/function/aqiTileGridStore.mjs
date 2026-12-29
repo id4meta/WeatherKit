@@ -72,7 +72,7 @@ export const AQI_GRID_LIMITS = {
     HARD_TTL_MS: 3600 * 1000, // 60 min
     DEGRADED_SOFT_TTL_MS: 180 * 1000, // 3 min（仅限 CAMS/单源紧急降级快速自愈）
     DEGRADED_HARD_TTL_MS: 300 * 1000, // 5 min
-    PREBUILT_TIMEOUT_MS: 3500, // GitHub Raw 预构建网格单次拉取超时（1 次子请求，< 0.3 ms 解码）
+    PREBUILT_TIMEOUT_MS: 5000, // GitHub Raw 预构建网格单次拉取超时（1.92 MB 非压缩二进制，留足跨区传输余量）
     PREBUILT_MAX_AGE_MS: 3 * 3600 * 1000, // 预构建网格超过 3h 视为陈旧，自动回退实时构建
     PREBUILT_STALE_RECHECK_MS: 5 * 60 * 1000, // 预构建网格处于 30..180min 窗口时，每 5min 复查一次远端更新
     PREBUILT_SWR_COOLDOWN_MS: 60 * 1000, // 预构建 SWR 后台刷新 60s 单飞行冷却
@@ -468,11 +468,14 @@ export async function peekGlobalGridMetaFromL2(cache, nowMs) {
         } catch {}
         if (cached.status !== 200) return null;
         const cachedAt = Number(cached.headers?.get?.("X-Cached-At"));
+        const rawGenAt = Number(cached.headers?.get?.("X-Grid-Generated-At"));
+        const generatedAt = Number.isFinite(rawGenAt) && rawGenAt > 0 ? rawGenAt : cachedAt;
         const source = cached.headers?.get?.("X-Grid-Source") || "waqi";
         const hardTtlMs = isPrimaryQualitySource(source) ? AQI_GRID_LIMITS.HARD_TTL_MS : AQI_GRID_LIMITS.DEGRADED_HARD_TTL_MS;
         if (!Number.isFinite(cachedAt) || nowMs >= cachedAt + hardTtlMs) return null;
         return {
             cachedAt,
+            generatedAt,
             source,
             stationCount: Number(cached.headers?.get?.("X-Station-Count")) || 0,
         };
@@ -490,18 +493,21 @@ export async function readGlobalGridFromL2(cache, nowMs) {
             return null;
         }
         const cachedAt = Number(cached.headers?.get?.("X-Cached-At"));
+        const rawGenAt = Number(cached.headers?.get?.("X-Grid-Generated-At"));
+        const generatedAt = Number.isFinite(rawGenAt) && rawGenAt > 0 ? rawGenAt : cachedAt;
         const source = cached.headers?.get?.("X-Grid-Source") || "waqi";
         const hardTtlMs = isPrimaryQualitySource(source) ? AQI_GRID_LIMITS.HARD_TTL_MS : AQI_GRID_LIMITS.DEGRADED_HARD_TTL_MS;
         if (!Number.isFinite(cachedAt) || nowMs >= cachedAt + hardTtlMs) {
             try { cached.body?.cancel?.().catch?.(() => {}); } catch {}
             return null;
         }
-        const buf = await readCachedArrayBufferWithTimeout(cached);
+        const buf = await readCachedArrayBufferWithTimeout(cached, 1200);
         const values = decodeFineGridBinaryZeroCopy(buf);
         if (!values) return null;
         return {
             values,
             cachedAt,
+            generatedAt,
             source,
             stationCount: Number(cached.headers?.get?.("X-Station-Count")) || 0,
         };
@@ -516,6 +522,7 @@ export async function writeGlobalGridToL2(cache, entry, waitUntil) {
     const ttlSec = isPrimaryQualitySource(entry.source)
         ? AQI_GRID_LIMITS.HARD_TTL_MS / 1000
         : AQI_GRID_LIMITS.DEGRADED_HARD_TTL_MS / 1000;
+    const generatedAt = Number.isFinite(entry.generatedAt) && entry.generatedAt > 0 ? entry.generatedAt : entry.cachedAt;
     const task = putCacheWithTimeout(
         cache,
         new Request(GLOBAL_GRID_CACHE_KEY, { method: "GET" }),
@@ -525,6 +532,7 @@ export async function writeGlobalGridToL2(cache, entry, waitUntil) {
                 "Content-Type": "application/octet-stream",
                 "Cache-Control": `public, max-age=${ttlSec}`,
                 "X-Cached-At": String(entry.cachedAt),
+                "X-Grid-Generated-At": String(generatedAt),
                 "X-Grid-Source": entry.source,
                 "X-Station-Count": String(entry.stationCount || 0),
             },

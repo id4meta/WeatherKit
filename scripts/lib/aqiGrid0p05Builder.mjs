@@ -340,9 +340,9 @@ function sampleRectGridBicubic(values, rows, cols, latMin, lonMin, step, lat, lo
 }
 
 /**
- * 拉取 1.0° 中国陆地 Open-Meteo CAMS 物理扩散底场（~1,150 点，7 批次并行约 1.5s，零配额消耗）。
+ * 拉取 1.0° 中国陆地 Open-Meteo CAMS 物理扩散底场（~1,131 点，每批 180 点，按交错抽样分批 + 遵守 Open-Meteo 600 点/分钟限流窗，零配额消耗）。
  */
-export async function fetchCams1p0Background({ timeoutMs = 9000 } = {}) {
+export async function fetchCams1p0Background({ timeoutMs = 9000, maxWaitMs = 65000 } = {}) {
     const { LAT_MIN, LON_MIN, STEP, ROWS, COLS } = CAMS_1P0_SPEC;
     const land = new Uint8Array(ROWS * COLS);
     for (let r = 0; r < ROWS; r++) {
@@ -369,50 +369,112 @@ export async function fetchCams1p0Background({ timeoutMs = 9000 } = {}) {
     const grid = new Float32Array(ROWS * COLS);
     grid.fill(-1);
     const batchSize = 180;
-    const batches = [];
-    for (let i = 0; i < cells.length; i += batchSize) batches.push(cells.slice(i, i + batchSize));
+    const batchCount = Math.max(1, Math.ceil(cells.length / batchSize));
+    // 交错抽样分批（而非按纬度顺排）：即便极端网络波动漏掉某一批，全国仍均匀覆盖，绝不让整个北方半壁缺块
+    const batches = Array.from({ length: batchCount }, () => []);
+    for (let i = 0; i < cells.length; i++) {
+        batches[i % batchCount].push(cells[i]);
+    }
+
+    const readHeader = (headers, name) => {
+        if (!headers) return null;
+        if (typeof headers.get === "function") return headers.get(name);
+        const target = name.toLowerCase();
+        for (const [k, v] of Object.entries(headers)) {
+            if (k.toLowerCase() === target) return v;
+        }
+        return null;
+    };
+    const computeRateLimitWaitMs = (headers, attempt) => {
+        const retryAfter = Number(readHeader(headers, "retry-after"));
+        if (Number.isFinite(retryAfter) && retryAfter > 0) {
+            return Math.min(maxWaitMs, Math.max(1000, Math.ceil(retryAfter * 1000) + 1500));
+        }
+        const resetRaw = Number(readHeader(headers, "x-ratelimit-reset"));
+        if (Number.isFinite(resetRaw) && resetRaw > 0) {
+            const deltaMs = resetRaw > 1e9 ? resetRaw * 1000 - Date.now() : resetRaw * 1000;
+            if (deltaMs > 0) return Math.min(maxWaitMs, Math.max(1500, Math.ceil(deltaMs) + 1500));
+        }
+        // Open-Meteo 60s 窗口按整分钟对齐；无响应头时等到下一分钟边界 + 1.5s
+        const secToNextMin = 60 - (Math.floor(Date.now() / 1000) % 60);
+        return Math.min(maxWaitMs, Math.max(2000, secToNextMin * 1000 + 1500 + attempt * 1000));
+    };
 
     let filled = 0;
-    let nextBatchIdx = 0;
-    // 限 2 路并发 + 1 次 429 退避重试，避免 7 路同毫秒并发触发 Open-Meteo 429 限流缺块
-    const workerCount = Math.min(2, batches.length);
-    await Promise.all(
-        Array.from({ length: workerCount }, async () => {
-            while (nextBatchIdx < batches.length) {
-                const batch = batches[nextBatchIdx++];
-                const lats = batch.map(c => c.lat.toFixed(1)).join(",");
-                const lons = batch.map(c => c.lon.toFixed(1)).join(",");
-                const url = `${OPEN_METEO_ENDPOINT}?latitude=${lats}&longitude=${lons}&current=pm2_5,pm10,nitrogen_dioxide,ozone,sulphur_dioxide,carbon_monoxide`;
-                for (let attempt = 0; attempt < 2; attempt++) {
-                    try {
-                        const res = await fetchWithTimeoutCompat({ url }, timeoutMs);
-                        const status = Number(res?.statusCode ?? res?.status);
-                        if (status === 429 && attempt === 0) {
-                            await new Promise(resolve => setTimeout(resolve, 450));
-                            continue;
-                        }
-                        if (res?.ok === false || (Number.isFinite(status) && (status < 200 || status >= 300))) break;
-                        const parsed = JSON.parse(res?.body ?? "null");
-                        const items = Array.isArray(parsed) ? parsed : parsed && typeof parsed === "object" ? [parsed] : [];
-                        const len = Math.min(batch.length, items.length);
-                        for (let k = 0; k < len; k++) {
-                            const aqi = computeCnAqiFromPollutants(items[k]?.current);
-                            if (Number.isFinite(aqi)) {
-                                grid[batch[k].idx] = aqi;
-                                filled++;
-                            }
-                        }
-                        break;
-                    } catch (err) {
-                        if (attempt === 1) console.warn("cams 1.0 background batch error:", sanitizeErrorMessage(err));
+    let lastRemaining = null;
+    let lastResetHeaders = null;
+
+    // 单路顺序拉取（符合 Open-Meteo 推荐，避免并发挤占 600 点/分钟窗口）；余量不足下一批时主动等到重置窗再发
+    for (let bIdx = 0; bIdx < batches.length; bIdx++) {
+        const batch = batches[bIdx];
+        if (lastRemaining !== null && lastRemaining < batch.length) {
+            const waitMs = computeRateLimitWaitMs(lastResetHeaders, 0);
+            console.warn(`cams 1.0 rate-limit pacing: remaining=${lastRemaining} < batch=${batch.length}, waiting ${waitMs}ms before batch ${bIdx + 1}/${batches.length}`);
+            await new Promise(resolve => setTimeout(resolve, waitMs));
+            lastRemaining = null;
+        }
+
+        const lats = batch.map(c => c.lat.toFixed(1)).join(",");
+        const lons = batch.map(c => c.lon.toFixed(1)).join(",");
+        const url = `${OPEN_METEO_ENDPOINT}?latitude=${lats}&longitude=${lons}&current=pm2_5,pm10,nitrogen_dioxide,ozone,sulphur_dioxide,carbon_monoxide`;
+
+        for (let attempt = 0; attempt < 4; attempt++) {
+            const controller = typeof AbortController === "function" ? new AbortController() : null;
+            const timer = controller ? setTimeout(() => { try { controller.abort(); } catch {} }, timeoutMs) : undefined;
+            try {
+                const res = await globalThis.fetch(url, controller ? { signal: controller.signal } : undefined);
+                const status = Number(res?.status);
+                const remRaw = readHeader(res?.headers, "x-ratelimit-remaining");
+                if (remRaw !== null && remRaw !== "" && Number.isFinite(Number(remRaw))) {
+                    lastRemaining = Number(remRaw);
+                    lastResetHeaders = res?.headers ?? null;
+                }
+                if (status === 429) {
+                    try { res?.body?.cancel?.().catch?.(() => {}); } catch {}
+                    if (attempt < 3) {
+                        const waitMs = computeRateLimitWaitMs(res?.headers, attempt);
+                        console.warn(`cams 1.0 batch ${bIdx + 1}/${batches.length} hit HTTP 429 (attempt ${attempt + 1}), sleeping ${waitMs}ms`);
+                        await new Promise(resolve => setTimeout(resolve, waitMs));
+                        lastRemaining = null;
+                        continue;
+                    }
+                    console.warn(`cams 1.0 batch ${bIdx + 1}/${batches.length} exhausted 429 retries`);
+                    break;
+                }
+                if (!res || status < 200 || status >= 300) {
+                    try { res?.body?.cancel?.().catch?.(() => {}); } catch {}
+                    if (status >= 500 && attempt < 3) {
+                        await new Promise(resolve => setTimeout(resolve, 600 * (attempt + 1)));
+                        continue;
+                    }
+                    console.warn(`cams 1.0 batch ${bIdx + 1}/${batches.length} HTTP ${status}`);
+                    break;
+                }
+                const parsed = JSON.parse(await res.text());
+                const items = Array.isArray(parsed) ? parsed : parsed && typeof parsed === "object" ? [parsed] : [];
+                const len = Math.min(batch.length, items.length);
+                for (let k = 0; k < len; k++) {
+                    const aqi = computeCnAqiFromPollutants(items[k]?.current);
+                    if (Number.isFinite(aqi)) {
+                        grid[batch[k].idx] = aqi;
+                        filled++;
                     }
                 }
-                if (nextBatchIdx < batches.length) {
-                    await new Promise(resolve => setTimeout(resolve, 120));
+                break;
+            } catch (err) {
+                if (attempt < 3) {
+                    await new Promise(resolve => setTimeout(resolve, 600 * (attempt + 1)));
+                    continue;
                 }
+                console.warn(`cams 1.0 batch ${bIdx + 1}/${batches.length} error:`, sanitizeErrorMessage(err));
+            } finally {
+                if (timer !== undefined) clearTimeout(timer);
             }
-        }),
-    );
+        }
+        if (bIdx + 1 < batches.length) {
+            await new Promise(resolve => setTimeout(resolve, 150));
+        }
+    }
 
     if (filled < Math.floor(cells.length * 0.45)) {
         return null;
@@ -451,7 +513,7 @@ export async function fetchCams1p0Background({ timeoutMs = 9000 } = {}) {
     for (let i = 0; i < cur.length; i++) if (cur[i] >= 0) { gs += cur[i]; gc++; }
     const fb = gc > 0 ? gs / gc : 38;
     for (let i = 0; i < cur.length; i++) if (cur[i] < 0) cur[i] = fb;
-    return { grid: cur, filled };
+    return { grid: cur, filled, total: cells.length };
 }
 
 /**
@@ -781,6 +843,7 @@ export async function interpolateStationsTo0p05Grid(stations, { camsCoarse = nul
                 const lowFade = val < 14 ? (val - 6) / 8 : 1;
                 const amp = Math.min(9.0, 2.8 + 0.058 * val) * interpGap * lowFade;
                 val += valleyDepth[idx] * amp;
+                if (val < 6) val = 6;
             }
 
             out[idx] = val < 0 ? 0 : val > 500 ? 500 : val;
@@ -851,6 +914,7 @@ export async function buildOffline0p05ChinaAqiGrid({ waqiToken, qweatherHost, qw
             source: camsCoarse ? "cnemc+cams" : "cnemc",
             stationCount: cnemcStations.length,
             camsFilled: camsRes?.filled ?? 0,
+            camsTotal: camsRes?.total ?? 0,
         };
     }
 
@@ -871,6 +935,7 @@ export async function buildOffline0p05ChinaAqiGrid({ waqiToken, qweatherHost, qw
             source: qwStations.length > 0 ? "waqi+qw" : "waqi",
             stationCount: waqiStations.length,
             camsFilled: camsRes?.filled ?? 0,
+            camsTotal: camsRes?.total ?? 0,
         };
     }
 
@@ -914,6 +979,7 @@ export async function buildOffline0p05ChinaAqiGrid({ waqiToken, qweatherHost, qw
             source: "cams",
             stationCount: camsRes?.filled ?? 0,
             camsFilled: camsRes?.filled ?? 0,
+            camsTotal: camsRes?.total ?? 0,
         };
     }
 

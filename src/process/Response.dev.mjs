@@ -1128,7 +1128,7 @@ export function syncCurrentConditionWithNextHour(currentWeather, forecastNextHou
     const activePerceived = hasPerceived ? activeMinute.perceivedPrecipitationIntensity : NaN;
     const summaryConditions = Array.isArray(activeSummary?.condition) ? activeSummary.condition : activeSummary?.condition == null ? [] : [activeSummary.condition];
     const summaryRaining = activeSummary?.clear === false && summaryConditions.some(condition => PRECIP_SUMMARY_CONDITIONS.has(condition));
-    const rainingNow = (hasPerceived && activePerceived >= 0.1) || summaryRaining;
+    const rainingNow = hasPerceived ? activePerceived >= 0.1 : summaryRaining;
     if (!rainingNow) return expireChanged;
 
     let changed = false;
@@ -1706,11 +1706,8 @@ export async function InjectAirQuality(airQuality, Settings, Caches, enviroments
                     Storage.setItem("@iRingo.WeatherKit.Caches", { ...Caches, ...latest, qweather: qweatherCache });
                 };
                 const promise = Promise.resolve()
-                    .then(() => QWeather.GetLocationsGrid(Caches?.qweather ?? Storage.getItem("@iRingo.WeatherKit.Caches")?.qweather, setQWeatherCacheEarly, enviroments.qWeather?.waitUntil))
-                    .then(locationsGrid => {
-                        const locationInfo = QWeather.GetLocationInfo(locationsGrid, enviroments.qWeather.latitude, enviroments.qWeather.longitude);
-                        return enviroments.qWeather.YesterdayAirQuality(locationInfo);
-                    });
+                    .then(() => QWeather.ResolveLocationInfo(enviroments.qWeather.latitude, enviroments.qWeather.longitude, Caches?.qweather ?? Storage.getItem("@iRingo.WeatherKit.Caches")?.qweather, setQWeatherCacheEarly, enviroments.qWeather?.waitUntil))
+                    .then(locationInfo => enviroments.qWeather.YesterdayAirQuality(locationInfo));
                 promise.catch(() => {});
                 prefetchedYesterday = { provider: "QWeather", promise };
             }
@@ -1912,13 +1909,13 @@ async function InjectIndex(airQuality, Settings, enviroments) {
 
     switch (Settings?.AirQuality?.Current?.Index?.Provider) {
         case "QWeather": {
-            const currentAirQuality = await enviroments.qWeather.CurrentAirQuality(Settings.AirQuality.Current.Index.ForceCNPrimaryPollutants);
+            const currentAirQuality = await enviroments.qWeather.CurrentAirQuality(Settings?.AirQuality?.Current?.Index?.ForceCNPrimaryPollutants ?? true);
             Console.info("✅ InjectIndex");
             return currentAirQuality;
         }
         case "ColorfulCloudsUS":
         case "ColorfulCloudsCN": {
-            const currentAirQuality = await enviroments.colorfulClouds.CurrentAirQuality(Settings.AirQuality.Current.Index.Provider === "ColorfulCloudsUS", Settings.AirQuality.Current.Index.ForceCNPrimaryPollutants);
+            const currentAirQuality = await enviroments.colorfulClouds.CurrentAirQuality(Settings.AirQuality.Current.Index.Provider === "ColorfulCloudsUS", Settings?.AirQuality?.Current?.Index?.ForceCNPrimaryPollutants ?? true);
             Console.info("✅ InjectIndex");
             return currentAirQuality;
         }

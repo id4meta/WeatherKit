@@ -5,7 +5,15 @@ import ForecastNextHour from "./ForecastNextHour.mjs";
 import Weather from "./Weather.mjs";
 import { sanitizeQWeatherHost } from "../function/credentials.mjs";
 import { sanitizeErrorMessage } from "../function/sanitizeLog.mjs";
-import { fetchWithTimeoutCompat, isWorkersRuntime, matchCacheWithTimeout, putCacheWithTimeout, readCachedJsonWithTimeout } from "../function/runtimeGuards.mjs";
+import { fetchWithTimeoutCompat, isWorkersRuntime, matchCacheWithTimeout, putCacheWithTimeout, readCachedJsonWithTimeout, readCachedTextWithTimeout } from "../function/runtimeGuards.mjs";
+
+const parseCachedAt = value => {
+    const n = typeof value === "number" ? value : typeof value === "string" && value.trim() ? Number(value) : NaN;
+    if (!Number.isFinite(n) || n <= 0) return NaN;
+    const now = Date.now();
+    if (n > now + 60_000) return NaN;
+    return Math.min(n, now);
+};
 
 const TEXT_ENCODER = new TextEncoder();
 // 有限数守卫：和风字段缺失/空串/"-" 时 parse 产出 NaN，不得覆盖苹果原厂字段。
@@ -120,7 +128,9 @@ const airCurrentL1Get = key => {
     return entry;
 };
 const airCurrentL1Set = (key, text, cachedAt) => {
-    if (airCurrentL1.has(key)) airCurrentL1.delete(key);
+    const existing = airCurrentL1.get(key);
+    if (existing && existing.cachedAt > cachedAt) return;
+    if (existing) airCurrentL1.delete(key);
     airCurrentL1.set(key, {
         text,
         cachedAt,
@@ -160,13 +170,34 @@ const airCurrentBreaker = new Map();
 const tokenShortHash = token => { let h = 0x811c9dc5; const str = String(token ?? ""); for (let i = 0; i < str.length; i++) { h ^= str.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0; } return h.toString(16).padStart(8, "0"); };
 
 // 城市网格缓存：模块级 L1 与 Edge Cache L2 双层，30 天新鲜度；
-// 无持久存储的云端环境靠这两层避免每次回源。
+// 同时维护按 0.01° 坐标桶分片的轻量 locationInfo L1+L2 缓存，让冷 isolate 重复坐标仅需 <0.2ms 跳过 500 KB 全量网格解析。
 const LOCATIONS_GRID_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const LOCATIONS_GRID_CACHE_KEY = "https://cache.internal/qweather/locations-grid";
+const MAX_LOCATION_INFO_L1 = 64;
+const locationInfoL1 = new Map();
 let locationsGridL1 = null;
 let locationsGridInflight = null;
 const isValidLocationsGridData = data => Boolean(data && typeof data.grid === "object" && data.grid !== null && Number.isFinite(Number(data.gridSize)) && Number(data.gridSize) > 0);
 const isFreshLocationsGrid = entry => Boolean(isValidLocationsGridData(entry?.data) && entry.lastUpdated && entry.lastUpdated + LOCATIONS_GRID_TTL_MS > Date.now());
+const locationInfoCacheKey = (lat, lon) => {
+    const nLat = Number(lat);
+    const nLon = Number(lon);
+    if (!Number.isFinite(nLat) || !Number.isFinite(nLon)) return null;
+    return `https://cache.internal/qweather/loc-id/${nLat.toFixed(2)},${nLon.toFixed(2)}`;
+};
+const locationInfoL1Get = key => {
+    const entry = locationInfoL1.get(key);
+    if (!entry) return undefined;
+    if (Date.now() >= entry.expiresAt) { locationInfoL1.delete(key); return undefined; }
+    locationInfoL1.delete(key);
+    locationInfoL1.set(key, entry);
+    return entry.value;
+};
+const locationInfoL1Set = (key, value) => {
+    if (locationInfoL1.has(key)) locationInfoL1.delete(key);
+    locationInfoL1.set(key, { value, expiresAt: Date.now() + LOCATIONS_GRID_TTL_MS });
+    while (locationInfoL1.size > MAX_LOCATION_INFO_L1) locationInfoL1.delete(locationInfoL1.keys().next().value);
+};
 // 北京时间昨日日期（UTC+8），避免 UTC 运行时在北京时间凌晨错拉前天。
 const formatCstYmd = ms => {
     const d = new Date(ms + 8 * 3600 * 1000);
@@ -174,22 +205,25 @@ const formatCstYmd = ms => {
 };
 const formatCstYesterdayYmd = (nowMs = Date.now()) => formatCstYmd(nowMs - 24 * 3600 * 1000);
 const NEARBY_WARNING_PATTERN = /<div\b[^>]*\bclass=["'][^"']*\bc-city-warning-around\b/i;
-const writeLocationsGridL2 = (entry, waitUntil) => {
+const writeLocationsGridL2 = (entry, waitUntil, rawBodyText = undefined) => {
     const cache = globalThis.caches?.default;
     if (!cache) return;
     const task = Promise.resolve()
         .then(async () => {
             try {
+                // 直接缓存原始响应字符串并把 etag/lastUpdated 放在响应头，避免 518 KB JSON.stringify 消耗 ~3.7 ms CPU
+                const payload = typeof rawBodyText === "string" ? rawBodyText : JSON.stringify(entry.data);
+                const headers = {
+                    "Content-Type": "application/json; charset=utf-8",
+                    "Cache-Control": "public, max-age=2592000",
+                    "X-Cached-At": String(entry.lastUpdated),
+                    "X-Grid-Format": "raw",
+                };
+                if (entry.etag) headers["X-Grid-ETag"] = String(entry.etag);
                 await putCacheWithTimeout(
                     cache,
                     new Request(LOCATIONS_GRID_CACHE_KEY, { method: "GET" }),
-                    new Response(JSON.stringify(entry), {
-                        headers: {
-                            "Content-Type": "application/json; charset=utf-8",
-                            "Cache-Control": "public, max-age=2592000",
-                            "X-Cached-At": String(entry.lastUpdated),
-                        },
-                    }),
+                    new Response(payload, { headers }),
                 );
             } catch {}
         })
@@ -249,6 +283,7 @@ export default class QWeather {
     static clearLocationsGridCache() {
         locationsGridL1 = null;
         locationsGridInflight = null;
+        locationInfoL1.clear();
     }
 
     constructor(parameters, token, host = "devapi.qweather.com", waitUntil) {
@@ -263,11 +298,11 @@ export default class QWeather {
         this.waitUntil = typeof waitUntil === "function" ? waitUntil : undefined;
         this.version = parameters.version;
         this.language =
-            this.#Config.Language[
+            QWeather.#Config.Language[
                 String(parameters.language ?? "")
                     .trim()
                     .toLowerCase()
-            ] ?? (String(parameters.language ?? "").trim() ? parameters.language : this.#Config.Language[""]);
+            ] ?? (String(parameters.language ?? "").trim() ? parameters.language : QWeather.#Config.Language[""]);
         this.latitude = parameters.latitude;
         this.longitude = parameters.longitude;
         this.country = parameters.country;
@@ -276,7 +311,7 @@ export default class QWeather {
 
     #airQualityCurrentInflight = null;
 
-    #Config = {
+    static #Config = {
         Language: {
             "": "zh",
             en: "en",
@@ -534,14 +569,23 @@ export default class QWeather {
             try {
                 const cached = await matchCacheWithTimeout(cache, new Request(LOCATIONS_GRID_CACHE_KEY, { method: "GET" }));
                 if (cached) {
-                    const parsed = await readCachedJsonWithTimeout(cached);
-                    if (isValidLocationsGridData(parsed?.data) && parsed.lastUpdated && parsed.lastUpdated + LOCATIONS_GRID_TTL_MS > Date.now()) {
+                    const headerCachedAt = parseCachedAt(cached.headers?.get?.("X-Cached-At"));
+                    const headerEtag = cached.headers?.get?.("X-Grid-ETag") ?? undefined;
+                    const rawText = await readCachedTextWithTimeout(cached, 1200);
+                    const parsed = typeof rawText === "string" ? JSON.parse(rawText) : undefined;
+                    // 兼容新 raw 裸网格格式与旧 { etag, lastUpdated, data } 封装格式
+                    const normalized = isValidLocationsGridData(parsed?.data)
+                        ? { etag: parsed.etag ?? headerEtag, lastUpdated: parseCachedAt(parsed.lastUpdated) || headerCachedAt, data: parsed.data }
+                        : isValidLocationsGridData(parsed) && Number.isFinite(headerCachedAt)
+                            ? { etag: headerEtag, lastUpdated: headerCachedAt, data: parsed }
+                            : null;
+                    if (normalized && normalized.lastUpdated && normalized.lastUpdated + LOCATIONS_GRID_TTL_MS > Date.now()) {
                         Console.info("✅ GetLocationsGrid", "Cache found!");
-                        locationsGridL1 = parsed;
-                        if (qweatherCache?.locationsGrid?.lastUpdated !== parsed.lastUpdated) setCache?.({ ...qweatherCache, locationsGrid: parsed });
-                        return parsed.data;
+                        locationsGridL1 = normalized;
+                        if (qweatherCache?.locationsGrid?.lastUpdated !== normalized.lastUpdated) setCache?.({ ...qweatherCache, locationsGrid: normalized });
+                        return normalized.data;
                     }
-                    if (isValidLocationsGridData(parsed?.data) && (!locationsGrid || (parsed.lastUpdated ?? 0) > (locationsGrid.lastUpdated ?? 0))) locationsGrid = parsed;
+                    if (normalized && (!locationsGrid || (normalized.lastUpdated ?? 0) > (locationsGrid.lastUpdated ?? 0))) locationsGrid = normalized;
                 }
             } catch {}
         }
@@ -590,10 +634,58 @@ export default class QWeather {
                 : Object.entries(response?.headers ?? {}).find(([key]) => key.toLowerCase() === "etag")?.[1];
         const entry = { etag, lastUpdated: Date.now(), data: newLocationsGrid };
         locationsGridL1 = entry;
-        writeLocationsGridL2(entry, waitUntil);
+        writeLocationsGridL2(entry, waitUntil, response.body);
         setCache?.({ ...qweatherCache, locationsGrid: entry });
         Console.info("✅ GetLocationsGrid");
         return newLocationsGrid;
+    }
+
+    /**
+     * 按 0.01° 坐标桶优先命中轻量 L1/L2 locationInfo 缓存（< 0.2 ms CPU，跳过 518 KB 城市网格解析）；
+     * 未命中时再拉取/解析 GetLocationsGrid 并回写坐标缓存。
+     */
+    static async ResolveLocationInfo(latitude, longitude, qweatherCache, setCache, waitUntil) {
+        const key = locationInfoCacheKey(latitude, longitude);
+        if (key) {
+            const l1Hit = locationInfoL1Get(key);
+            if (l1Hit !== undefined) return l1Hit;
+            const cache = globalThis.caches?.default;
+            if (cache) {
+                try {
+                    const cached = await matchCacheWithTimeout(cache, new Request(key, { method: "GET" }));
+                    if (cached) {
+                        const headerCachedAt = parseCachedAt(cached.headers?.get?.("X-Cached-At"));
+                        const parsed = await readCachedJsonWithTimeout(cached);
+                        if (parsed && typeof parsed === "object" && parsed.id && Number.isFinite(headerCachedAt) && headerCachedAt + LOCATIONS_GRID_TTL_MS > Date.now()) {
+                            locationInfoL1Set(key, parsed);
+                            return parsed;
+                        }
+                    }
+                } catch {}
+            }
+        }
+        const grid = await QWeather.GetLocationsGrid(qweatherCache, setCache, waitUntil);
+        const info = QWeather.GetLocationInfo(grid, latitude, longitude);
+        if (key && info && typeof info === "object" && info.id) {
+            locationInfoL1Set(key, info);
+            const cache = globalThis.caches?.default;
+            if (cache) {
+                const nowMs = Date.now();
+                const putTask = putCacheWithTimeout(
+                    cache,
+                    new Request(key, { method: "GET" }),
+                    new Response(JSON.stringify(info), {
+                        headers: {
+                            "Content-Type": "application/json; charset=utf-8",
+                            "Cache-Control": "public, max-age=2592000",
+                            "X-Cached-At": String(nowMs),
+                        },
+                    }),
+                ).catch(() => {});
+                if (typeof waitUntil === "function") { try { waitUntil(putTask); } catch {} }
+            }
+        }
+        return info;
     }
 
     // Codes by Claude AI
@@ -1237,7 +1329,7 @@ export default class QWeather {
                         isSignificant: false,
                         pollutants: this.#CreatePollutantsV7(body?.now),
                         previousDayComparison: AirQuality.Config.CompareCategoryIndexes.UNKNOWN,
-                        primaryPollutant: this.#Config.Pollutants[body?.now?.primary] || "NOT_AVAILABLE",
+                        primaryPollutant: QWeather.#MapPollutantCode(body?.now?.primary),
                         scale: "HJ6332012",
                     };
                     if (!(Number.isFinite(airQuality.index) && airQuality.index >= 0 && Number.isFinite(airQuality.categoryIndex) && airQuality.categoryIndex > 0)) airQuality.metadata.temporarilyUnavailable = true;
@@ -1271,7 +1363,7 @@ export default class QWeather {
         airCurrentSwrInflight.add(cacheKey);
         try {
             this.waitUntil(
-                this.#FetchAndStoreAirCurrent(cacheKey)
+                this.#FetchAndStoreAirCurrent(cacheKey, { deferL2Write: false })
                     .catch(() => {})
                     .finally(() => airCurrentSwrInflight.delete(cacheKey)),
             );
@@ -1331,8 +1423,8 @@ export default class QWeather {
                 const cached = await matchCacheWithTimeout(cache, new Request(cacheKey, { method: "GET" }));
                 if (cached) {
                     const parsed = await readCachedJsonWithTimeout(cached);
-                    const headerCachedAt = Number(cached.headers?.get?.("X-Cached-At"));
-                    const cachedAt = Number.isFinite(headerCachedAt) && headerCachedAt > 0 ? headerCachedAt : Number(parsed?.cachedAt);
+                    const headerCachedAt = parseCachedAt(cached.headers?.get?.("X-Cached-At"));
+                    const cachedAt = Number.isFinite(headerCachedAt) ? headerCachedAt : parseCachedAt(parsed?.cachedAt);
                     const nowMs = Date.now();
                     const softExpiresAt = cachedAt + AIR_CURRENT_SOFT_TTL_MS;
                     const hardExpiresAt = cachedAt + AIR_CURRENT_HARD_TTL_MS;
@@ -1359,7 +1451,7 @@ export default class QWeather {
         return fetched === undefined ? undefined : { text: fetched.text, expiresAt: fetched.softExpiresAt };
     }
 
-    async #FetchAndStoreAirCurrent(cacheKey) {
+    async #FetchAndStoreAirCurrent(cacheKey, { deferL2Write = true } = {}) {
         const breakerUntil = airCurrentBreaker.get(this.breakerKey);
         if (breakerUntil && Date.now() < breakerUntil) {
             Console.warn("AirQualityCurrent", "Circuit breaker open (429/403), skipping upstream");
@@ -1409,7 +1501,7 @@ export default class QWeather {
                         }),
                     );
                 };
-                if (typeof this.waitUntil === "function") { try { this.waitUntil(Promise.resolve().then(putTask)); } catch { await putTask(); } }
+                if (deferL2Write && typeof this.waitUntil === "function") { try { this.waitUntil(Promise.resolve().then(putTask)); } catch { await putTask(); } }
                 else await putTask();
             }
             return { text, cachedAt, softExpiresAt: cachedAt + AIR_CURRENT_SOFT_TTL_MS };
@@ -1424,7 +1516,7 @@ export default class QWeather {
     async Minutely() {
         Console.info("☑️ Minutely");
         // 判断可用性：当前数据源不支持这个国家/地区
-        if (!this.#Config.Availability.Minutely.includes(this.country)) {
+        if (!QWeather.#Config.Availability.Minutely.includes(this.country)) {
             Console.warn("Minutely", `Unsupported country: ${this.country}`);
             return;
         }
@@ -1789,7 +1881,8 @@ export default class QWeather {
                 const cached = await matchCacheWithTimeout(cache, new Request(cacheKey, { method: "GET" }));
                 if (cached) {
                     const parsed = await readCachedJsonWithTimeout(cached);
-                    const expiresAt = Number(parsed?.cachedAt) + HISTORICAL_AIR_TTL_MS;
+                    const cachedAt = parseCachedAt(parsed?.cachedAt);
+                    const expiresAt = cachedAt + HISTORICAL_AIR_TTL_MS;
                     if (isCacheableHistoricalAir(parsed?.body) && Number.isFinite(expiresAt) && Date.now() < expiresAt) {
                         const text = JSON.stringify(parsed.body);
                         historicalAirL1Set(cacheKey, text, expiresAt);
@@ -1928,7 +2021,7 @@ export default class QWeather {
             issuedTime,
             ...(eventName ? { eventName } : {}),
             message: (String(alert?.description ?? "").trim() || String(alert?.headline ?? "").trim()).replace(/^\p{Ll}/u, character => character.toUpperCase()),
-            phenomenon: (this.#Config.WeatherAlert.EventCategories.find(({ codes }) => codes.some(([start, end]) => eventCode >= start && eventCode <= end))?.category ?? eventName) || "Other",
+            phenomenon: (QWeather.#Config.WeatherAlert.EventCategories.find(({ codes }) => codes.some(([start, end]) => eventCode >= start && eventCode <= end))?.category ?? eventName) || "Other",
             responses: Array.isArray(alert?.responseTypes) ? alert.responseTypes.map(response => String(response ?? "").trim()).filter(Boolean) : [],
             reportedAt: issuedTime,
             ...(alert?.significance ? { significance: alert.significance } : {}),
@@ -1989,7 +2082,7 @@ export default class QWeather {
             .map(({ code, concentration, subIndexes }) => {
                 const unit = normalizeUnit(concentration.unit);
                 const value = toFiniteNumber(concentration.value) ?? -1;
-                const pollutantType = this.#Config.Pollutants[code];
+                const pollutantType = QWeather.#Config.Pollutants[code];
                 const indexObj = (Array.isArray(subIndexes) ? subIndexes : []).find(subIndex => subIndex?.code === scaleCode);
                 if (scaleCode && !indexObj) Console.warn("CreatePollutants", `No index for ${pollutantType} was found for required scale`);
 
@@ -2001,7 +2094,7 @@ export default class QWeather {
                     case friendlyUnits.PARTS_PER_MILLION:
                         return { pollutantType, amount: AirQuality.ConvertUnit(value, ppm, ppb), units: ppb, index: scaleCode ? (indexObj?.aqi ?? -1) : undefined };
                     default:
-                        return { pollutantType, amount: value, units: this.#Config.Units[unit], index: scaleCode ? (indexObj?.aqi ?? -1) : undefined };
+                        return { pollutantType, amount: value, units: QWeather.#Config.Units[unit], index: scaleCode ? (indexObj?.aqi ?? -1) : undefined };
                 }
             })
             // 过滤 nmhc 等未映射污染物，防止 undefined 进入 FlatBuffer 编码
@@ -2013,6 +2106,18 @@ export default class QWeather {
         }
         Console.info("✅ CreatePollutants");
         return pollutants;
+    }
+
+    static #MapPollutantCode(raw) {
+        if (typeof raw !== "string" || !raw.trim()) return "NOT_AVAILABLE";
+        const trimmed = raw.trim();
+        if (QWeather.#Config.Pollutants[trimmed]) return QWeather.#Config.Pollutants[trimmed];
+        const lower = trimmed.toLowerCase();
+        if (QWeather.#Config.Pollutants[lower]) return QWeather.#Config.Pollutants[lower];
+        const normalized = lower.replace(/\./g, "p").replace(/_/g, "");
+        if (QWeather.#Config.Pollutants[normalized]) return QWeather.#Config.Pollutants[normalized];
+        if (normalized === "pm25" || normalized === "pm2p5") return "PM2_5";
+        return "NOT_AVAILABLE";
     }
 
     /**
@@ -2034,7 +2139,7 @@ export default class QWeather {
                     case "co":
                         return {
                             amount: AirQuality.ConvertUnit(safeAmount, mgm3, ugm3),
-                            pollutantType: this.#Config.Pollutants[name],
+                            pollutantType: QWeather.#Config.Pollutants[name],
                             units: ugm3,
                         };
                     case "no":
@@ -2043,10 +2148,11 @@ export default class QWeather {
                     case "o3":
                     case "nox":
                     case "pm25":
+                    case "pm2p5":
                     case "pm10":
                         return {
                             amount: safeAmount,
-                            pollutantType: this.#Config.Pollutants[name],
+                            pollutantType: QWeather.#Config.Pollutants[name],
                             units: ugm3,
                         };
                     default:
@@ -2072,8 +2178,7 @@ export default class QWeather {
      */
     prefetchYesterdayAirQuality(qweatherCache, setCache) {
         if (!this.#yesterdayAirQualityPrefetch) {
-            this.#yesterdayAirQualityPrefetch = QWeather.GetLocationsGrid(qweatherCache, setCache, this.waitUntil).then(grid => {
-                const locInfo = QWeather.GetLocationInfo(grid, this.latitude, this.longitude);
+            this.#yesterdayAirQualityPrefetch = QWeather.ResolveLocationInfo(this.latitude, this.longitude, qweatherCache, setCache, this.waitUntil).then(locInfo => {
                 return this.YesterdayAirQuality(locInfo);
             });
             this.#yesterdayAirQualityPrefetch.catch(() => {});
@@ -2094,7 +2199,7 @@ export default class QWeather {
 
     async #CurrentAirQualityOnce(forcePrimaryPollutant = true) {
         // 判断可用性：当前数据源不支持这个国家/地区
-        if (!this.#Config.Availability.AirQuality.includes(this.country)) {
+        if (!QWeather.#Config.Availability.AirQuality.includes(this.country)) {
             Console.warn("CurrentAirQuality", `Unsupported country: ${this.country}`);
             return {
                 metadata: this.#Metadata(`https://www.qweather.com/air/a/${this.latitude},${this.longitude}?from=AppleWeatherService`, undefined, true),
@@ -2187,7 +2292,7 @@ export default class QWeather {
         const suppliedCategoryIndex = Number.parseInt(supportedIndex.level, 10);
         // QWeather 允许 level 为 null；此时按同一 scale 的区间回算，避免 NaN 编码成无效等级 0。
         const categoryIndex = Number.isFinite(suppliedCategoryIndex) && suppliedCategoryIndex > 0 ? suppliedCategoryIndex : AirQuality.CategoryIndex(index, scale.categories);
-        const apiPrimaryPollutant = this.#Config.Pollutants[supportedIndex.primaryPollutant?.code] || "NOT_AVAILABLE";
+        const apiPrimaryPollutant = QWeather.#Config.Pollutants[supportedIndex.primaryPollutant?.code] || "NOT_AVAILABLE";
         Console.debug(`apiPrimaryPollutant: ${apiPrimaryPollutant}`);
 
         if (!forcePrimaryPollutant && apiPrimaryPollutant === "NOT_AVAILABLE") {
@@ -2215,7 +2320,19 @@ export default class QWeather {
             if (isNotAvailable) {
                 Console.info("CurrentAirQuality", `Max index of pollutants ${calculatedPrimaryPollutant.pollutantType} = ${calculatedPrimaryPollutant.index} is <= ${level1Upper}, primaryPollutant will be set to NOT_AVAILABLE.`);
             }
-            if (!isNotAvailable) airQuality.primaryPollutant = calculatedPrimaryPollutant.pollutantType;
+            if (!isNotAvailable) {
+                if (calculatedPrimaryPollutant.pollutantType && calculatedPrimaryPollutant.pollutantType !== "NOT_AVAILABLE") {
+                    airQuality.primaryPollutant = calculatedPrimaryPollutant.pollutantType;
+                } else if (forcePrimaryPollutant && particularAirQuality.pollutants.length > 0 && scale === AirQuality.Config.Scales.HJ6332012) {
+                    const fallbackCalc = AirQuality.Pollutants2AQI(
+                        { pollutants: particularAirQuality.pollutants },
+                        { AirQuality: { Current: { Index: { Provider: "Calculate", ForceCNPrimaryPollutants: true } } } },
+                    );
+                    if (fallbackCalc?.primaryPollutant && fallbackCalc.primaryPollutant !== "NOT_AVAILABLE") {
+                        airQuality.primaryPollutant = fallbackCalc.primaryPollutant;
+                    }
+                }
+            }
         }
 
         // AQI 为小时级观测，客户端 expireTime 保底至少 1800s（30 分钟），
@@ -2240,7 +2357,7 @@ export default class QWeather {
         };
 
         // 判断可用性：当前数据源不支持这个国家/地区
-        if (!this.#Config.Availability.AirQuality.includes(this.country)) {
+        if (!QWeather.#Config.Availability.AirQuality.includes(this.country)) {
             Console.warn("YesterdayAirQuality", `Unsupported country: ${this.country}`);
             return failedAirQuality;
         }
@@ -2286,7 +2403,7 @@ export default class QWeather {
             categoryIndex,
             index,
             pollutants,
-            primaryPollutant: this.#Config.Pollutants[hourlyEntry.primary] || "NOT_AVAILABLE",
+            primaryPollutant: QWeather.#MapPollutantCode(hourlyEntry.primary),
             scale: AirQuality.ToWeatherKitScale(AirQuality.Config.Scales.HJ6332012.weatherKitScale),
         };
     }

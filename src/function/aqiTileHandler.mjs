@@ -83,8 +83,9 @@ function tileCacheKey(gridEpoch, z, x, y, size) {
     return `https://cache.internal/weatherkit/aqi-tile/v7/${gridEpoch}/${z}/${x}/${y}?size=${size}&country=CN&colorFormat=agr`;
 }
 
-function buildEtag(gridEpoch, z, x, y, png) {
-    return `"wk-aqi7-${gridEpoch}-${z}-${x}-${y}-${crc32(png).toString(16)}"`;
+function buildEtag(gridEpoch, z, x, y, png, idatCrc) {
+    const hash = typeof idatCrc === "number" ? (idatCrc >>> 0) : crc32(png);
+    return `"wk-aqi7-${gridEpoch}-${z}-${x}-${y}-${hash.toString(16)}"`;
 }
 
 function hasAuthorizationHeader(reqHeaders) {
@@ -175,10 +176,10 @@ async function passthroughAppleTile(url, reqHeaders, method = "GET") {
 
 /**
  * 跨境/沿海瓦片并发拉取 Apple 原厂 PNG 并解码，用于保留同瓦片内香港、澳门、台湾、日韩及东南亚原厂 AQI 图层。
- * 任何 204/4xx/超时/异常均静默返回 null，绝不阻塞或影响中国大陆主图渲染。
+ * 区分合法无数据（204/404，可安全写缓存）与瞬时故障（5xx/超时/解码失败，transientError=true 不写 1h 共享缓存以免毒化邻国图层）。
  */
 async function fetchAppleOverlayPixels(url, reqHeaders, expectedSize) {
-    if (!hasAuthorizationHeader(reqHeaders)) return null;
+    if (!hasAuthorizationHeader(reqHeaders)) return { pixels: null, transientError: false };
     const upstreamUrl = `${APPLE_MAP_ORIGIN}${url.search}`;
     const headers = HonoWorkerAdapter.normalizeRequestHeaders(reqHeaders);
     delete headers["if-none-match"];
@@ -191,15 +192,20 @@ async function fetchAppleOverlayPixels(url, reqHeaders, expectedSize) {
         const init = { method: "GET", headers };
         if (controller) init.signal = controller.signal;
         const resp = await globalThis.fetch(upstreamUrl, init);
+        if (resp.status === 204 || resp.status === 404) {
+            try { resp.body?.cancel?.().catch?.(() => {}); } catch {}
+            return { pixels: null, transientError: false };
+        }
         if (resp.status !== 200) {
             try { resp.body?.cancel?.().catch?.(() => {}); } catch {}
-            return null;
+            return { pixels: null, transientError: true };
         }
         const buf = await resp.arrayBuffer();
-        if (!buf || buf.byteLength < 33 || buf.byteLength > 2 * 1024 * 1024) return null;
-        return await decodeGrayscale16Png(new Uint8Array(buf), expectedSize);
+        if (!buf || buf.byteLength < 33 || buf.byteLength > 2 * 1024 * 1024) return { pixels: null, transientError: true };
+        const pixels = await decodeGrayscale16Png(new Uint8Array(buf), expectedSize);
+        return { pixels, transientError: pixels === null };
     } catch {
-        return null;
+        return { pixels: null, transientError: true };
     } finally {
         if (timeoutId !== undefined) clearTimeout(timeoutId);
     }
@@ -365,6 +371,7 @@ export async function handleAirQualityTileRequest(c, { cache = globalThis.caches
     };
 
     // SWR 后台刷新：禁止向内层传递 waitUntil（消除嵌套 waitUntil），优先走 1 子请求/<0.3ms 预构建远端网格。
+    // Workers 生产运行时若已配置预构建源且本次回源暂不可达，不再在 waitUntil 内执行 30–80ms 重型 DEM/IDW 构建（会触发 Free Plan 10ms CPU 超限）。
     const triggerSwrRefresh = currentNow => {
         if (typeof waitUntil !== "function") return;
         waitUntil(
@@ -377,7 +384,7 @@ export async function handleAirQualityTileRequest(c, { cache = globalThis.caches
                         waitUntil: undefined,
                         now,
                     });
-                    if (prebuilt) return;
+                    if (prebuilt || isWorkersRuntime()) return;
                 }
                 await invokeFullGridResolver({
                     skipInitialL2Read: false,
@@ -474,7 +481,9 @@ export async function handleAirQualityTileRequest(c, { cache = globalThis.caches
     }
 
     const nowMs = now();
-    const gridEpoch = gridMeta.cachedAt;
+    // 瓦片缓存键与 ETag 绑定不可变的网格内容纪元 generatedAt（降级为 cachedAt），
+    // 彻底消除预构建网格在 30..180min 窗口内每 5min SWR 复查推动 cachedAt 导致全量瓦片缓存雪崩失效的问题。
+    const gridEpoch = Number.isFinite(gridMeta.generatedAt) && gridMeta.generatedAt > 0 ? gridMeta.generatedAt : gridMeta.cachedAt;
     const cacheKey = tileCacheKey(gridEpoch, params.z, params.x, params.y, params.size);
 
     // 3. 纪元绑定 L1 命中（< 0.3 ms CPU，零光栅化、零编码）
@@ -507,7 +516,7 @@ export async function handleAirQualityTileRequest(c, { cache = globalThis.caches
     const effectiveBorder = preLandMask.mode === "mask";
     const applePixelsPromise = effectiveBorder && hasAppleAuth
         ? fetchAppleOverlayPixels(url, reqHeaders, params.size)
-        : Promise.resolve(null);
+        : Promise.resolve({ pixels: null, transientError: false });
 
     if (!gridEntry) {
         const loadGrid = async () => {
@@ -540,11 +549,13 @@ export async function handleAirQualityTileRequest(c, { cache = globalThis.caches
     }
 
     // 6. 渲染与写回纪元绑定缓存（单飞行去重）
-    const effectiveEpoch = gridEntry.cachedAt;
+    const effectiveEpoch = Number.isFinite(gridEntry.generatedAt) && gridEntry.generatedAt > 0 ? gridEntry.generatedAt : gridEntry.cachedAt;
     const effectiveCacheKey = effectiveEpoch === gridEpoch ? cacheKey : tileCacheKey(effectiveEpoch, params.z, params.x, params.y, params.size);
 
     const generateAndStore = async () => {
-        const applePixels = await applePixelsPromise;
+        const appleResult = await applePixelsPromise;
+        const applePixels = appleResult?.pixels ?? null;
+        const appleTransientError = Boolean(appleResult?.transientError);
 
         const rendered = await renderAqiTilePng({
             z: params.z,
@@ -561,14 +572,15 @@ export async function handleAirQualityTileRequest(c, { cache = globalThis.caches
             png: rendered.png,
             minAqi: rendered.minAqi,
             maxAqi: rendered.maxAqi,
-            etag: buildEtag(effectiveEpoch, params.z, params.x, params.y, rendered.png),
+            etag: buildEtag(effectiveEpoch, params.z, params.x, params.y, rendered.png, rendered.idatCrc),
             source: gridEntry.source,
             stationCount: gridEntry.stationCount || 0,
             borderComposite,
-            cachedAt: effectiveEpoch,
+            cachedAt: gridEntry.cachedAt,
         };
-        // 跨境瓦片仅在带 Apple 鉴权（真实客户端）时写共享缓存，防止无鉴权探针把合成好的港澳台/邻国缓存覆写为纯大陆
-        const allowCacheWrite = !effectiveBorder || hasAppleAuth;
+        // 跨境瓦片仅在带 Apple 鉴权且未发生 Apple 瞬时 5xx/超时/解码异常时写共享缓存，
+        // 既防无鉴权探针覆写邻国图层，也防 Apple 短暂超时把纯大陆结果毒化缓存 1 小时。
+        const allowCacheWrite = !effectiveBorder || (hasAppleAuth && !appleTransientError);
         if (allowCacheWrite) {
             tileL1Set(effectiveCacheKey, entry);
             if (cache) {

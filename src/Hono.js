@@ -46,6 +46,12 @@ async function fetchUpstreamWithTimeout($request, timeoutMs = 4000) {
             if (contentType && !headers["content-type"]) headers["Content-Type"] = contentType;
         }
         const contentType = String(headers["content-type"] ?? headers["Content-Type"] ?? "").split(";")[0].trim().toLowerCase();
+        // fetch() 的 text()/arrayBuffer() 已自动解压响应体，必须剥离上游 content-encoding/content-length，
+        // 避免 HonoWorkerAdapter.writeResponse 误判为已压缩而跳过 gzip 写出大体积明文。
+        for (const k of Object.keys(headers)) {
+            const lower = k.toLowerCase();
+            if (lower === "content-encoding" || lower === "content-length") delete headers[k];
+        }
         const result = { status: response.status, statusCode: response.status, ok: response.ok, headers };
         if (contentType === "application/json" || contentType === "text/json" || contentType.startsWith("text/")) {
             result.body = await response.text();
@@ -123,7 +129,8 @@ const app = new Hono()
                 const availabilityUrl = new URL($request.url);
                 if ($request.method === "GET" && availabilityUrl.hostname === "weatherkit.apple.com" && availabilityUrl.pathname.startsWith("/api/v1/availability/")) {
                     const availabilityParams = $request._wkContext?.parameters ?? parseWeatherKitURL(availabilityUrl);
-                    const cacheKey = availabilityCacheKey(availabilityUrl, availabilityParams, resolveCountryForResponse(availabilityUrl, availabilityParams));
+                    const availabilityCountry = $request._wkContext?.country ?? resolveCountryForResponse(availabilityUrl, availabilityParams);
+                    const cacheKey = availabilityCacheKey(availabilityUrl, availabilityParams, availabilityCountry);
                     if (cacheKey) {
                         $response = await getAvailabilityWithCache({
                             key: cacheKey,
@@ -233,6 +240,13 @@ const app = new Hono()
                                             if (rawRelativeDailyStart !== null && rawRelativeDailyStart !== "" && Number.isInteger(Number(rawRelativeDailyStart))) {
                                                 const dayOffset = Number(rawRelativeDailyStart);
                                                 begin = (Math.floor((Date.now() + 8 * 3600 * 1000) / 86400000) + dayOffset) * 86400 - 8 * 3600;
+                                            }
+                                        }
+                                        if (begin === undefined) {
+                                            const rawHourlyStart = reqUrl.searchParams.get("hourlyStart");
+                                            if (rawHourlyStart) {
+                                                const parsedHourlyStart = Date.parse(rawHourlyStart);
+                                                if (Number.isFinite(parsedHourlyStart)) begin = Math.floor(parsedHourlyStart / 1000);
                                             }
                                         }
                                         prefetchPromises.push(cc.prefetchWeather({

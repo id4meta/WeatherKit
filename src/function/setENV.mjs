@@ -200,21 +200,48 @@ const isBlockedCloudArgumentKey = key => {
         key.startsWith("API[")
     );
 };
+const isUnsafeObjectKey = key => key === "__proto__" || key === "constructor" || key === "prototype";
+
+const parseArgumentStringToObject = raw => {
+    const out = {};
+    for (const part of String(raw).split("&")) {
+        if (!part) continue;
+        const eq = part.indexOf("=");
+        const rawKey = eq >= 0 ? part.slice(0, eq) : part;
+        const rawVal = eq >= 0 ? part.slice(eq + 1) : "";
+        if (!rawKey || isBlockedCloudArgumentKey(rawKey)) continue;
+        const key = decodeCloudArgumentKey(rawKey);
+        if (!key || isBlockedCloudArgumentKey(key)) continue;
+        let val = rawVal;
+        try {
+            val = decodeURIComponent(rawVal.replace(/\+/g, " "));
+        } catch {}
+        if (val === "true") val = true;
+        else if (val === "false") val = false;
+        const segments = key.split(".");
+        if (segments.some(seg => !seg || isUnsafeObjectKey(seg))) continue;
+        let cursor = out;
+        for (let i = 0; i < segments.length - 1; i++) {
+            const seg = segments[i];
+            if (!Object.prototype.hasOwnProperty.call(cursor, seg) || typeof cursor[seg] !== "object" || cursor[seg] === null) {
+                cursor[seg] = {};
+            }
+            cursor = cursor[seg];
+        }
+        cursor[segments[segments.length - 1]] = val;
+    }
+    return out;
+};
+
 const sanitizeCloudArgument = argument => {
     if (typeof argument === "string") {
-        return argument
-            .split("&")
-            .filter(part => {
-                const key = part.split("=")[0];
-                return !isBlockedCloudArgumentKey(key);
-            })
-            .join("&");
+        return parseArgumentStringToObject(argument);
     }
     if (argument && typeof argument === "object") {
         const keys = Object.keys(argument);
-        if (!keys.some(isBlockedCloudArgumentKey)) return argument;
+        if (!keys.some(k => isBlockedCloudArgumentKey(k) || isUnsafeObjectKey(k))) return argument;
         const copy = { ...argument };
-        for (const key of keys) if (isBlockedCloudArgumentKey(key)) delete copy[key];
+        for (const key of keys) if (isBlockedCloudArgumentKey(key) || isUnsafeObjectKey(key)) delete copy[key];
         return copy;
     }
     return argument;

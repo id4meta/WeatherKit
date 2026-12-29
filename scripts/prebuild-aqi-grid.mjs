@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 /**
- * 离线预构建中国大陆 0.1°（376×641）超清 AQI 网格（WKAQ v1 紧凑二进制格式，482,064 B），
+ * 离线预构建中国大陆 0.05°（751×1281）超清 AQI 网格（WKAQ v1 紧凑二进制格式，1,924,094 B），
  * 供 GitHub Actions 定时发布到 orphan 分支 `aqi-grid-data`，让 Cloudflare Workers Free Plan
- * 仅用 1 次子请求与 < 0.3 ms CPU 零拷贝加载全局网格，彻底避免在 Worker 内跑 145 KB DEM/IDW 插值。
+ * 仅用 1 次子请求与 < 0.3 ms CPU 零拷贝加载全局网格，彻底避免在 Worker 内跑 DEM/IDW 插值。
  *
  * 用法：
  *   node scripts/prebuild-aqi-grid.mjs [--out dist/china-aqi-grid.bin] [--meta dist/meta.json] [--dry-run] [--synthetic]
@@ -112,6 +112,7 @@ export async function runPrebuild(argv = process.argv.slice(2), env = process.en
         source: verified.rawSource,
         stationCount: verified.stationCount,
         camsFilled: Number(grid.camsFilled) || 0,
+        camsTotal: Number(grid.camsTotal) || 0,
         rows: AQI_GRID_SPEC_0P05.ROWS,
         cols: AQI_GRID_SPEC_0P05.COLS,
         step: AQI_GRID_SPEC_0P05.STEP,

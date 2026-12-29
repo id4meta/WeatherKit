@@ -11,6 +11,7 @@ export function sanitizeErrorMessage(error) {
     const text = error instanceof Error ? `${error.name}: ${error.message}` : String(error ?? "");
     return text
         .replace(/(api\.caiyunapp\.com\/v2\.6\/)[^/\s]+/gi, "$1***")
-        .replace(/([?&](?:token|key|api[-_]?key)=)[^&\s]+/gi, "$1***")
-        .replace(/(x-qw-api-key\s*[:=]\s*)[^\s,;]+/gi, "$1***");
+        .replace(/([?&](?:token|key|api[-_]?key|sig)=)[^&\s]+/gi, "$1***")
+        .replace(/(x-(?:qw-api-key|proxy-auth)\s*[:=]\s*)[^\s,;]+/gi, "$1***")
+        .replace(/(authorization\s*[:=]\s*(?:bearer|hhmac)\s+)[^\s,;]+/gi, "$1***");
 }

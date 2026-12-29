@@ -14,6 +14,7 @@ on:
       - 'src/function/aqiTileGrid.mjs'
       - 'src/function/aqiTileGridStore.mjs'
       - 'src/function/chinaElevationDem.mjs'
+      - 'src/function/chinaMainlandHighRes.mjs'
 
 permissions:
   contents: write
