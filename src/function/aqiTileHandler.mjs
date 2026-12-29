@@ -3,11 +3,14 @@ import { resolveCredentials } from "./credentials.mjs";
 import { classifyTileMainlandQuick, crc32, decodeGrayscale16Png, rasterizeMainlandLandMask, renderAqiTilePng } from "./aqiTilePng.mjs";
 import {
     AQI_GRID_LIMITS,
+    claimPrebuiltSwrCooldown,
+    fetchPrebuiltChinaAqiGrid,
     getGridL1,
     getGridMetaL1,
     isPrimaryQualitySource,
     peekGlobalGridMetaFromL2,
     readGlobalGridFromL2,
+    resolvePrebuiltGridUrl,
     setGridL1,
     setGridMetaL1,
 } from "./aqiTileGridStore.mjs";
@@ -35,7 +38,7 @@ const HARD_TTL_MS = AQI_TILE_CACHE_TTL.HARD_SECONDS * 1000;
 const DEGRADED_HARD_TTL_MS = AQI_TILE_CACHE_TTL.DEGRADED_HARD_SECONDS * 1000;
 
 function isDegradedTileSource(source) {
-    return Boolean(source && source !== "cnemc" && source !== "waqi+qw");
+    return Boolean(source && !isPrimaryQualitySource(source));
 }
 
 function entryHardTtlMs(entry) {
@@ -162,6 +165,9 @@ async function passthroughAppleTile(url, reqHeaders, method = "GET") {
             statusText: upstream.statusText,
             headers: respHeaders,
         });
+    } catch (error) {
+        if (error && typeof error === "object") error.__upstream = true;
+        throw error;
     } finally {
         if (timeoutId !== undefined) clearTimeout(timeoutId);
     }
@@ -309,8 +315,10 @@ export async function handleAirQualityTileRequest(c, { cache = globalThis.caches
     const method = c.req.method;
     const ifNoneMatch = c.req.header("if-none-match") || "";
 
-    // 非 agr 格式或明确非 CN 区域：零成本直通 Apple 原厂瓦片
-    if (params.colorFormat !== "agr" || (params.country && params.country !== "CN")) {
+    // 非 agr 格式：零成本直通 Apple 原厂瓦片；不按设备区域 country 拦截，
+    // 以便非 CN 区域（如 US/HK/JP）设备浏览中国大陆地图时同样展示高精 AQI 瓦片，
+    // 纯境外/公海/港澳台瓦片由下方 O(1) 几何预检（< 0.1 ms）零成本直通。
+    if (params.colorFormat !== "agr") {
         return passthroughAppleTile(url, reqHeaders, method);
     }
 
@@ -333,23 +341,52 @@ export async function handleAirQualityTileRequest(c, { cache = globalThis.caches
     //    - 冷 isolate 命中 304 / HIT-L2 时仅读 L2 响应头获取 X-Cached-At，零 482KB 网格体传输、零 DEM 加载（< 1 ms CPU）；
     //    - 仅在网格不存在或需要渲染 MISS 时按需读 L2 零拷贝 Uint16Array 或动态加载 aqiTileGrid.mjs 重建。
     const credentials = resolveCredentials(undefined, c.env);
+    const prebuiltGridUrl = resolvePrebuiltGridUrl(c.env);
     const hasExtraPoints = Array.isArray(extraPoints) && extraPoints.length > 0;
     const nowInit = now();
     let gridEntry = null;
     let gridMeta = null;
 
-    const invokeFullGridResolver = async (skipInitialL2Read = false) => {
+    const invokeFullGridResolver = async ({ skipInitialL2Read = false, allowWaitUntil = true, forceRebuild = false, swrBackground = false } = {}) => {
         const { getGlobalChinaAqiGrid } = await loadAqiTileGridModule();
         return getGlobalChinaAqiGrid({
             waqiToken: credentials.waqiToken,
             qweatherHost: credentials.qweatherHost,
             qweatherToken: credentials.qweatherToken,
-            waitUntil,
+            prebuiltGridUrl: forceRebuild && !swrBackground ? "" : prebuiltGridUrl,
+            waitUntil: allowWaitUntil ? waitUntil : undefined,
             cache,
             now,
             extraPoints: hasExtraPoints ? extraPoints : [],
             skipInitialL2Read,
+            forceRebuild,
+            swrBackground,
         });
+    };
+
+    // SWR 后台刷新：禁止向内层传递 waitUntil（消除嵌套 waitUntil），优先走 1 子请求/<0.3ms 预构建远端网格。
+    const triggerSwrRefresh = currentNow => {
+        if (typeof waitUntil !== "function") return;
+        waitUntil(
+            (async () => {
+                if (prebuiltGridUrl && !hasExtraPoints) {
+                    if (!claimPrebuiltSwrCooldown(currentNow)) return;
+                    const prebuilt = await fetchPrebuiltChinaAqiGrid({
+                        url: prebuiltGridUrl,
+                        cache,
+                        waitUntil: undefined,
+                        now,
+                    });
+                    if (prebuilt) return;
+                }
+                await invokeFullGridResolver({
+                    skipInitialL2Read: false,
+                    allowWaitUntil: false,
+                    forceRebuild: true,
+                    swrBackground: true,
+                });
+            })().catch(() => {}),
+        );
     };
 
     if (!hasExtraPoints) {
@@ -361,8 +398,8 @@ export async function handleAirQualityTileRequest(c, { cache = globalThis.caches
             if (nowInit < warmL1.cachedAt + hardMs) {
                 gridEntry = warmL1;
                 gridMeta = warmL1;
-                if (nowInit >= warmL1.cachedAt + softMs && typeof waitUntil === "function") {
-                    waitUntil(invokeFullGridResolver(false).catch(() => {}));
+                if (nowInit >= warmL1.cachedAt + softMs) {
+                    triggerSwrRefresh(nowInit);
                 }
             }
         }
@@ -374,8 +411,8 @@ export async function handleAirQualityTileRequest(c, { cache = globalThis.caches
                 const softMs = isPrimary ? AQI_GRID_LIMITS.SOFT_TTL_MS : AQI_GRID_LIMITS.DEGRADED_SOFT_TTL_MS;
                 if (nowInit < warmMeta.cachedAt + hardMs && nowInit - (warmMeta.checkedAt || 0) < AQI_GRID_LIMITS.L2_UPGRADE_CHECK_INTERVAL_MS) {
                     gridMeta = warmMeta;
-                    if (nowInit >= warmMeta.cachedAt + softMs && typeof waitUntil === "function") {
-                        waitUntil(invokeFullGridResolver(false).catch(() => {}));
+                    if (nowInit >= warmMeta.cachedAt + softMs) {
+                        triggerSwrRefresh(nowInit);
                     }
                 }
             }
@@ -386,14 +423,27 @@ export async function handleAirQualityTileRequest(c, { cache = globalThis.caches
                 gridMeta = { ...peeked, checkedAt: nowInit };
                 setGridMetaL1(gridMeta);
                 const softMs = isPrimaryQualitySource(peeked.source) ? AQI_GRID_LIMITS.SOFT_TTL_MS : AQI_GRID_LIMITS.DEGRADED_SOFT_TTL_MS;
-                if (nowInit >= peeked.cachedAt + softMs && typeof waitUntil === "function") {
-                    waitUntil(invokeFullGridResolver(false).catch(() => {}));
+                if (nowInit >= peeked.cachedAt + softMs) {
+                    triggerSwrRefresh(nowInit);
                 }
             }
         }
     }
 
     let freshlyBuiltGrid = false;
+    if (!gridMeta && prebuiltGridUrl && !hasExtraPoints) {
+        // 优先单次子请求拉取 GitHub Actions 预构建二进制网格（< 0.3 ms 零拷贝解码、零 DEM/IDW CPU）
+        const prebuilt = await fetchPrebuiltChinaAqiGrid({
+            url: prebuiltGridUrl,
+            cache,
+            waitUntil,
+            now,
+        });
+        if (prebuilt) {
+            gridEntry = prebuilt;
+            gridMeta = prebuilt;
+        }
+    }
     if (!gridMeta) {
         // Workers 冷网格多瓦片同毫秒并发时，按瓦片坐标确定性微错峰（0..280ms）：
         // 0 号槽立即抢占 L2 构建锁完成单次构建，其余槽醒来直接复用 L2 网格，杜绝惊群触发 WAQI 429 并缩短冷瓦片等待。
@@ -411,7 +461,7 @@ export async function handleAirQualityTileRequest(c, { cache = globalThis.caches
         }
         if (!gridMeta) {
             try {
-                gridEntry = await invokeFullGridResolver(!hasExtraPoints && Boolean(cache));
+                gridEntry = await invokeFullGridResolver({ skipInitialL2Read: !hasExtraPoints && Boolean(cache), allowWaitUntil: true });
                 gridMeta = gridEntry;
                 freshlyBuiltGrid = Boolean(gridEntry);
             } catch (error) {
@@ -466,8 +516,17 @@ export async function handleAirQualityTileRequest(c, { cache = globalThis.caches
                 setGridL1(l2Grid);
                 return l2Grid;
             }
+            if (prebuiltGridUrl && !hasExtraPoints) {
+                const prebuilt = await fetchPrebuiltChinaAqiGrid({
+                    url: prebuiltGridUrl,
+                    cache,
+                    waitUntil,
+                    now,
+                });
+                if (prebuilt) return prebuilt;
+            }
             try {
-                return await invokeFullGridResolver(true);
+                return await invokeFullGridResolver({ skipInitialL2Read: true, allowWaitUntil: true });
             } catch (error) {
                 console.warn("aqiTile grid miss reload error, falling back to Apple:", sanitizeErrorMessage(error));
                 return null;
@@ -562,8 +621,9 @@ export async function handleAirQualityTileRequest(c, { cache = globalThis.caches
  */
 export async function prewarmChinaAqiGridInBackground({ env, cache = globalThis.caches?.default, waitUntil, now = Date.now } = {}) {
     if (!cache) return "skipped";
+    const prebuiltGridUrl = resolvePrebuiltGridUrl(env);
     const credentials = resolveCredentials(undefined, env);
-    if (!credentials.waqiToken && !(credentials.qweatherHost && credentials.qweatherToken)) return "skipped";
+    if (!prebuiltGridUrl && !credentials.waqiToken && !(credentials.qweatherHost && credentials.qweatherToken)) return "skipped";
 
     const nowMs = now();
     const warmL1 = getGridL1();
@@ -583,16 +643,28 @@ export async function prewarmChinaAqiGridInBackground({ env, cache = globalThis.
         if (nowMs < peeked.cachedAt + softMs) return "warm-l2";
     }
 
+    if (prebuiltGridUrl) {
+        const prebuilt = await fetchPrebuiltChinaAqiGrid({
+            url: prebuiltGridUrl,
+            cache,
+            waitUntil: undefined,
+            now,
+        });
+        if (prebuilt) return "rebuilt";
+    }
+
     const { getGlobalChinaAqiGrid } = await loadAqiTileGridModule();
-    await getGlobalChinaAqiGrid({
+    const rebuilt = await getGlobalChinaAqiGrid({
         waqiToken: credentials.waqiToken,
         qweatherHost: credentials.qweatherHost,
         qweatherToken: credentials.qweatherToken,
+        prebuiltGridUrl: "",
         waitUntil: undefined,
         cache,
         now,
         skipInitialL2Read: !peeked,
         prewarmMode: true,
+        forceRebuild: true,
     });
-    return "rebuilt";
+    return rebuilt ? "rebuilt" : "skipped";
 }

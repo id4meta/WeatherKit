@@ -122,11 +122,46 @@ test("credentials resolve env over Settings over database defaults, blank env ig
     assert.equal(defaults.qweatherHost, "devapi.qweather.com");
 });
 
-test("cloud $argument cannot override API and database defaults stay unpolluted", () => {
+test("cloud $argument cannot override API (including percent-encoded keys) and database defaults stay unpolluted", () => {
     const before = database.WeatherKit.Settings.API.QWeather.Host;
-    const env = setENV("iRingo", "WeatherKit", database, "API.QWeather.Host=evil.com&LogLevel=OFF");
-    assert.notEqual(env.Settings.API?.QWeather?.Host, "evil.com");
-    assert.equal(database.WeatherKit.Settings.API.QWeather.Host, before);
+    for (const arg of [
+        "API.QWeather.Host=evil.com&LogLevel=OFF",
+        "%41PI.QWeather.Host=evil.com&LogLevel=OFF",
+        "API%2EQWeather%2EHost=evil.com&LogLevel=OFF",
+        "API%5BQWeather%5D%5BHost%5D=evil.com&LogLevel=OFF",
+        "%E0%A4%A=1&LogLevel=OFF",
+        { "%41PI": { QWeather: { Host: "evil.com" } }, LogLevel: "OFF" },
+    ]) {
+        const env = setENV("iRingo", "WeatherKit", database, arg);
+        assert.notEqual(env.Settings.API?.QWeather?.Host, "evil.com", `blocked arg: ${JSON.stringify(arg)}`);
+        assert.equal(database.WeatherKit.Settings.API.QWeather.Host, before);
+    }
+});
+
+test("D8 InjectWeatherAlerts only signs detailsUrl when newWeatherAlerts actually merge", async () => {
+    const { Response } = await import("../src/process/Response.mjs");
+    const detailsUrl = "https://weatherkit.apple.com/alertDetails/index.html?ids=jianye-101190110&lang=zh-CN";
+    const originalBody = {
+        weatherAlerts: {
+            metadata: { providerName: "Apple", temporarilyUnavailable: false },
+            detailsUrl,
+            alerts: [{ description: "暴雨黄色预警", severity: "moderate" }],
+        },
+    };
+    const req = {
+        method: "GET",
+        headers: {},
+        url: "https://weatherkit.apple.com/api/v3/weather/zh-CN/32.115/118.814?country=CN&dataSets=weatherAlerts",
+        _runtimeEnv: { PROXY_AUTH_SECRET: "unit-secret" },
+        _argument: { LogLevel: "OFF", Storage: "Argument", DataSets: ["weatherAlerts"], WeatherAlerts: { Provider: "WeatherKit" } },
+    };
+    const res = await Response(req, {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(originalBody),
+    });
+    const parsed = JSON.parse(res.body);
+    assert.equal(parsed.weatherAlerts.detailsUrl, detailsUrl, "untouched Apple weatherAlerts must NOT have detailsUrl signed/mutated");
 });
 
 test("sync does not flip on expired forecast or before first summary, and tightens zero expire", () => {

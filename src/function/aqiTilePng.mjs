@@ -1,5 +1,5 @@
 import { getChinaMainlandHighResPolygons, pointInFlatRing } from "./chinaMainlandHighRes.mjs";
-import { AQI_GRID_SPEC, sampleGlobalAqiBicubic } from "./aqiTileGridStore.mjs";
+import { AQI_GRID_SPEC } from "./aqiTileGridStore.mjs";
 
 const PNG_SIGNATURE = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
 const CRC_TABLE = new Uint32Array(256);
@@ -28,7 +28,17 @@ function makePngChunk(type, data) {
     return chunk;
 }
 
+// 优先使用原生 node:zlib（Cloudflare Workers nodejs_compat 与 Node 均为 C++ 实现，level=1 耗时 ~1-2ms，
+// 比默认 level=6 的 CompressionStream 快 5 倍），无 node:zlib 时无缝回退 Web CompressionStream。
+let nodeZlibPromise;
+const loadNodeZlib = () => (nodeZlibPromise ??= import("node:zlib").catch(() => null));
+
 async function deflateZlib(raw) {
+    const zlib = await loadNodeZlib();
+    if (typeof zlib?.deflateSync === "function") {
+        const out = zlib.deflateSync(raw, { level: 1 });
+        return new Uint8Array(out.buffer, out.byteOffset, out.byteLength);
+    }
     if (typeof CompressionStream !== "function") {
         throw new Error("CompressionStream is unavailable");
     }
@@ -56,6 +66,15 @@ async function deflateZlib(raw) {
 }
 
 async function inflateZlib(compressed, maxBytes = 0) {
+    const zlib = await loadNodeZlib();
+    if (typeof zlib?.inflateSync === "function") {
+        try {
+            const out = zlib.inflateSync(compressed, maxBytes > 0 ? { maxOutputLength: maxBytes } : undefined);
+            return new Uint8Array(out.buffer, out.byteOffset, out.byteLength);
+        } catch {
+            return null;
+        }
+    }
     if (typeof DecompressionStream !== "function") {
         return null;
     }
@@ -249,13 +268,16 @@ export async function encodeGrayscale16Png(rawScanlines, width, height) {
     return png;
 }
 
+const RAD_TO_DEG = 180 / Math.PI;
+
 export function tileXToLon(x, z) {
     return (x / 2 ** z) * 360 - 180;
 }
 
 export function tileYToLat(y, z) {
     const n = Math.PI - (2 * Math.PI * y) / 2 ** z;
-    return (180 / Math.PI) * Math.atan(0.5 * (Math.exp(n) - Math.exp(-n)));
+    const e = Math.exp(n);
+    return RAD_TO_DEG * Math.atan(0.5 * (e - 1 / e));
 }
 
 export function tileBounds(z, x, y) {
@@ -265,6 +287,55 @@ export function tileBounds(z, x, y) {
         north: tileYToLat(y, z),
         south: tileYToLat(y + 1, z),
     };
+}
+
+// 惰性构建一次多边形 32 边分块包围盒索引（< 0.2ms，常驻 isolate），
+// 使中高缩放瓦片（z>=5）O(1) 批量剪枝 95% 以上远离瓦片的国界/海岸线边。
+const POLY_CHUNK_EDGES = 32;
+let cachedPolyIndex = null;
+
+function getIndexedPolygons() {
+    if (cachedPolyIndex) return cachedPolyIndex;
+    const polys = getChinaMainlandHighResPolygons();
+    const indexed = new Array(polys.length);
+    for (let p = 0; p < polys.length; p++) {
+        const [bbox, ring] = polys[p];
+        const edgeCount = ring.length >> 1;
+        const numChunks = Math.ceil(edgeCount / POLY_CHUNK_EDGES);
+        const chunkBbox = new Float64Array(numChunks * 4);
+        for (let c = 0; c < numChunks; c++) {
+            const eStart = c * POLY_CHUNK_EDGES;
+            const eEnd = Math.min(edgeCount, eStart + POLY_CHUNK_EDGES);
+            let minX = Number.POSITIVE_INFINITY;
+            let maxX = Number.NEGATIVE_INFINITY;
+            let minY = Number.POSITIVE_INFINITY;
+            let maxY = Number.NEGATIVE_INFINITY;
+            for (let e = eStart; e < eEnd; e++) {
+                const i = e << 1;
+                const j = i === 0 ? ring.length - 2 : i - 2;
+                const x1 = ring[i];
+                const y1 = ring[i + 1];
+                const x2 = ring[j];
+                const y2 = ring[j + 1];
+                if (x1 < minX) minX = x1;
+                if (x1 > maxX) maxX = x1;
+                if (x2 < minX) minX = x2;
+                if (x2 > maxX) maxX = x2;
+                if (y1 < minY) minY = y1;
+                if (y1 > maxY) maxY = y1;
+                if (y2 < minY) minY = y2;
+                if (y2 > maxY) maxY = y2;
+            }
+            const o = c << 2;
+            chunkBbox[o] = minX;
+            chunkBbox[o + 1] = maxX;
+            chunkBbox[o + 2] = minY;
+            chunkBbox[o + 3] = maxY;
+        }
+        indexed[p] = { bbox, ring, edgeCount, numChunks, chunkBbox };
+    }
+    cachedPolyIndex = indexed;
+    return indexed;
 }
 
 /**
@@ -280,38 +351,45 @@ export function tileBounds(z, x, y) {
 export function classifyTileMainlandQuick(z, x, y) {
     const { west, east, south, north } = tileBounds(z, x, y);
     if (east < 72.0 || west > 137.0 || north < 17.5 || south > 55.0) return "empty";
-    const polys = getChinaMainlandHighResPolygons();
+    const polys = getIndexedPolygons();
     const activePolys = [];
     for (let p = 0; p < polys.length; p++) {
         const poly = polys[p];
-        const [minLon, maxLon, minLat, maxLat] = poly[0];
+        const [minLon, maxLon, minLat, maxLat] = poly.bbox;
         if (east < minLon || west > maxLon || north < minLat || south > maxLat) continue;
         activePolys.push(poly);
     }
     if (activePolys.length === 0) return "empty";
 
     for (let p = 0; p < activePolys.length; p++) {
-        const ring = activePolys[p][1];
-        const n = ring.length;
-        for (let i = 0, j = n - 2; i < n; j = i, i += 2) {
-            const x1 = ring[i];
-            const y1 = ring[i + 1];
-            const x2 = ring[j];
-            const y2 = ring[j + 1];
-            const loY = y1 < y2 ? y1 : y2;
-            const hiY = y1 < y2 ? y2 : y1;
-            if (hiY < south || loY > north) continue;
-            const loX = x1 < x2 ? x1 : x2;
-            const hiX = x1 < x2 ? x2 : x1;
-            if (hiX >= west && loX <= east) return "border";
+        const { ring, edgeCount, numChunks, chunkBbox } = activePolys[p];
+        for (let c = 0; c < numChunks; c++) {
+            const o = c << 2;
+            if (chunkBbox[o + 1] < west || chunkBbox[o] > east || chunkBbox[o + 3] < south || chunkBbox[o + 2] > north) continue;
+            const eStart = c * POLY_CHUNK_EDGES;
+            const eEnd = eStart + POLY_CHUNK_EDGES < edgeCount ? eStart + POLY_CHUNK_EDGES : edgeCount;
+            for (let e = eStart; e < eEnd; e++) {
+                const i = e << 1;
+                const j = i === 0 ? ring.length - 2 : i - 2;
+                const x1 = ring[i];
+                const y1 = ring[i + 1];
+                const x2 = ring[j];
+                const y2 = ring[j + 1];
+                const loY = y1 < y2 ? y1 : y2;
+                const hiY = y1 < y2 ? y2 : y1;
+                if (hiY < south || loY > north) continue;
+                const loX = x1 < x2 ? x1 : x2;
+                const hiX = x1 < x2 ? x2 : x1;
+                if (hiX >= west && loX <= east) return "border";
+            }
         }
     }
 
     const cLon = (west + east) * 0.5;
     const cLat = (south + north) * 0.5;
     for (let p = 0; p < activePolys.length; p++) {
-        const [[minLon, maxLon, minLat, maxLat], ring] = activePolys[p];
-        if (cLon < minLon || cLon > maxLon || cLat < minLat || cLat > maxLat) continue;
+        const { bbox, ring } = activePolys[p];
+        if (cLon < bbox[0] || cLon > bbox[1] || cLat < bbox[2] || cLat > bbox[3]) continue;
         if (pointInFlatRing(cLon, cLat, ring)) return "full";
     }
     return "empty";
@@ -329,74 +407,95 @@ export function aqiToAgrValueByte(aqi) {
 }
 
 /**
- * 高精度像素级（512x512 / 256x256）中国大陆陆地蒙版光栅化器：
+ * 高精度像素级（512x512 / 256x256）中国大陆陆地蒙版光栅化器（分块包围盒剪枝 + O(E) 行桶活动边表 + 左侧事件扫描）：
  * - 纯瓦片外快速返回 mode="empty"（< 0.1ms）；
  * - 纯内陆瓦片（无任何边界线穿过瓦片矩形且中心在内）快速返回 mode="full"（< 0.1ms）；
- * - 海岸线/国界瓦片使用 4x 垂直子行 + 水平解析覆盖度计算 1.0px 丝滑抗锯齿 Alpha（对齐 Apple 原厂锐度，跨瓦片无缝）。
+ * - 海岸线/国界瓦片使用 2x 垂直子行 + 水平解析覆盖度计算 1.0px 丝滑抗锯齿 Alpha（对齐 Apple 原厂锐度，跨瓦片无缝），
+ *   同时输出每行陆地水平包络 [rowMinPx, rowMaxPx]，供渲染阶段零损耗跳过海面/境外网格单元。
  * @param {number} z
  * @param {number} x
  * @param {number} y
  * @param {number} [size=512]
- * @returns {{ mode: "empty" | "full" | "mask", alpha: Uint8Array | null, inside: number, bounds: { west: number, east: number, north: number, south: number } }}
  */
 export function rasterizeMainlandLandMask(z, x, y, size = 512) {
     const bounds = tileBounds(z, x, y);
     const { west, east, south, north } = bounds;
-    const polys = getChinaMainlandHighResPolygons();
+    const polys = getIndexedPolygons();
 
     const activePolys = [];
     for (let p = 0; p < polys.length; p++) {
         const poly = polys[p];
-        const [minLon, maxLon, minLat, maxLat] = poly[0];
+        const [minLon, maxLon, minLat, maxLat] = poly.bbox;
         if (east < minLon || west > maxLon || north < minLat || south > maxLat) continue;
         activePolys.push(poly);
     }
 
     if (activePolys.length === 0) {
-        return { mode: "empty", alpha: null, inside: 0, bounds };
+        return { mode: "empty", alpha: null, inside: 0, bounds, rowMinPx: null, rowMaxPx: null };
     }
 
-    // 收集与瓦片纬度范围相交的边：
+    // 收集与瓦片纬度范围相交的边（经 32 边分块包围盒批量剪枝）：
     // - 严格位于瓦片右侧（loX > east）的边永不影响瓦片内奇偶性，直接丢弃；
-    // - 严格位于瓦片左侧（hiX < west）的边仅参与左侧奇偶异或，不计算交点 x、不排序（消除沿海瓦片对西半国 500+ 边重复排序）；
-    // - 仅与 [west, east] 相交的边进入精细扫描线求交。
+    // - 严格位于瓦片左侧（hiX < west）的边仅在 loY/hiY 处翻转左侧奇偶，排序后按扫描线 O(1) 摊还推进；
+    // - 与 [west, east] 相交的边直接按起始像素行挂入 O(E) 行桶活动边表，零比较排序。
     const tileYMin = [];
     const tileYMax = [];
     const tileXAtMin = [];
     const tileSlope = [];
-    const leftYMin = [];
-    const leftYMax = [];
+    const leftEvents = [];
     let anyEdgeTouchesTile = false;
 
     for (let p = 0; p < activePolys.length; p++) {
-        const ring = activePolys[p][1];
-        const n = ring.length;
-        for (let i = 0, j = n - 2; i < n; j = i, i += 2) {
-            const x1 = ring[i];
-            const y1 = ring[i + 1];
-            const x2 = ring[j];
-            const y2 = ring[j + 1];
-            if (y1 === y2) continue;
-            const loY = y1 < y2 ? y1 : y2;
-            const hiY = y1 < y2 ? y2 : y1;
-            if (hiY < south || loY > north) continue;
-            const loX = x1 < x2 ? x1 : x2;
-            if (loX > east) continue;
-            const hiX = x1 < x2 ? x2 : x1;
-            if (hiX < west) {
-                leftYMin.push(loY);
-                leftYMax.push(hiY);
-                continue;
-            }
-            anyEdgeTouchesTile = true;
-            tileYMin.push(loY);
-            tileYMax.push(hiY);
-            if (y1 < y2) {
-                tileXAtMin.push(x1);
-                tileSlope.push((x2 - x1) / (y2 - y1));
+        const { ring, edgeCount, numChunks, chunkBbox } = activePolys[p];
+        for (let c = 0; c < numChunks; c++) {
+            const o = c << 2;
+            // 整块在瓦片纬度范围外或在瓦片东侧：一次跳过 32 条边
+            if (chunkBbox[o + 3] < south || chunkBbox[o + 2] > north || chunkBbox[o] > east) continue;
+            const chunkAllLeft = chunkBbox[o + 1] < west;
+            const eStart = c * POLY_CHUNK_EDGES;
+            const eEnd = eStart + POLY_CHUNK_EDGES < edgeCount ? eStart + POLY_CHUNK_EDGES : edgeCount;
+            if (chunkAllLeft) {
+                for (let e = eStart; e < eEnd; e++) {
+                    const i = e << 1;
+                    const j = i === 0 ? ring.length - 2 : i - 2;
+                    const y1 = ring[i + 1];
+                    const y2 = ring[j + 1];
+                    if (y1 === y2) continue;
+                    const loY = y1 < y2 ? y1 : y2;
+                    const hiY = y1 < y2 ? y2 : y1;
+                    if (hiY < south || loY > north) continue;
+                    leftEvents.push(loY, hiY);
+                }
             } else {
-                tileXAtMin.push(x2);
-                tileSlope.push((x1 - x2) / (y1 - y2));
+                for (let e = eStart; e < eEnd; e++) {
+                    const i = e << 1;
+                    const j = i === 0 ? ring.length - 2 : i - 2;
+                    const x1 = ring[i];
+                    const y1 = ring[i + 1];
+                    const x2 = ring[j];
+                    const y2 = ring[j + 1];
+                    if (y1 === y2) continue;
+                    const loY = y1 < y2 ? y1 : y2;
+                    const hiY = y1 < y2 ? y2 : y1;
+                    if (hiY < south || loY > north) continue;
+                    const loX = x1 < x2 ? x1 : x2;
+                    if (loX > east) continue;
+                    const hiX = x1 < x2 ? x2 : x1;
+                    if (hiX < west) {
+                        leftEvents.push(loY, hiY);
+                        continue;
+                    }
+                    anyEdgeTouchesTile = true;
+                    tileYMin.push(loY);
+                    tileYMax.push(hiY);
+                    if (y1 < y2) {
+                        tileXAtMin.push(x1);
+                        tileSlope.push((x2 - x1) / (y2 - y1));
+                    } else {
+                        tileXAtMin.push(x2);
+                        tileSlope.push((x1 - x2) / (y1 - y2));
+                    }
+                }
             }
         }
     }
@@ -406,58 +505,75 @@ export function rasterizeMainlandLandMask(z, x, y, size = 512) {
         const cLat = (south + north) * 0.5;
         let insideCenter = false;
         for (let p = 0; p < activePolys.length; p++) {
-            const [[minLon, maxLon, minLat, maxLat], ring] = activePolys[p];
-            if (cLon < minLon || cLon > maxLon || cLat < minLat || cLat > maxLat) continue;
+            const { bbox, ring } = activePolys[p];
+            if (cLon < bbox[0] || cLon > bbox[1] || cLat < bbox[2] || cLat > bbox[3]) continue;
             if (pointInFlatRing(cLon, cLat, ring)) {
                 insideCenter = true;
                 break;
             }
         }
         if (insideCenter) {
-            return { mode: "full", alpha: null, inside: size * size, bounds };
+            return { mode: "full", alpha: null, inside: size * size, bounds, rowMinPx: null, rowMaxPx: null };
         }
-        return { mode: "empty", alpha: null, inside: 0, bounds };
+        return { mode: "empty", alpha: null, inside: 0, bounds, rowMinPx: null, rowMaxPx: null };
     }
 
-    // 按纬度将边分入 64 个桶，每条扫描线仅访问极少量活跃边
-    const numBuckets = 64;
-    const tileBuckets = Array.from({ length: numBuckets }, () => []);
-    const leftBuckets = Array.from({ length: numBuckets }, () => []);
-    const latSpan = north - south;
-    const invLatSpan = latSpan > 0 ? numBuckets / latSpan : 0;
+    // 左侧边事件排序（Float64Array 原生 C++ 升序排序，扫描线从北向南递减推进指针）
+    const leftArr = Float64Array.from(leftEvents);
+    leftArr.sort();
+    let leftPtr = leftArr.length - 1;
+    let baseLeftParity = 0;
 
+    const alpha = new Uint8Array(size * size);
+    const rowMinPx = new Int16Array(size);
+    const rowMaxPx = new Int16Array(size);
+    const rowDiff = new Float32Array(size + 1);
+    const rowFrac = new Float32Array(size);
+    const xs = new Float64Array(256);
+    let xsBuf = xs;
+    const pxPerDegLon = size / (east - west);
+    const subWeight = 127.5; // 255 / 2（2x 垂直子行 + 水平解析覆盖）
+    let inside = 0;
+
+    // 像素边纬度递推（零循环内 Math.exp，每像素仅 1 次 Math.atan；同时作为精确行桶二分索引，省去每条边 Math.asinh/tan）
+    const scale2z = 2 ** z;
+    const scaleN = (2 * Math.PI) / (size * scale2z);
+    const expStep = Math.exp(-scaleN);
+    let expN = Math.exp(Math.PI - (2 * Math.PI * y) / scale2z);
+    const rowLatTop = new Float64Array(size + 1);
+    rowLatTop[0] = RAD_TO_DEG * Math.atan(0.5 * (expN - 1 / expN));
+    for (let py = 1; py <= size; py++) {
+        expN *= expStep;
+        rowLatTop[py] = RAD_TO_DEG * Math.atan(0.5 * (expN - 1 / expN));
+    }
+
+    // O(E) 行桶链表：按每条边 hiY 二分定位精准像素行号（9 次比较，零三角函数，零比较排序）
     const tCount = tileYMin.length;
     const tYMinArr = Float64Array.from(tileYMin);
     const tYMaxArr = Float64Array.from(tileYMax);
     const tXMinArr = Float64Array.from(tileXAtMin);
     const tSlopeArr = Float64Array.from(tileSlope);
+    const bucketHead = new Int32Array(size).fill(-1);
+    const bucketNext = new Int32Array(tCount);
     for (let e = 0; e < tCount; e++) {
-        let b0 = Math.floor((tYMinArr[e] - south) * invLatSpan);
-        let b1 = Math.floor((tYMaxArr[e] - south) * invLatSpan);
-        if (b0 < 0) b0 = 0;
-        if (b1 >= numBuckets) b1 = numBuckets - 1;
-        for (let b = b0; b <= b1; b++) tileBuckets[b].push(e);
+        const hiY = tYMaxArr[e];
+        let pyStart = 0;
+        if (hiY < north) {
+            let lo = 0;
+            let hi = size - 1;
+            while (lo < hi) {
+                const mid = (lo + hi) >> 1;
+                if (rowLatTop[mid + 1] >= hiY) lo = mid + 1;
+                else hi = mid;
+            }
+            pyStart = lo;
+        }
+        bucketNext[e] = bucketHead[pyStart];
+        bucketHead[pyStart] = e;
     }
 
-    const lCount = leftYMin.length;
-    const lYMinArr = Float64Array.from(leftYMin);
-    const lYMaxArr = Float64Array.from(leftYMax);
-    for (let e = 0; e < lCount; e++) {
-        let b0 = Math.floor((lYMinArr[e] - south) * invLatSpan);
-        let b1 = Math.floor((lYMaxArr[e] - south) * invLatSpan);
-        if (b0 < 0) b0 = 0;
-        if (b1 >= numBuckets) b1 = numBuckets - 1;
-        for (let b = b0; b <= b1; b++) leftBuckets[b].push(e);
-    }
-
-    const alpha = new Uint8Array(size * size);
-    const rowDiff = new Float32Array(size + 1);
-    const rowFrac = new Float32Array(size);
-    const xs = [];
-    const pxPerDegLon = size / (east - west);
-    const subOffsets = [0.125, 0.375, 0.625, 0.875];
-    const subWeight = 63.75; // 255 / 4
-    let inside = 0;
+    const activeEdges = new Int32Array(tCount);
+    let activeLen = 0;
 
     const addSpan = (fx0, fx1) => {
         if (fx1 <= fx0) return;
@@ -479,38 +595,64 @@ export function rasterizeMainlandLandMask(z, x, y, size = 512) {
     };
 
     for (let py = 0; py < size; py++) {
+        const latTop = rowLatTop[py];
+        const latBot = rowLatTop[py + 1];
+        const dLat = latBot - latTop; // negative
+        const rowOff = py * size;
+
+        // 将本行起始的新边并入活动边表
+        for (let e = bucketHead[py]; e !== -1; e = bucketNext[e]) {
+            activeEdges[activeLen++] = e;
+        }
+
+        // 整行零边快速通道：当前无活动边且本像素纬度区间无左侧边端点翻转
+        if (activeLen === 0 && (leftPtr < 0 || leftArr[leftPtr] <= latBot)) {
+            if (baseLeftParity === 1) {
+                alpha.fill(255, rowOff, rowOff + size);
+                inside += size;
+                rowMinPx[py] = 0;
+                rowMaxPx[py] = size - 1;
+            } else {
+                rowMinPx[py] = size;
+                rowMaxPx[py] = -1;
+            }
+            continue;
+        }
+
         let uniformFullCount = 0;
         let hasPartial = false;
 
-        for (let s = 0; s < 4; s++) {
-            const lat = tileYToLat(y + (py + subOffsets[s]) / size, z);
-            let bi = Math.floor((lat - south) * invLatSpan);
-            if (bi < 0) bi = 0;
-            else if (bi >= numBuckets) bi = numBuckets - 1;
+        for (let s = 0; s < 2; s++) {
+            const lat = latTop + dLat * (0.25 + s * 0.5);
 
-            let leftParity = 0;
-            const lBucket = leftBuckets[bi];
-            const lLen = lBucket.length;
-            for (let i = 0; i < lLen; i++) {
-                const e = lBucket[i];
-                if (lat >= lYMinArr[e] && lat < lYMaxArr[e]) leftParity ^= 1;
+            while (leftPtr >= 0 && leftArr[leftPtr] > lat) {
+                baseLeftParity ^= 1;
+                leftPtr--;
             }
 
-            const tBucket = tileBuckets[bi];
-            const tLen = tBucket.length;
-            xs.length = 0;
-            for (let i = 0; i < tLen; i++) {
-                const e = tBucket[i];
+            let leftParity = baseLeftParity;
+            let xLen = 0;
+            for (let i = 0; i < activeLen; i++) {
+                const e = activeEdges[i];
                 const y0 = tYMinArr[e];
-                const y1 = tYMaxArr[e];
-                if (lat >= y0 && lat < y1) {
-                    const ix = tXMinArr[e] + (lat - y0) * tSlopeArr[e];
-                    if (ix <= west) leftParity ^= 1;
-                    else if (ix < east) xs.push(ix);
+                if (y0 > lat) {
+                    activeEdges[i] = activeEdges[--activeLen];
+                    i--;
+                    continue;
+                }
+                if (tYMaxArr[e] <= lat) continue;
+                const ix = tXMinArr[e] + (lat - y0) * tSlopeArr[e];
+                if (ix <= west) leftParity ^= 1;
+                else if (ix < east) {
+                    if (xLen === xsBuf.length) {
+                        const grown = new Float64Array(xsBuf.length * 2);
+                        grown.set(xsBuf);
+                        xsBuf = grown;
+                    }
+                    xsBuf[xLen++] = ix;
                 }
             }
 
-            const xLen = xs.length;
             if (xLen === 0) {
                 if (leftParity === 1) uniformFullCount++;
                 continue;
@@ -522,93 +664,124 @@ export function rasterizeMainlandLandMask(z, x, y, size = 512) {
                 hasPartial = true;
             }
 
-            if (xLen > 2) xs.sort((a, b) => a - b);
-            else if (xLen === 2 && xs[0] > xs[1]) {
-                const tmp = xs[0];
-                xs[0] = xs[1];
-                xs[1] = tmp;
+            // 小数组内联插入排序（典型 2..16 个交点，零回调开销）
+            for (let i = 1; i < xLen; i++) {
+                const key = xsBuf[i];
+                let j = i - 1;
+                while (j >= 0 && xsBuf[j] > key) {
+                    xsBuf[j + 1] = xsBuf[j];
+                    j--;
+                }
+                xsBuf[j + 1] = key;
             }
 
             let idx = 0;
             if (leftParity === 1) {
-                addSpan(0, (xs[0] - west) * pxPerDegLon);
+                addSpan(0, (xsBuf[0] - west) * pxPerDegLon);
                 idx = 1;
             }
             for (; idx + 1 < xLen; idx += 2) {
-                addSpan((xs[idx] - west) * pxPerDegLon, (xs[idx + 1] - west) * pxPerDegLon);
+                addSpan((xsBuf[idx] - west) * pxPerDegLon, (xsBuf[idx + 1] - west) * pxPerDegLon);
             }
             if (idx < xLen) {
-                addSpan((xs[idx] - west) * pxPerDegLon, size);
+                addSpan((xsBuf[idx] - west) * pxPerDegLon, size);
             }
         }
 
-        const rowOff = py * size;
         if (!hasPartial) {
-            if (uniformFullCount === 4) {
+            if (uniformFullCount === 2) {
                 alpha.fill(255, rowOff, rowOff + size);
                 inside += size;
+                rowMinPx[py] = 0;
+                rowMaxPx[py] = size - 1;
             } else if (uniformFullCount > 0) {
                 const a = (uniformFullCount * subWeight + 0.5) | 0;
                 alpha.fill(a, rowOff, rowOff + size);
                 inside += size;
+                rowMinPx[py] = 0;
+                rowMaxPx[py] = size - 1;
+            } else {
+                rowMinPx[py] = size;
+                rowMaxPx[py] = -1;
             }
             continue;
         }
 
         let running = uniformFullCount * subWeight;
+        let minP = size;
+        let maxP = -1;
         for (let px = 0; px < size; px++) {
             running += rowDiff[px];
             const v = running + rowFrac[px];
             if (v >= 0.5) {
                 alpha[rowOff + px] = v >= 254.5 ? 255 : (v + 0.5) | 0;
+                if (minP === size) minP = px;
+                maxP = px;
                 inside++;
             }
         }
+        rowMinPx[py] = minP;
+        rowMaxPx[py] = maxP;
     }
 
     if (inside === 0) {
-        return { mode: "empty", alpha: null, inside: 0, bounds };
+        return { mode: "empty", alpha: null, inside: 0, bounds, rowMinPx: null, rowMaxPx: null };
     }
-    return { mode: "mask", alpha, inside, bounds };
+    return { mode: "mask", alpha, inside, bounds, rowMinPx, rowMaxPx };
 }
 
 // 对齐 Apple 原厂瓦片陆地不透明度（实测原厂 CN_z4 / JP_z8 内陆像素 Alpha 全为 255，由 iOS 天气 Metal Shader 统一叠加半透明），
 // 确保深港/珠澳/东北-韩国等跨境合成处零亮度断层。
 export const AQI_TILE_LAND_ALPHA = 255;
 
-function tileHash2D(ix, iy, seed) {
-    let h = Math.imul(ix, 374761393) ^ Math.imul(iy, 668265263) ^ Math.imul(seed, 1442695041);
-    h = Math.imul(h ^ (h >>> 13), 1274126177);
-    h = h ^ (h >>> 16);
-    return ((h >>> 0) / 2147483647.5) - 1;
-}
+const HASH_X_MUL = 374761393;
+const HASH_Y_MUL = 668265263;
+const HASH_SEED_MUL = 1442695041;
+const HASH_MIX_MUL = 1274126177;
+const INV_HALF_U32 = 1 / 2147483647.5;
 
-function tileSmoothNoise2D(x, y, seed) {
-    const x0 = Math.floor(x);
-    const y0 = Math.floor(y);
-    const fx = x - x0;
-    const fy = y - y0;
-    const u = fx * fx * fx * (fx * (fx * 6 - 15) + 10);
-    const v = fy * fy * fy * (fy * (fy * 6 - 15) + 10);
-    const n00 = tileHash2D(x0, y0, seed);
-    const n10 = tileHash2D(x0 + 1, y0, seed);
-    const n01 = tileHash2D(x0, y0 + 1, seed);
-    const n11 = tileHash2D(x0 + 1, y0 + 1, seed);
+const SEED_101 = Math.imul(101, HASH_SEED_MUL);
+const SEED_211 = Math.imul(211, HASH_SEED_MUL);
+const SEED_307 = Math.imul(307, HASH_SEED_MUL);
+const SEED_409 = Math.imul(409, HASH_SEED_MUL);
+const SEED_521 = Math.imul(521, HASH_SEED_MUL);
+const SEED_631 = Math.imul(631, HASH_SEED_MUL);
+
+function smoothNoisePrecomputed(ix0, ix1, u, iy0, iy1, v, seedMul) {
+    let h = ix0 ^ iy0 ^ seedMul;
+    h = Math.imul(h ^ (h >>> 13), HASH_MIX_MUL);
+    const n00 = (h ^ (h >>> 16)) >>> 0;
+
+    h = ix1 ^ iy0 ^ seedMul;
+    h = Math.imul(h ^ (h >>> 13), HASH_MIX_MUL);
+    const n10 = (h ^ (h >>> 16)) >>> 0;
+
+    h = ix0 ^ iy1 ^ seedMul;
+    h = Math.imul(h ^ (h >>> 13), HASH_MIX_MUL);
+    const n01 = (h ^ (h >>> 16)) >>> 0;
+
+    h = ix1 ^ iy1 ^ seedMul;
+    h = Math.imul(h ^ (h >>> 13), HASH_MIX_MUL);
+    const n11 = (h ^ (h >>> 16)) >>> 0;
+
     const nx0 = n00 + (n10 - n00) * u;
     const nx1 = n01 + (n11 - n01) * u;
-    return nx0 + (nx1 - nx0) * v;
+    return (nx0 + (nx1 - nx0) * v) * INV_HALF_U32 - 1;
 }
 
 const GRID_LAT_MIN = AQI_GRID_SPEC.LAT_MIN;
 const GRID_LON_MIN = AQI_GRID_SPEC.LON_MIN;
 const GRID_INV_STEP = 1 / AQI_GRID_SPEC.STEP;
-const GRID_MAX_R = AQI_GRID_SPEC.ROWS - 2;
-const GRID_MAX_C = AQI_GRID_SPEC.COLS - 2;
+const GRID_ROWS = AQI_GRID_SPEC.ROWS;
 const GRID_COLS = AQI_GRID_SPEC.COLS;
+const GRID_MAX_R = GRID_ROWS - 2;
+const GRID_MAX_C = GRID_COLS - 2;
+const GRID_MAX_FR = GRID_ROWS - 1.0001;
+const GRID_MAX_FC = GRID_COLS - 1.0001;
 
 /**
  * 基于全局统一 0.1° 中国大陆 AQI 网格执行地理流场域扭曲 + Catmull-Rom 双三次采样 + 细尺度有机微肌理、
- * 4x 海岸线抗锯齿裁剪，并在跨境瓦片无缝合成 Apple 原厂境外/港澳台像素，编码为 Apple weather-map2 16-bit 灰度 agr PNG。
+ * 海岸线抗锯齿裁剪，并在跨境瓦片无缝合成 Apple 原厂境外/港澳台像素，编码为 Apple weather-map2 16-bit 灰度 agr PNG。
  * @param {{ z: number, x: number, y: number, size?: number, gridValues: Float32Array | Uint16Array, landMask?: ReturnType<typeof rasterizeMainlandLandMask>, applePixels?: Uint8Array | null }} input
  * @returns {Promise<{ png: Uint8Array, minAqi: number, maxAqi: number, nonZeroPixels: number }>}
  */
@@ -617,90 +790,28 @@ export async function renderAqiTilePng({ z, x, y, size = 512, gridValues, landMa
         throw new Error("Global AQI gridValues are required for rendering");
     }
     const maskInfo = landMask ?? rasterizeMainlandLandMask(z, x, y, size);
-    const { mode, alpha, bounds } = maskInfo;
+    const { mode, alpha, bounds, inside, rowMinPx, rowMaxPx } = maskInfo;
     if (mode === "empty") {
         throw new Error("Tile has no Mainland China land pixels");
     }
 
-    // V10 细尺度域扭曲采样网格密度（2–8 km 分辨率，让 z=5..8 清晰展现自然不规则污染边界与细碎风带肌理，单瓦片仅 ~2–4ms）：
-    // z<=4: 257；z=5: 161；z=6: 129；z=7: 97；z>=8: 65
-    const valGridSize = z <= 4 ? 257 : z === 5 ? 161 : z === 6 ? 129 : z === 7 ? 97 : 65;
+    // 2 的幂网格尺寸与 512/256 精确整除（每格精确 4/8/16 像素，内层采用零查找定步长递推），
+    // 兼顾物理分辨率与 Cloudflare Workers Free Plan < 10ms CPU 预算：
+    // z<=5: 129 (128 格); z=6..7: 65 (64 格，z=6 ~8.2km 仍优于 11km 底层网); z>=8: 33 (32 格，<=4.1km)
+    const valGridSize = z <= 5 ? 129 : z <= 7 ? 65 : 33;
     const cells = valGridSize - 1;
     const step = 1 / cells;
     const dLon = (bounds.east - bounds.west) * step;
     const scaleToByte = 255 / 500;
     const isU16 = gridValues instanceof Uint16Array;
+    const unitScale = isU16 ? 0.1 : 1;
     const valGrid = new Float32Array(valGridSize * valGridSize);
 
-    for (let gy = 0; gy < valGridSize; gy++) {
-        const lat = tileYToLat(y + gy * step, z);
-        if (lat < 17.0 || lat > 55.5) continue;
-        const rowOff = gy * valGridSize;
-        let gr = Math.floor((lat - GRID_LAT_MIN) * GRID_INV_STEP);
-        if (gr < 0) gr = 0;
-        else if (gr > GRID_MAX_R) gr = GRID_MAX_R;
-        const gRow0 = gr * GRID_COLS;
-        const gRow1 = gRow0 + GRID_COLS;
-        const latW1 = lat / 0.22;
-        const latW2 = lat / 0.085;
-        const latF1 = lat / 0.075;
-        const latF2 = lat / 0.038;
-
-        for (let gx = 0; gx < valGridSize; gx++) {
-            const lon = bounds.west + gx * dLon;
-            if (lon < 72.0 || lon > 137.0) continue;
-
-            // 1. 纯地理 (lat, lon) 双八度平滑域扭曲（~24 km + ~9.5 km，最大偏移 ~5 km）：
-            // 将规整圆形晕染边界自然揉成云带/谷地形态，纯常数场保持 100% 不变且跨瓦片数学零拼缝。
-            const lonW1 = lon / 0.28;
-            const lonW2 = lon / 0.105;
-            const wLat = lat + (0.7 * tileSmoothNoise2D(latW1, lonW1, 101) + 0.3 * tileSmoothNoise2D(latW2, lonW2, 211)) * 0.044;
-            const wLon = lon + (0.7 * tileSmoothNoise2D(latW1, lonW1, 307) + 0.3 * tileSmoothNoise2D(latW2, lonW2, 409)) * 0.056;
-            let aqi = sampleGlobalAqiBicubic(gridValues, wLat, wLon);
-
-            // 2. 纯地理局部活跃度门控的 4–8 km 平滑有机微肌理（非像素噪点，常数场 localSpan=0 零改动）：
-            let gc = Math.floor((lon - GRID_LON_MIN) * GRID_INV_STEP);
-            if (gc < 0) gc = 0;
-            else if (gc > GRID_MAX_C) gc = GRID_MAX_C;
-            const c00 = gridValues[gRow0 + gc];
-            const c01 = gridValues[gRow0 + gc + 1];
-            const c10 = gridValues[gRow1 + gc];
-            const c11 = gridValues[gRow1 + gc + 1];
-            let lo = c00 < c01 ? c00 : c01;
-            if (c10 < lo) lo = c10;
-            if (c11 < lo) lo = c11;
-            let hi = c00 > c01 ? c00 : c01;
-            if (c10 > hi) hi = c10;
-            if (c11 > hi) hi = c11;
-            const localSpan = isU16 ? (hi - lo) * 0.1 : hi - lo;
-
-            if (localSpan > 0.05 && aqi > 4) {
-                const activity = localSpan >= 1.6 ? 1 : (localSpan - 0.05) / 1.55;
-                const fine = 0.65 * tileSmoothNoise2D(latF1, lon / 0.095, 521) + 0.35 * tileSmoothNoise2D(latF2, lon / 0.048, 631);
-                const fineAmp = Math.min(4.2, 1.5 + 0.025 * aqi) * activity;
-                aqi += fine * fineAmp;
-                if (aqi < 0) aqi = 0;
-                else if (aqi > 500) aqi = 500;
-            }
-
-            valGrid[rowOff + gx] = aqi * scaleToByte;
-        }
-    }
-
-    const rowBytes = size * 2 + 1;
-    const raw = new Uint8Array(size * rowBytes);
     const invScale = cells / size;
-    const byteToAqi = 500 / 255;
-    let minByte = 255;
-    let maxByte = 0;
-    let nonZeroPixels = 0;
-    const isFull = mode === "full";
-    const hasApple = !isFull && applePixels instanceof Uint8Array && applePixels.byteLength === size * size * 2;
-
-    // 预计算 X 方向插值索引与权重，并在每行先做一维 Y 插值到 rowBuf，消除 262,144 次重复索引计算
+    const isPowerDivisible = size % cells === 0;
+    const pxPerCell = isPowerDivisible ? (size / cells) | 0 : 0;
     const gxArr = new Int32Array(size);
     const wxArr = new Float32Array(size);
-    const rowBuf = new Float32Array(valGridSize);
     for (let px = 0; px < size; px++) {
         const fx = (px + 0.5) * invScale;
         const g = fx >= cells ? cells - 1 : fx | 0;
@@ -708,16 +819,345 @@ export async function renderAqiTilePng({ z, x, y, size = 512, gridValues, landMa
         wxArr[px] = fx - g;
     }
 
-    if (isFull) {
+    // 海岸/边界瓦片按陆地蒙版稀疏裁剪：海面与境外单元不进入域扭曲/双三次采样（像素结果 100% 比特等价）
+    const isFull = mode === "full";
+    let activeVal = null;
+    if (!isFull && inside < size * size * 0.85) {
+        activeVal = new Uint8Array(valGridSize * valGridSize);
+        if (isPowerDivisible) {
+            for (let gy = 0; gy < cells; gy++) {
+                const py0 = gy * pxPerCell;
+                const py1 = py0 + pxPerCell;
+                let rowBandMin = size;
+                let rowBandMax = -1;
+                for (let py = py0; py < py1; py++) {
+                    const mn = rowMinPx ? rowMinPx[py] : 0;
+                    const mx = rowMaxPx ? rowMaxPx[py] : size - 1;
+                    if (mn < rowBandMin) rowBandMin = mn;
+                    if (mx > rowBandMax) rowBandMax = mx;
+                }
+                if (rowBandMin > rowBandMax) continue;
+                const gxStart = (rowBandMin / pxPerCell) | 0;
+                const gxEnd = (rowBandMax / pxPerCell) | 0;
+                const vr0 = gy * valGridSize;
+                const vr1 = vr0 + valGridSize;
+                for (let gx = gxStart; gx <= gxEnd; gx++) {
+                    const px0 = gx * pxPerCell;
+                    const px1 = px0 + pxPerCell;
+                    let hit = false;
+                    for (let py = py0; py < py1 && !hit; py++) {
+                        const off = py * size;
+                        for (let px = px0; px < px1; px++) {
+                            if (alpha[off + px] > 0) {
+                                hit = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (hit) {
+                        activeVal[vr0 + gx] = 1;
+                        activeVal[vr0 + gx + 1] = 1;
+                        activeVal[vr1 + gx] = 1;
+                        activeVal[vr1 + gx + 1] = 1;
+                    }
+                }
+            }
+        } else {
+            for (let py = 0; py < size; py++) {
+                const minP = rowMinPx ? rowMinPx[py] : 0;
+                const maxP = rowMaxPx ? rowMaxPx[py] : size - 1;
+                if (minP > maxP) continue;
+                const fy = (py + 0.5) * invScale;
+                const gy0 = fy >= cells ? cells - 1 : fy | 0;
+                const vr0 = gy0 * valGridSize;
+                const vr1 = vr0 + valGridSize;
+                const maskRowOff = py * size;
+                for (let px = minP; px <= maxP; px++) {
+                    if (alpha[maskRowOff + px] > 0) {
+                        const g = gxArr[px];
+                        activeVal[vr0 + g] = 1;
+                        activeVal[vr0 + g + 1] = 1;
+                        activeVal[vr1 + g] = 1;
+                        activeVal[vr1 + g + 1] = 1;
+                    }
+                }
+            }
+        }
+    }
+
+    // 预计算 X 方向经度、网格索引与噪声哈希/五次插值权重，消除内层循环重复 Math.floor 与多项式计算
+    // z<=4 单像素即 >= 4 km，跳过低于奈奎斯特采样率的第二高频八度（~4 km），减少 50% 噪声开销并消除混叠
+    const useSecondOctave = z >= 5;
+    const lonArr = new Float64Array(valGridSize);
+    const gcArr = new Int32Array(valGridSize);
+    const lonW1y0 = new Int32Array(valGridSize);
+    const lonW1y1 = new Int32Array(valGridSize);
+    const lonW1v = new Float32Array(valGridSize);
+    const lonF1y0 = new Int32Array(valGridSize);
+    const lonF1y1 = new Int32Array(valGridSize);
+    const lonF1v = new Float32Array(valGridSize);
+    const lonW2y0 = useSecondOctave ? new Int32Array(valGridSize) : null;
+    const lonW2y1 = useSecondOctave ? new Int32Array(valGridSize) : null;
+    const lonW2v = useSecondOctave ? new Float32Array(valGridSize) : null;
+    const lonF2y0 = useSecondOctave ? new Int32Array(valGridSize) : null;
+    const lonF2y1 = useSecondOctave ? new Int32Array(valGridSize) : null;
+    const lonF2v = useSecondOctave ? new Float32Array(valGridSize) : null;
+
+    const invW1Lon = 1 / 0.28;
+    const invW2Lon = 1 / 0.105;
+    const invF1Lon = 1 / 0.095;
+    const invF2Lon = 1 / 0.048;
+
+    let firstValidGx = valGridSize;
+    let lastValidGx = -1;
+    for (let gx = 0; gx < valGridSize; gx++) {
+        const lon = bounds.west + gx * dLon;
+        lonArr[gx] = lon;
+        if (lon < 72.0 || lon > 137.0) continue;
+        if (firstValidGx === valGridSize) firstValidGx = gx;
+        lastValidGx = gx;
+
+        let gc = Math.floor((lon - GRID_LON_MIN) * GRID_INV_STEP);
+        if (gc < 0) gc = 0;
+        else if (gc > GRID_MAX_C) gc = GRID_MAX_C;
+        gcArr[gx] = gc;
+
+        let q = lon * invW1Lon;
+        let i0 = Math.floor(q);
+        let f = q - i0;
+        lonW1y0[gx] = Math.imul(i0, HASH_Y_MUL);
+        lonW1y1[gx] = Math.imul(i0 + 1, HASH_Y_MUL);
+        lonW1v[gx] = f * f * f * (f * (f * 6 - 15) + 10);
+
+        q = lon * invF1Lon;
+        i0 = Math.floor(q);
+        f = q - i0;
+        lonF1y0[gx] = Math.imul(i0, HASH_Y_MUL);
+        lonF1y1[gx] = Math.imul(i0 + 1, HASH_Y_MUL);
+        lonF1v[gx] = f * f * f * (f * (f * 6 - 15) + 10);
+
+        if (useSecondOctave) {
+            q = lon * invW2Lon;
+            i0 = Math.floor(q);
+            f = q - i0;
+            lonW2y0[gx] = Math.imul(i0, HASH_Y_MUL);
+            lonW2y1[gx] = Math.imul(i0 + 1, HASH_Y_MUL);
+            lonW2v[gx] = f * f * f * (f * (f * 6 - 15) + 10);
+
+            q = lon * invF2Lon;
+            i0 = Math.floor(q);
+            f = q - i0;
+            lonF2y0[gx] = Math.imul(i0, HASH_Y_MUL);
+            lonF2y1[gx] = Math.imul(i0 + 1, HASH_Y_MUL);
+            lonF2v[gx] = f * f * f * (f * (f * 6 - 15) + 10);
+        }
+    }
+
+    const invW1Lat = 1 / 0.22;
+    const invW2Lat = 1 / 0.085;
+    const invF1Lat = 1 / 0.075;
+    const invF2Lat = 1 / 0.038;
+
+    const scale2z = 2 ** z;
+    const vgScaleN = (2 * Math.PI * step) / scale2z;
+    const vgExpStep = Math.exp(-vgScaleN);
+    let vgExpN = Math.exp(Math.PI - (2 * Math.PI * y) / scale2z);
+
+    let gridMinByte = 255;
+    let gridMaxByte = 0;
+
+    if (firstValidGx <= lastValidGx) {
+        for (let gy = 0; gy < valGridSize; gy++) {
+            const lat = RAD_TO_DEG * Math.atan(0.5 * (vgExpN - 1 / vgExpN));
+            vgExpN *= vgExpStep;
+            if (lat < 17.0 || lat > 55.5) continue;
+
+            const rowOff = gy * valGridSize;
+            let gr = Math.floor((lat - GRID_LAT_MIN) * GRID_INV_STEP);
+            if (gr < 0) gr = 0;
+            else if (gr > GRID_MAX_R) gr = GRID_MAX_R;
+            const gRow0 = gr * GRID_COLS;
+            const gRow1 = gRow0 + GRID_COLS;
+
+            let q = lat * invW1Lat;
+            let i0 = Math.floor(q);
+            let f = q - i0;
+            const latW1x0 = Math.imul(i0, HASH_X_MUL);
+            const latW1x1 = Math.imul(i0 + 1, HASH_X_MUL);
+            const latW1u = f * f * f * (f * (f * 6 - 15) + 10);
+
+            q = lat * invF1Lat;
+            i0 = Math.floor(q);
+            f = q - i0;
+            const latF1x0 = Math.imul(i0, HASH_X_MUL);
+            const latF1x1 = Math.imul(i0 + 1, HASH_X_MUL);
+            const latF1u = f * f * f * (f * (f * 6 - 15) + 10);
+
+            let latW2x0 = 0;
+            let latW2x1 = 0;
+            let latW2u = 0;
+            let latF2x0 = 0;
+            let latF2x1 = 0;
+            let latF2u = 0;
+            if (useSecondOctave) {
+                q = lat * invW2Lat;
+                i0 = Math.floor(q);
+                f = q - i0;
+                latW2x0 = Math.imul(i0, HASH_X_MUL);
+                latW2x1 = Math.imul(i0 + 1, HASH_X_MUL);
+                latW2u = f * f * f * (f * (f * 6 - 15) + 10);
+
+                q = lat * invF2Lat;
+                i0 = Math.floor(q);
+                f = q - i0;
+                latF2x0 = Math.imul(i0, HASH_X_MUL);
+                latF2x1 = Math.imul(i0 + 1, HASH_X_MUL);
+                latF2u = f * f * f * (f * (f * 6 - 15) + 10);
+            }
+
+            for (let gx = firstValidGx; gx <= lastValidGx; gx++) {
+                if (activeVal && activeVal[rowOff + gx] === 0) continue;
+
+                const lon = lonArr[gx];
+                const y1a = lonW1y0[gx];
+                const y1b = lonW1y1[gx];
+                const v1 = lonW1v[gx];
+
+                let wLat;
+                let wLon;
+                if (useSecondOctave) {
+                    const y2a = lonW2y0[gx];
+                    const y2b = lonW2y1[gx];
+                    const v2 = lonW2v[gx];
+                    wLat = lat + (0.7 * smoothNoisePrecomputed(latW1x0, latW1x1, latW1u, y1a, y1b, v1, SEED_101) + 0.3 * smoothNoisePrecomputed(latW2x0, latW2x1, latW2u, y2a, y2b, v2, SEED_211)) * 0.044;
+                    wLon = lon + (0.7 * smoothNoisePrecomputed(latW1x0, latW1x1, latW1u, y1a, y1b, v1, SEED_307) + 0.3 * smoothNoisePrecomputed(latW2x0, latW2x1, latW2u, y2a, y2b, v2, SEED_409)) * 0.056;
+                } else {
+                    wLat = lat + smoothNoisePrecomputed(latW1x0, latW1x1, latW1u, y1a, y1b, v1, SEED_101) * 0.036;
+                    wLon = lon + smoothNoisePrecomputed(latW1x0, latW1x1, latW1u, y1a, y1b, v1, SEED_307) * 0.046;
+                }
+
+                // 内联 Catmull-Rom 双三次采样
+                let fr = (wLat - GRID_LAT_MIN) * GRID_INV_STEP;
+                if (fr < 0) fr = 0;
+                else if (fr > GRID_MAX_FR) fr = GRID_MAX_FR;
+                let fc = (wLon - GRID_LON_MIN) * GRID_INV_STEP;
+                if (fc < 0) fc = 0;
+                else if (fc > GRID_MAX_FC) fc = GRID_MAX_FC;
+
+                const r1 = fr | 0;
+                const c1 = fc | 0;
+                const tr = fr - r1;
+                const tc = fc - c1;
+                const tc2 = tc * tc;
+                const tc3 = tc2 * tc;
+                const w0 = -0.5 * tc + tc2 - 0.5 * tc3;
+                const w1 = 1 - 2.5 * tc2 + 1.5 * tc3;
+                const w2 = 0.5 * tc + 2 * tc2 - 1.5 * tc3;
+                const w3 = -0.5 * tc2 + 0.5 * tc3;
+
+                const c0 = c1 > 0 ? c1 - 1 : 0;
+                const c2 = c1 + 1 < GRID_COLS ? c1 + 1 : GRID_COLS - 1;
+                const c3 = c1 + 2 < GRID_COLS ? c1 + 2 : GRID_COLS - 1;
+
+                const r0 = (r1 > 0 ? r1 - 1 : 0) * GRID_COLS;
+                const r1o = r1 * GRID_COLS;
+                const r2 = (r1 + 1 < GRID_ROWS ? r1 + 1 : GRID_ROWS - 1) * GRID_COLS;
+                const r3 = (r1 + 2 < GRID_ROWS ? r1 + 2 : GRID_ROWS - 1) * GRID_COLS;
+
+                const q0 = gridValues[r0 + c0] * w0 + gridValues[r0 + c1] * w1 + gridValues[r0 + c2] * w2 + gridValues[r0 + c3] * w3;
+                const q1 = gridValues[r1o + c0] * w0 + gridValues[r1o + c1] * w1 + gridValues[r1o + c2] * w2 + gridValues[r1o + c3] * w3;
+                const q2 = gridValues[r2 + c0] * w0 + gridValues[r2 + c1] * w1 + gridValues[r2 + c2] * w2 + gridValues[r2 + c3] * w3;
+                const q3 = gridValues[r3 + c0] * w0 + gridValues[r3 + c1] * w1 + gridValues[r3 + c2] * w2 + gridValues[r3 + c3] * w3;
+
+                const tr2 = tr * tr;
+                const tr3 = tr2 * tr;
+                let aqi = 0.5 * (2 * q1 + (-q0 + q2) * tr + (2 * q0 - 5 * q1 + 4 * q2 - q3) * tr2 + (-q0 + 3 * q1 - 3 * q2 + q3) * tr3) * unitScale;
+                if (aqi < 0) aqi = 0;
+                else if (aqi > 500) aqi = 500;
+                else if (!(aqi >= 0)) aqi = 45;
+
+                // 局部活跃度门控平滑有机微肌理（常数场 localSpan=0 零改动）
+                const gc = gcArr[gx];
+                const v00 = gridValues[gRow0 + gc];
+                const v01 = gridValues[gRow0 + gc + 1];
+                const v10 = gridValues[gRow1 + gc];
+                const v11 = gridValues[gRow1 + gc + 1];
+                let lo = v00 < v01 ? v00 : v01;
+                if (v10 < lo) lo = v10;
+                if (v11 < lo) lo = v11;
+                let hi = v00 > v01 ? v00 : v01;
+                if (v10 > hi) hi = v10;
+                if (v11 > hi) hi = v11;
+                const localSpan = (hi - lo) * unitScale;
+
+                if (localSpan > 0.05 && aqi > 4) {
+                    const activity = localSpan >= 1.6 ? 1 : (localSpan - 0.05) / 1.55;
+                    const fine = useSecondOctave
+                        ? 0.65 * smoothNoisePrecomputed(latF1x0, latF1x1, latF1u, lonF1y0[gx], lonF1y1[gx], lonF1v[gx], SEED_521) +
+                          0.35 * smoothNoisePrecomputed(latF2x0, latF2x1, latF2u, lonF2y0[gx], lonF2y1[gx], lonF2v[gx], SEED_631)
+                        : smoothNoisePrecomputed(latF1x0, latF1x1, latF1u, lonF1y0[gx], lonF1y1[gx], lonF1v[gx], SEED_521) * 0.8;
+                    const fineAmp = Math.min(4.2, 1.5 + 0.025 * aqi) * activity;
+                    aqi += fine * fineAmp;
+                    if (aqi < 0) aqi = 0;
+                    else if (aqi > 500) aqi = 500;
+                }
+
+                const byteVal = aqi * scaleToByte;
+                valGrid[rowOff + gx] = byteVal;
+                if (byteVal < gridMinByte) gridMinByte = byteVal;
+                if (byteVal > gridMaxByte) gridMaxByte = byteVal;
+            }
+        }
+    }
+
+    const rowBytes = size * 2 + 1;
+    const raw = new Uint8Array(size * rowBytes);
+    const byteToAqi = 500 / 255;
+    let minByte = 255;
+    let maxByte = 0;
+    let nonZeroPixels = 0;
+    const hasApple = !isFull && applePixels instanceof Uint8Array && applePixels.byteLength === size * size * 2;
+    const rowBuf = new Float32Array(valGridSize);
+
+    if (isFull && isPowerDivisible) {
+        // 满幅内陆瓦片定步长展开通道：零 gxArr/wxArr 查找、零 min/max 分支（由凸包 valGrid 给出）
+        const invPxPerCell = 1 / pxPerCell;
+        const halfStep = 0.5 * invPxPerCell;
+        for (let py = 0; py < size; py++) {
+            const fy = (py + 0.5) * invScale;
+            const gy0 = fy | 0;
+            const wy = fy - gy0;
+            const wy0 = 1 - wy;
+            const r0 = gy0 * valGridSize;
+            const r1 = r0 + valGridSize;
+            for (let gx = 0; gx < valGridSize; gx++) {
+                rowBuf[gx] = valGrid[r0 + gx] * wy0 + valGrid[r1 + gx] * wy;
+            }
+            let p = py * rowBytes + 1;
+            for (let g = 0; g < cells; g++) {
+                const v0 = rowBuf[g];
+                const dv = (rowBuf[g + 1] - v0) * invPxPerCell;
+                let v = v0 + (rowBuf[g + 1] - v0) * halfStep + 0.5;
+                for (let k = 0; k < pxPerCell; k++) {
+                    raw[p] = AQI_TILE_LAND_ALPHA;
+                    raw[p + 1] = v | 0;
+                    v += dv;
+                    p += 2;
+                }
+            }
+        }
+        minByte = gridMinByte;
+        maxByte = gridMaxByte;
+        nonZeroPixels = size * size;
+    } else if (isFull) {
         for (let py = 0; py < size; py++) {
             const rowOff = py * rowBytes;
-            raw[rowOff] = 0; // PNG Filter: None（对齐 Apple 原厂编码）
             const fy = (py + 0.5) * invScale;
             const gy0 = fy >= cells ? cells - 1 : fy | 0;
             const wy = fy - gy0;
             const wy0 = 1 - wy;
             const r0 = gy0 * valGridSize;
-            const r1 = (gy0 + 1) * valGridSize;
+            const r1 = r0 + valGridSize;
             for (let gx = 0; gx < valGridSize; gx++) {
                 rowBuf[gx] = valGrid[r0 + gx] * wy0 + valGrid[r1 + gx] * wy;
             }
@@ -726,26 +1166,105 @@ export async function renderAqiTilePng({ z, x, y, size = 512, gridValues, landMa
                 const g = gxArr[px];
                 const v0 = rowBuf[g];
                 const vFloat = v0 + (rowBuf[g + 1] - v0) * wxArr[px];
-                if (vFloat < minByte) minByte = vFloat;
-                if (vFloat > maxByte) maxByte = vFloat;
                 raw[p] = AQI_TILE_LAND_ALPHA;
-                raw[p + 1] = vFloat >= 254.5 ? 255 : vFloat <= 0 ? 0 : (vFloat + 0.5) | 0;
+                raw[p + 1] = (vFloat + 0.5) | 0;
                 p += 2;
             }
         }
+        minByte = gridMinByte;
+        maxByte = gridMaxByte;
         nonZeroPixels = size * size;
-    } else {
+    } else if (!hasApple && isPowerDivisible) {
+        // 无 Apple 境外底图时的定步长展开快速路径：按行包络跳过海面，零 gxArr/wxArr 查找与逐像素 min/max 分支
+        const invPxPerCell = 1 / pxPerCell;
+        const halfStep = 0.5 * invPxPerCell;
         for (let py = 0; py < size; py++) {
+            const minP = rowMinPx ? rowMinPx[py] : 0;
+            const maxP = rowMaxPx ? rowMaxPx[py] : size - 1;
+            if (minP > maxP) continue;
+            const rowOff = py * rowBytes + 1;
+            const fy = (py + 0.5) * invScale;
+            const gy0 = fy | 0;
+            const wy = fy - gy0;
+            const wy0 = 1 - wy;
+            const r0 = gy0 * valGridSize;
+            const r1 = r0 + valGridSize;
+            const gStart = (minP / pxPerCell) | 0;
+            const gEnd = (maxP / pxPerCell) | 0;
+            for (let gx = gStart; gx <= gEnd + 1; gx++) {
+                rowBuf[gx] = valGrid[r0 + gx] * wy0 + valGrid[r1 + gx] * wy;
+            }
+            const maskRowOff = py * size;
+            for (let g = gStart; g <= gEnd; g++) {
+                const v0 = rowBuf[g];
+                const dv = (rowBuf[g + 1] - v0) * invPxPerCell;
+                let v = v0 + (rowBuf[g + 1] - v0) * halfStep + 0.5;
+                const pxBase = g * pxPerCell;
+                let p = rowOff + (pxBase << 1);
+                for (let k = 0; k < pxPerCell; k++) {
+                    const a = alpha[maskRowOff + pxBase + k];
+                    if (a !== 0) {
+                        raw[p] = a;
+                        raw[p + 1] = v | 0;
+                        nonZeroPixels++;
+                    }
+                    v += dv;
+                    p += 2;
+                }
+            }
+        }
+        minByte = gridMinByte;
+        maxByte = gridMaxByte;
+    } else if (!hasApple) {
+        // 无 Apple 境外底图时的单态快速路径：按行包络 [rowMinPx, rowMaxPx] 跳过纯海面像素与整行
+        for (let py = 0; py < size; py++) {
+            const minP = rowMinPx ? rowMinPx[py] : 0;
+            const maxP = rowMaxPx ? rowMaxPx[py] : size - 1;
+            if (minP > maxP) continue;
             const rowOff = py * rowBytes;
-            raw[rowOff] = 0; // PNG Filter: None（对齐 Apple 原厂编码）
             const fy = (py + 0.5) * invScale;
             const gy0 = fy >= cells ? cells - 1 : fy | 0;
             const wy = fy - gy0;
             const wy0 = 1 - wy;
             const r0 = gy0 * valGridSize;
-            const r1 = (gy0 + 1) * valGridSize;
-            for (let gx = 0; gx < valGridSize; gx++) {
+            const r1 = r0 + valGridSize;
+            const gStart = gxArr[minP];
+            const gEnd = gxArr[maxP] + 1;
+            for (let gx = gStart; gx <= gEnd; gx++) {
                 rowBuf[gx] = valGrid[r0 + gx] * wy0 + valGrid[r1 + gx] * wy;
+            }
+            const maskRowOff = py * size;
+            for (let px = minP; px <= maxP; px++) {
+                const a = alpha[maskRowOff + px];
+                if (a === 0) continue;
+                const g = gxArr[px];
+                const v0 = rowBuf[g];
+                const vFloat = v0 + (rowBuf[g + 1] - v0) * wxArr[px];
+                if (vFloat < minByte) minByte = vFloat;
+                if (vFloat > maxByte) maxByte = vFloat;
+                const p = rowOff + 1 + (px << 1);
+                raw[p] = a;
+                raw[p + 1] = (vFloat + 0.5) | 0;
+                nonZeroPixels++;
+            }
+        }
+    } else {
+        for (let py = 0; py < size; py++) {
+            const rowOff = py * rowBytes;
+            const fy = (py + 0.5) * invScale;
+            const gy0 = fy >= cells ? cells - 1 : fy | 0;
+            const wy = fy - gy0;
+            const wy0 = 1 - wy;
+            const r0 = gy0 * valGridSize;
+            const r1 = r0 + valGridSize;
+            const minP = rowMinPx ? rowMinPx[py] : 0;
+            const maxP = rowMaxPx ? rowMaxPx[py] : size - 1;
+            if (minP <= maxP) {
+                const gStart = gxArr[minP];
+                const gEnd = gxArr[maxP] + 1;
+                for (let gx = gStart; gx <= gEnd; gx++) {
+                    rowBuf[gx] = valGrid[r0 + gx] * wy0 + valGrid[r1 + gx] * wy;
+                }
             }
             const maskRowOff = py * size;
             const appleRowOff = maskRowOff << 1;
@@ -753,18 +1272,16 @@ export async function renderAqiTilePng({ z, x, y, size = 512, gridValues, landMa
             for (let px = 0; px < size; px++) {
                 const a = alpha[maskRowOff + px];
                 if (a === 0) {
-                    if (hasApple) {
-                        const ap = appleRowOff + (px << 1);
-                        const appleA = applePixels[ap];
-                        if (appleA > 0) {
-                            const appleV = applePixels[ap + 1];
-                            const p = rowOff + 1 + (px << 1);
-                            raw[p] = appleA;
-                            raw[p + 1] = appleV;
-                            if (appleV < minByte) minByte = appleV;
-                            if (appleV > maxByte) maxByte = appleV;
-                            nonZeroPixels++;
-                        }
+                    const ap = appleRowOff + (px << 1);
+                    const appleA = applePixels[ap];
+                    if (appleA > 0) {
+                        const appleV = applePixels[ap + 1];
+                        const p = rowOff + 1 + (px << 1);
+                        raw[p] = appleA;
+                        raw[p + 1] = appleV;
+                        if (appleV < minByte) minByte = appleV;
+                        if (appleV > maxByte) maxByte = appleV;
+                        nonZeroPixels++;
                     }
                     continue;
                 }
@@ -772,23 +1289,23 @@ export async function renderAqiTilePng({ z, x, y, size = 512, gridValues, landMa
                 const g = gxArr[px];
                 const v0 = rowBuf[g];
                 let vFloat = v0 + (rowBuf[g + 1] - v0) * wxArr[px];
-                let outA = a === 255 ? AQI_TILE_LAND_ALPHA : ((a * AQI_TILE_LAND_ALPHA + 127) / 255) | 0;
+                let outA = a;
 
-                if (hasApple && a < 255) {
+                if (a < 255) {
                     const ap = appleRowOff + (px << 1);
                     const appleA = applePixels[ap];
                     if (appleA > 0) {
                         const appleV = applePixels[ap + 1];
                         const t = a / 255;
                         vFloat = appleV * (1 - t) + vFloat * t;
-                        outA = outA >= appleA ? outA : appleA;
+                        // 叠加两侧互补 AA 覆盖率并封顶 255，消除深港/珠澳边界 1px 半透明接缝
+                        outA = Math.min(255, outA + appleA);
                     }
                 }
 
                 if (vFloat < minByte) minByte = vFloat;
                 if (vFloat > maxByte) maxByte = vFloat;
 
-                // 对齐 Apple 原厂无抖动 16-bit 灰度 agr 编码（由 iOS Metal 硬件线性滤波平滑渲染，消除放大后的磨砂颗粒感）
                 const vByte = vFloat >= 254.5 ? 255 : vFloat <= 0 ? 0 : (vFloat + 0.5) | 0;
                 const p = rowOff + 1 + (px << 1);
                 raw[p] = outA;

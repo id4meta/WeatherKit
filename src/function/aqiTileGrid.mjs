@@ -7,18 +7,32 @@ import {
     AQI_GRID_LIMITS,
     AQI_GRID_SPEC,
     clearGridStoreCaches,
+    decodePrebuiltAqiGrid,
+    DEFAULT_PREBUILT_GRID_URL,
+    encodePrebuiltAqiGrid,
+    fetchPrebuiltChinaAqiGrid,
     getGridL1,
     getLastL2UpgradeCheckAt,
     GLOBAL_GRID_BUILD_LOCK_KEY,
     isPrimaryQualitySource,
     readGlobalGridFromL2,
+    resolvePrebuiltGridUrl,
     sampleGlobalAqiBicubic,
     setGridL1,
     setLastL2UpgradeCheckAt,
     writeGlobalGridToL2,
 } from "./aqiTileGridStore.mjs";
 
-export { AQI_GRID_LIMITS, AQI_GRID_SPEC, sampleGlobalAqiBicubic };
+export {
+    AQI_GRID_LIMITS,
+    AQI_GRID_SPEC,
+    decodePrebuiltAqiGrid,
+    DEFAULT_PREBUILT_GRID_URL,
+    encodePrebuiltAqiGrid,
+    fetchPrebuiltChinaAqiGrid,
+    resolvePrebuiltGridUrl,
+    sampleGlobalAqiBicubic,
+};
 
 // V6 超清全局统一 0.1°（~11 km）中国大陆地形感知 AQI 规则网格（376×641 = 241,016 格，二进制缓存 ~482 KB）：
 // - Tier 1 主源：中国环境监测总站 CNEMC 官方实时国控网（1 次请求覆盖全 341 市 1,580+ 站原生 HJ 633-2012 国标，0 和风配额）；
@@ -1671,14 +1685,18 @@ export async function getGlobalChinaAqiGrid({
     waqiToken,
     qweatherHost,
     qweatherToken,
+    prebuiltGridUrl,
     waitUntil,
     cache = globalThis.caches?.default,
     now = Date.now,
     extraPoints = [],
     skipInitialL2Read = false,
     prewarmMode = false,
+    forceRebuild = false,
+    swrBackground = false,
 } = {}) {
     const nowMs = now();
+    const effectivePrebuiltUrl = typeof prebuiltGridUrl === "string" ? prebuiltGridUrl.trim() : resolvePrebuiltGridUrl();
 
     const buildFreshGrid = async ({ background = false } = {}) => {
         const cleanUserPins = [];
@@ -1775,7 +1793,7 @@ export async function getGlobalChinaAqiGrid({
             // 并发防降级短路：仅在 CNEMC 真正等待过或未跳过初始 L2 读时复查 L2，节省无意义的重复 cache.match
             if (!tier2Promise && !(skipInitialL2Read && cnemcFastFailed)) {
                 const earlyPeerL2 = await readGlobalGridFromL2(cache, now());
-                const peerFreshLimit = background ? AQI_GRID_LIMITS.SOFT_TTL_MS : AQI_GRID_LIMITS.HARD_TTL_MS;
+                const peerFreshLimit = background || forceRebuild ? AQI_GRID_LIMITS.SOFT_TTL_MS : AQI_GRID_LIMITS.HARD_TTL_MS;
                 if (earlyPeerL2 && now() < earlyPeerL2.cachedAt + peerFreshLimit && (earlyPeerL2.source === "cnemc" || (!background && isPrimaryQualitySource(earlyPeerL2.source)))) {
                     setGridL1(earlyPeerL2);
                     return earlyPeerL2;
@@ -1885,8 +1903,9 @@ export async function getGlobalChinaAqiGrid({
 
     // 1. L1 命中：常规 30m 软窗口内零 L2 读取（消除每张瓦片重复解码 482KB 网格的 CPU 爆炸）；
     // 仅在未熔断 CNEMC 且距上次复查满 30s，或进入软→硬 SWR 窗口后满 30s 时，才轻量检查同行是否已刷新 L2。
+    // forceRebuild=true 时跳过硬 TTL 短路（用于 SWR prewarm 真正执行重建，不返回陈旧网格）。
     const gridL1 = getGridL1();
-    if (gridL1) {
+    if (!forceRebuild && gridL1) {
         const isPrimary = isPrimaryQualitySource(gridL1.source);
         const l1Hard = isPrimary ? AQI_GRID_LIMITS.HARD_TTL_MS : AQI_GRID_LIMITS.DEGRADED_HARD_TTL_MS;
         const l1Soft = isPrimary ? AQI_GRID_LIMITS.SOFT_TTL_MS : AQI_GRID_LIMITS.DEGRADED_SOFT_TTL_MS;
@@ -1914,7 +1933,7 @@ export async function getGlobalChinaAqiGrid({
     }
 
     // 2. L2 Edge Cache 命中
-    if (!skipInitialL2Read) {
+    if (!forceRebuild && !skipInitialL2Read) {
         const l2 = await readGlobalGridFromL2(cache, nowMs);
         if (l2) {
             setGridL1(l2);
@@ -1927,6 +1946,22 @@ export async function getGlobalChinaAqiGrid({
         }
     }
 
+    // 2.5 远端预构建二进制网格（GitHub Actions 定时生成，1 子请求 + < 0.3ms 零拷贝解码，零 DEM/IDW CPU）
+    if (effectivePrebuiltUrl && (!Array.isArray(extraPoints) || extraPoints.length === 0)) {
+        const prebuilt = await fetchPrebuiltChinaAqiGrid({
+            url: effectivePrebuiltUrl,
+            cache,
+            waitUntil: swrBackground || prewarmMode ? undefined : waitUntil,
+            now,
+        });
+        if (prebuilt) return prebuilt;
+    }
+
     // 3. 实时构建全局 0.1° 超清地形网格
+    if (swrBackground) {
+        const gotSlot = await claimCnemcBgProbeSlot(cache, nowMs, undefined);
+        if (!gotSlot) return getGridL1();
+        return runBuild({ background: true });
+    }
     return runBuild({ background: false });
 }

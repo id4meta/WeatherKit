@@ -5,7 +5,7 @@ import ForecastNextHour from "./ForecastNextHour.mjs";
 import Weather from "./Weather.mjs";
 import { sanitizeQWeatherHost } from "../function/credentials.mjs";
 import { sanitizeErrorMessage } from "../function/sanitizeLog.mjs";
-import { fetchWithTimeoutCompat, isWorkersRuntime, matchCacheWithTimeout, putCacheWithTimeout, readCachedJsonWithTimeout, registerAqiSnapshotProvider } from "../function/runtimeGuards.mjs";
+import { fetchWithTimeoutCompat, isWorkersRuntime, matchCacheWithTimeout, putCacheWithTimeout, readCachedJsonWithTimeout } from "../function/runtimeGuards.mjs";
 
 const TEXT_ENCODER = new TextEncoder();
 // 有限数守卫：和风字段缺失/空串/"-" 时 parse 产出 NaN，不得覆盖苹果原厂字段。
@@ -2408,5 +2408,3 @@ export default class QWeather {
         return { eventName: title, source: "" };
     }
 }
-
-registerAqiSnapshotProvider(nowMs => QWeather.getFreshAirCurrentSnapshots(nowMs));

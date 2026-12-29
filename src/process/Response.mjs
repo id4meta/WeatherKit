@@ -1627,8 +1627,8 @@ async function InjectWeatherAlerts(weatherAlerts, Settings, enviroments) {
         weatherAlerts.detailsUrl = newWeatherAlerts.detailsUrl ?? weatherAlerts.detailsUrl;
         weatherAlerts.alerts = WeatherAlerts.mergeAlerts(weatherAlerts?.alerts, newWeatherAlerts?.alerts);
         weatherAlerts.metadata.providerLogo ||= providerNameToLogo(weatherAlerts.metadata.providerName);
+        await signDetailsUrl();
     }
-    await signDetailsUrl();
     Console.info("✅ InjectWeatherAlerts");
     return weatherAlerts;
 }
@@ -1667,9 +1667,15 @@ export async function InjectAirQuality(airQuality, Settings, Caches, enviroments
         : undefined;
     // 昨日对比数据不依赖今日指数值：优先直接复用 Hono +0ms 请求级预热 Promise（即便 Apple 原厂缺失 airQuality 亦零重复拉取），
     // 未从 Hono 预热时再于 Step2 与今日污染物/指数并行发起（省 150–450ms 且零重复调用）。
-    const weatherKitComparisonEarly = airQuality?.previousDayComparison ?? AirQuality.Config.CompareCategoryIndexes.UNKNOWN;
+    const weatherKitComparisonEarly =
+        forceQWeatherCN &&
+        (!airQuality?.metadata ||
+            airQuality.metadata.temporarilyUnavailable === true ||
+            !AirQuality.ScaleMatches(airQuality?.scale, AirQuality.Config.Scales.HJ6332012.weatherKitScale.name))
+            ? AirQuality.Config.CompareCategoryIndexes.UNKNOWN
+            : (airQuality?.previousDayComparison ?? AirQuality.Config.CompareCategoryIndexes.UNKNOWN);
     const willLikelyNeedComparison =
-        Boolean(airQuality?.metadata) &&
+        (Boolean(airQuality?.metadata) || forceQWeatherCN) &&
         (weatherKitComparisonEarly === AirQuality.Config.CompareCategoryIndexes.UNKNOWN ||
             Boolean(Settings?.AirQuality?.Comparison?.ReplaceWhenCurrentChange));
     let prefetchedYesterday;
@@ -1745,25 +1751,34 @@ export async function InjectAirQuality(airQuality, Settings, Caches, enviroments
         Number.isFinite(injectedIndex.categoryIndex) &&
         injectedIndex.categoryIndex > 0;
     const COMPARISON_TIMEOUT_MS = 800;
-    const weatherKitComparison = airQuality?.previousDayComparison ?? AirQuality.Config.CompareCategoryIndexes.UNKNOWN;
+    const originalMissingOrUnavailable = !airQuality?.metadata || airQuality.metadata.temporarilyUnavailable === true;
+    const injectedIndexFieldsValid =
+        injectedIndex?.index === undefined ||
+        (Number.isFinite(injectedIndex.index) && injectedIndex.index >= 0 && Number.isFinite(injectedIndex.categoryIndex) && injectedIndex.categoryIndex > 0);
+    const pureQWeather = forceQWeatherCN && indexInjected && injectedIndexFieldsValid;
+    const weatherKitComparison =
+        pureQWeather && (originalMissingOrUnavailable || !AirQuality.ScaleMatches(airQuality?.scale, injectedIndex.scale))
+            ? AirQuality.Config.CompareCategoryIndexes.UNKNOWN
+            : (airQuality?.previousDayComparison ?? AirQuality.Config.CompareCategoryIndexes.UNKNOWN);
     const previousDayComparison = indexInjected && Settings?.AirQuality?.Comparison?.ReplaceWhenCurrentChange ? AirQuality.Config.CompareCategoryIndexes.UNKNOWN : weatherKitComparison;
     const needInjectComparison = previousDayComparison === AirQuality.Config.CompareCategoryIndexes.UNKNOWN;
     const currentIndexProvider = indexInjected ? Settings?.AirQuality?.Current?.Index?.Provider : "WeatherKit";
+    const comparisonSource = indexInjected ? injectedIndex : airQuality;
     const runComparisonWithTimeout = () => {
         let timeoutId;
         const timeoutPromise = new Promise(resolve => {
             timeoutId = setTimeout(() => {
                 Console.warn("InjectAirQuality", `InjectComparison timed out after ${COMPARISON_TIMEOUT_MS}ms, keeping Apple comparison`);
-                resolve({ ...injectedIndex, previousDayComparison: weatherKitComparison });
+                resolve({ ...comparisonSource, previousDayComparison: weatherKitComparison });
             }, COMPARISON_TIMEOUT_MS);
         });
-        const task = InjectComparison(injectedIndex, currentIndexProvider, Settings, Caches, enviroments, prefetchedYesterday).catch(error => {
+        const task = InjectComparison(comparisonSource, currentIndexProvider, Settings, Caches, enviroments, prefetchedYesterday).catch(error => {
             Console.warn("InjectAirQuality", `InjectComparison failed, keeping Apple comparison: ${error?.name ?? "Error"}`);
-            return { ...injectedIndex, previousDayComparison: weatherKitComparison };
+            return { ...comparisonSource, previousDayComparison: weatherKitComparison };
         });
         return Promise.race([task, timeoutPromise]).finally(() => clearTimeout(timeoutId));
     };
-    const injectedComparison = needInjectComparison ? await runComparisonWithTimeout() : { ...injectedIndex, previousDayComparison: weatherKitComparison };
+    const injectedComparison = needInjectComparison ? await runComparisonWithTimeout() : { ...comparisonSource, previousDayComparison: weatherKitComparison };
     if (enviroments?.__injectBudget?.expired) return originalAirQuality;
 
     // 静默回落防线：污染物、指数、昨日对比均未实际注入成功（且无单位修复）时
@@ -1790,9 +1805,6 @@ export async function InjectAirQuality(airQuality, Settings, Caches, enviroments
     const providerName = sourceProviderName ?? "";
 
     // Step7. 合并输出：优先使用可用注入结果，并统一 metadata / pollutants / previousDayComparison
-    const injectedIndexFieldsValid =
-        injectedIndex?.index === undefined ||
-        (Number.isFinite(injectedIndex.index) && injectedIndex.index >= 0 && Number.isFinite(injectedIndex.categoryIndex) && injectedIndex.categoryIndex > 0);
     const injectedIndexSpread = injectedIndex?.metadata && !injectedIndex.metadata.temporarilyUnavailable ? { ...injectedIndex } : {};
     if (!injectedIndexFieldsValid) {
         // 无效指数（-1/NaN）不覆盖苹果原厂 index/categoryIndex/scale，污染物仍可注入。
@@ -1804,7 +1816,6 @@ export async function InjectAirQuality(airQuality, Settings, Caches, enviroments
     }
     // 原厂缺失或空壳 metadata（temporarilyUnavailable=true）不沿用：优先有效注入 metadata，
     // 避免缺失经纬度或空壳的 expireTime/标记残留；providerName/attributionUrl 随后统一覆盖。
-    const originalMissingOrUnavailable = !airQuality?.metadata || airQuality.metadata.temporarilyUnavailable === true;
     const validInjectedMetadata =
         (injectedIndex?.metadata && injectedIndex.metadata.temporarilyUnavailable !== true ? injectedIndex.metadata : undefined)
         ?? (injectedPollutants?.metadata && injectedPollutants.metadata.temporarilyUnavailable !== true ? injectedPollutants.metadata : undefined);
@@ -1821,7 +1832,6 @@ export async function InjectAirQuality(airQuality, Settings, Caches, enviroments
     const baseMetadata = originalMissingOrUnavailable
         ? (validInjectedMetadata ?? airQuality?.metadata ?? injectedPollutants?.metadata)
         : (injectedFreshness ? mergeDefinedFields(airQuality.metadata, injectedFreshness) : airQuality.metadata);
-    const pureQWeather = forceQWeatherCN && indexInjected && injectedIndexFieldsValid;
     airQuality = pureQWeather
         ? {
             ...injectedIndexSpread,
@@ -1831,9 +1841,15 @@ export async function InjectAirQuality(airQuality, Settings, Caches, enviroments
                 providerName: PROJECT_ATTRIBUTION_NAME,
                 attributionUrl: PROJECT_ATTRIBUTION_URL,
             },
-            pollutants: Array.isArray(injectedIndex.pollutants) ? injectedIndex.pollutants : (Array.isArray(injectedPollutants?.pollutants) ? injectedPollutants.pollutants : []),
+            pollutants:
+                AirQuality.ConvertPollutants(
+                    { ...injectedIndexSpread, metadata: { ...validInjectedMetadata, providerName } },
+                    injectedPollutants,
+                    needInjectIndex,
+                    injectedIndex,
+                    Settings,
+                ) ?? [],
             previousDayComparison: injectedComparison?.previousDayComparison ?? AirQuality.Config.CompareCategoryIndexes.UNKNOWN,
-            isSignificant: true,
         }
         : {
         ...airQuality,
@@ -2054,11 +2070,13 @@ async function InjectComparison(airQuality, currentIndexProvider, Settings, Cach
         const yesterdayPromise =
             prefetchedYesterday?.provider === "QWeather"
                 ? prefetchedYesterday.promise
-                : QWeather.GetLocationsGrid(Caches?.qweather ?? Storage.getItem("@iRingo.WeatherKit.Caches")?.qweather, setQWeatherCache, enviroments.qWeather?.waitUntil).then(locationsGrid => {
-                      const { latitude, longitude } = enviroments.qWeather;
-                      const locationInfo = QWeather.GetLocationInfo(locationsGrid, latitude, longitude);
-                      return enviroments.qWeather.YesterdayAirQuality(locationInfo);
-                  });
+                : typeof enviroments?.qWeather?.YesterdayAirQuality === "function"
+                  ? QWeather.GetLocationsGrid(Caches?.qweather ?? Storage.getItem("@iRingo.WeatherKit.Caches")?.qweather, setQWeatherCache, enviroments.qWeather?.waitUntil).then(locationsGrid => {
+                        const { latitude, longitude } = enviroments.qWeather;
+                        const locationInfo = QWeather.GetLocationInfo(locationsGrid, latitude, longitude);
+                        return enviroments.qWeather.YesterdayAirQuality(locationInfo);
+                    })
+                  : Promise.resolve({ metadata: { providerName: "和风天气", temporarilyUnavailable: true } });
 
         const [yesterdayQWeather, qweatherCurrent] = await Promise.all([
             yesterdayPromise,

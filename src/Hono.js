@@ -9,7 +9,6 @@ import { resolveCredentials } from "./function/credentials.mjs";
 import { sanitizeErrorMessage } from "./function/sanitizeLog.mjs";
 import { checkAccess } from "./runtime/authMiddleware.mjs";
 import { availabilityCacheKey, getAvailabilityWithCache } from "./function/availabilityCache.mjs";
-import { isWorkersRuntime } from "./function/runtimeGuards.mjs";
 
 // 惰性按需加载 AQI 瓦片处理模块（含 ~165 KB 中国地形 DEM 与高精国界多边形），
 // 使 /api/v3/weather/ 等高频天气请求冷启动零解析开销，避免拉高 Worker CPU 触发 503。
@@ -140,7 +139,6 @@ const app = new Hono()
                 let passthrough;
                 let upstreamPromise;
                 let responseModulePromise;
-                let shouldPrewarmAqiGrid = false;
                 try {
                     const reqUrl = new URL($request.url);
                     if (reqUrl.pathname.startsWith("/api/v3/weather/") || reqUrl.pathname.startsWith("/api/v2/weather/")) {
@@ -199,9 +197,6 @@ const app = new Hono()
                                 (comparisonProvider === "QWeather" || (comparisonProvider === "Calculate" && (!pollutantsProviderName || pollutantsProviderName === "QWeather")));
                             const needQWeatherPrefetch = needQWeatherAQ || needLocationsGrid;
                             const needColorfulCloudsPrefetch = needWeather || needRealtime || needMinutely || needYesterdayAQ;
-                            if ($request.method === "GET" && ds.has("airQuality") && isWorkersRuntime() && typeof waitUntil === "function" && globalThis.caches?.default) {
-                                shouldPrewarmAqiGrid = true;
-                            }
                             if (needQWeatherPrefetch || needColorfulCloudsPrefetch) {
                                 // QWeather 与 ColorfulClouds 模块并行加载并与 Apple 回源重叠，
                                 // 确保 _prefetchedQWeather 在进入 Response 前已就绪，杜绝快回源场景下的重复请求竞态。
@@ -268,16 +263,6 @@ const app = new Hono()
                 $response = await (upstreamPromise ?? fetchUpstreamWithTimeout($request));
                 const { Response } = await (responseModulePromise ?? import("./process/Response.mjs"));
                 $response = await Response($request, $response);
-                // 主天气响应就绪后再在 waitUntil 后台静默预热 AQI 全局网格（零阻塞、零 CPU 抢占），
-                // 仅 GET 且 200 成功响应触发；不向内层透传 waitUntil，避免嵌套 waitUntil 与重复后台探测。
-                const finalResponseStatus = $response?.status ?? $response?.statusCode ?? 200;
-                if (shouldPrewarmAqiGrid && finalResponseStatus === 200 && waitUntil) {
-                    waitUntil(
-                        (aqiTileHandlerPromise ??= import("./function/aqiTileHandler.mjs"))
-                            .then(({ prewarmChinaAqiGridInBackground }) => prewarmChinaAqiGridInBackground({ env: c.env }))
-                            .catch(() => {}),
-                    );
-                }
                 break;
             }
             case "object":

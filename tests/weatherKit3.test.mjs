@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import test, { beforeEach } from "node:test";
 import { WK3 } from "@nsringo/weatherkit";
 import { Builder, ByteBuffer } from "flatbuffers";
@@ -231,24 +231,22 @@ test("debug enum comparisons use the selected protocol table", { skip: protocolS
     }
 });
 
-test("all dev module templates route weather v2 and v3 to the existing entries", t => {
-    if (!existsSync(new URL("../template/surge.dev.handlebars", import.meta.url))) {
-        t.skip("upstream Surge/Loon templates are not bundled in this Workers repo");
-        return;
-    }
-    for (const platform of ["surge", "loon", "stash", "quantumultx"]) {
-        const text = readFileSync(new URL(`../template/${platform}.dev.handlebars`, import.meta.url), "utf8");
-        const lines = text.split("\n").filter(line => line.includes("weatherkit") && line.includes("\\/weather\\/") && line.includes("^https?"));
-        assert.equal(lines.length, 4, platform);
-        for (const line of lines) {
-            const start = line.indexOf("^https?"),
-                end = line.indexOf("\\/weather\\/", start) + "\\/weather\\/".length;
-            const pattern = new RegExp(line.slice(start, end));
-            const owner = Number(pattern.source.match(/api\\?\/v(\d)\\?\//)?.[1]);
-            for (const version of [1, 2, 3, 4]) {
-                assert.equal(pattern.test(`https://weatherkit.apple.com/api/v${version}/weather/en-US/31/121`), version === owner, `${platform}: v${owner} rule must only match v${owner}`);
-            }
-        }
+test("Workers access middleware allows weather v2/v3 routes and rejects unsupported versions", async () => {
+    const { checkAccess } = await import("../src/runtime/authMiddleware.mjs");
+    const headers = new Headers({ "user-agent": "Weather/1.0 CFNetwork/1568" });
+    for (const [version, expectedAllowed] of [
+        [1, false],
+        [2, true],
+        [3, true],
+        [4, false],
+    ]) {
+        const res = await checkAccess({
+            url: new URL(`https://weatherkit.apple.com/api/v${version}/weather/en-US/31/121`),
+            method: "GET",
+            headers,
+            env: {},
+        });
+        assert.equal(res === null, expectedAllowed, `weather api v${version} allow state must be ${expectedAllowed}`);
     }
 });
 

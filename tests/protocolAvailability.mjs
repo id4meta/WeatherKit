@@ -35,6 +35,10 @@ export const hasRealProtocolPackages =
     typeof WK3?.Codec?.encode === "function" &&
     consoleDebugIsReal();
 
+if (process.env.CI === "true" && !hasRealProtocolPackages) {
+    throw new Error("CI requires real protocol packages (@nsringo/weatherkit, @nsnanocat/flatbuffer-root, @nsnanocat/util); load-only stub detected");
+}
+
 export const protocolSkip = hasRealProtocolPackages
     ? false
     : "real protocol packages unavailable (load-only stub installed)";

@@ -181,21 +181,40 @@ const deepFreeze = (value, seen = new WeakSet()) => {
 const buildMemoizedReturn = cached => ({ Settings: cloneEnvPart(cached.Settings), Caches: {}, Configs: cached.Configs });
 
 // 云端入口传入的 $argument 来自不可信客户端查询参数/请求头：拒绝其覆盖 API.*
-// 凭据与 Host（Surge 本地插件形态走 globalThis.$argument，不受此限）。
+// 凭据与 Host（含百分号编码绕过，如 %41PI.QWeather.Host / API%2EQWeather%2EHost；Surge 本地插件形态走 globalThis.$argument，不受此限）。
+const decodeCloudArgumentKey = rawKey => {
+    try {
+        return decodeURIComponent(rawKey);
+    } catch {
+        return rawKey;
+    }
+};
+const isBlockedCloudArgumentKey = key => {
+    const decoded = decodeCloudArgumentKey(key);
+    return (
+        decoded === "API" ||
+        decoded.startsWith("API.") ||
+        decoded.startsWith("API[") ||
+        key === "API" ||
+        key.startsWith("API.") ||
+        key.startsWith("API[")
+    );
+};
 const sanitizeCloudArgument = argument => {
     if (typeof argument === "string") {
         return argument
             .split("&")
             .filter(part => {
                 const key = part.split("=")[0];
-                return key !== "API" && !key.startsWith("API.") && !key.startsWith("API[");
+                return !isBlockedCloudArgumentKey(key);
             })
             .join("&");
     }
     if (argument && typeof argument === "object") {
-        if (!Object.hasOwn(argument, "API")) return argument;
+        const keys = Object.keys(argument);
+        if (!keys.some(isBlockedCloudArgumentKey)) return argument;
         const copy = { ...argument };
-        delete copy.API;
+        for (const key of keys) if (isBlockedCloudArgumentKey(key)) delete copy[key];
         return copy;
     }
     return argument;

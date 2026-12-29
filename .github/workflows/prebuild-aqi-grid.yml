@@ -1,0 +1,54 @@
+name: Prebuild China AQI Grid
+
+on:
+  schedule:
+    - cron: '*/30 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: prebuild-aqi-grid
+  cancel-in-progress: true
+
+jobs:
+  prebuild:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Build compact China AQI binary grid
+        env:
+          WAQI_TOKEN: ${{ secrets.WAQI_TOKEN }}
+          QWEATHER_API_KEY: ${{ secrets.QWEATHER_API_KEY || secrets.QWEATHER_TOKEN }}
+          QWEATHER_API_HOST: ${{ secrets.QWEATHER_API_HOST || secrets.QWEATHER_HOST }}
+        run: node scripts/prebuild-aqi-grid.mjs --out dist/china-aqi-grid.bin --meta dist/meta.json
+
+      - name: Publish prebuilt grid to orphan branch aqi-grid-data
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+          cp dist/china-aqi-grid.bin "$TMP_DIR/china-aqi-grid.bin"
+          cp dist/meta.json "$TMP_DIR/meta.json"
+          cd "$TMP_DIR"
+          git init -b aqi-grid-data
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add china-aqi-grid.bin meta.json
+          git commit -m "chore(aqi-grid): prebuild $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          AUTH_HEADER="$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w0)"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_HEADER}" \
+            push --force "https://github.com/${GITHUB_REPOSITORY}.git" aqi-grid-data:aqi-grid-data

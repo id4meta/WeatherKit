@@ -21,9 +21,14 @@ import {
     WAQI_CHINA_REGIONS,
 } from "../src/function/aqiTileGrid.mjs";
 import { AQI_TILE_LAND_ALPHA, aqiToAgrValueByte, crc32, decodeGrayscale16Png as decodeRuntimeGrayscale16Png, encodeGrayscale16Png, rasterizeMainlandLandMask, renderAqiTilePng, tileBounds } from "../src/function/aqiTilePng.mjs";
-import { GLOBAL_GRID_BUILD_LOCK_KEY, GLOBAL_GRID_CACHE_KEY } from "../src/function/aqiTileGridStore.mjs";
+import {
+    decodePrebuiltAqiGrid,
+    DEFAULT_PREBUILT_GRID_URL,
+    encodePrebuiltAqiGrid,
+    GLOBAL_GRID_BUILD_LOCK_KEY,
+    GLOBAL_GRID_CACHE_KEY,
+} from "../src/function/aqiTileGridStore.mjs";
 import { clearAqiTileL1Cache, handleAirQualityTileRequest, parseAirQualityTileParams, prewarmChinaAqiGridInBackground } from "../src/function/aqiTileHandler.mjs";
-import { registerAqiSnapshotProvider } from "../src/function/runtimeGuards.mjs";
 import { checkAccess } from "../src/runtime/authMiddleware.mjs";
 
 function createMockCache() {
@@ -155,7 +160,6 @@ function buildMockWaqiStations(count = 1200) {
 beforeEach(() => {
     clearAqiGridCaches();
     clearAqiTileL1Cache();
-    registerAqiSnapshotProvider(null);
 });
 
 test("chinaMainlandHighRes decodes cleanly and matches China POV Mainland while excluding HK/MO/TW/Kinmen/Matsu/ocean", () => {
@@ -798,8 +802,7 @@ test("sparse Xinjiang outlier suppression + official QWeather gap-filling aligns
         assert.ok(boleVal >= 35 && boleVal <= 70, `Bole must align near QWeather 53 (not 200+ spike), got ${boleVal.toFixed(1)}`);
 
         // Verify adjacent tiles around Shaoyang (z=8 x=206|207 y=107) stay mathematically seamless (<=1 byte diff)
-        // even when isolate-local snapshot provider has a diverging card value AND share epoch-locked L2 cache
-        registerAqiSnapshotProvider(() => [{ lat: 27.259, lon: 111.729, aqi: 185 }]);
+        // and share epoch-locked L2 cache
         const env = { WAQI_TOKEN: "waqi-tok", QWEATHER_TOKEN: "qw-tok", QWEATHER_HOST: "devapi.qweather.com" };
         const resLeft = await handleAirQualityTileRequest(
             createMockHonoContext("https://w.example/api/v1/mapOverlay/airQuality?x=206&y=107&z=8&scale=2&country=CN&colorFormat=agr", { env }),
@@ -1341,7 +1344,7 @@ test("V10.1 cold-start prewarm skips warm L2/L1 with zero fetches and Hono paral
     ]);
     assert.ok(honoSrc.includes("qw.prefetchYesterdayAirQuality()"), "Hono must prefetch QWeather locations grid + yesterday AQ in parallel with Apple");
     assert.ok(!honoSrc.includes("ReplaceWhenCurrentChange === true"), "Hono CN airQuality prefetch must not stall behind ReplaceWhenCurrentChange=false");
-    assert.ok(honoSrc.includes("prewarmChinaAqiGridInBackground"), "Hono must schedule background AQI grid prewarm after main weather response");
+    assert.equal(honoSrc.includes("prewarmChinaAqiGridInBackground"), false, "Hono /api/v3/weather/ must NOT invoke prewarmChinaAqiGridInBackground to stay within CF Workers Free Plan 50 subrequest / 10ms CPU limits");
     assert.ok(respSrc.includes("getPrefetchedYesterdayAirQuality") && respDevSrc.includes("getPrefetchedYesterdayAirQuality"), "Response & Response.dev must reuse Hono per-request yesterday AQ prefetch");
     assert.ok(qwSrc.includes("prefetchYesterdayAirQuality(") && qwSrc.includes("getPrefetchedYesterdayAirQuality()"));
 });
@@ -1386,12 +1389,278 @@ test("Audit hardening: PNG IHDR interlace/zlib guards, prewarm GET+200 gate, Mat
         readFile(new URL("../src/class/MatchEnum.mjs", import.meta.url), "utf8"),
         readFile(new URL("../src/class/QWeather.mjs", import.meta.url), "utf8"),
     ]);
-    assert.ok(honoSrc.includes('$request.method === "GET" && ds.has("airQuality")'), "Hono must only prewarm AQI grid for GET requests");
-    assert.ok(honoSrc.includes("finalResponseStatus === 200") && honoSrc.includes("prewarmChinaAqiGridInBackground({ env: c.env })"), "Hono must gate prewarm on 200 status and avoid nested waitUntil");
-    assert.ok(handlerSrc.includes("prewarmMode: true") && handlerSrc.includes("waitUntil: undefined"), "prewarmChinaAqiGridInBackground must run in prewarmMode without nested waitUntil");
+    assert.equal(honoSrc.includes("prewarmChinaAqiGridInBackground"), false, "Hono must not trigger AQI grid prewarm inside /api/v3/weather/ waitUntil");
+    assert.ok(handlerSrc.includes("prewarmMode: true") && handlerSrc.includes("waitUntil: undefined") && handlerSrc.includes("forceRebuild: true"), "prewarmChinaAqiGridInBackground must run in prewarmMode with forceRebuild and without nested waitUntil");
     assert.ok(gridSrc.includes("!prewarmMode && !pendingCnemcTask"), "aqiTileGrid must not spawn duplicate background CNEMC probe when pendingCnemcTask is active or in prewarmMode");
     assert.ok(respSrc.includes("!isWorkersRuntime() && (Settings?.LogLevel === \"DEBUG\" || Settings?.LogLevel === \"ALL\")"), "Response must disable MatchEnum in Workers runtime");
     assert.equal(respDevSrc, respSrc, "Response.dev.mjs must stay byte-identical with Response.mjs");
     assert.ok(!matchEnumSrc.includes("this.request.headers.Accept =") && matchEnumSrc.includes('typeof $notification !== "undefined"'), "MatchEnum must not mutate request headers or crash without $notification");
     assert.ok(qwSrc.includes('item?.code === "cn-mee" || item?.code === "cn-mee-1h"') && !qwSrc.includes('?? indexes[0]'), "QWeather snapshot export must strictly require CN-MEE scale");
+});
+
+test("D1 prebuilt WKAQ binary encode/decode is zero-copy, sub-0.3ms, and rejects corrupted headers", () => {
+    const gridValues = createSyntheticFineGrid();
+    const generatedAt = 1_798_500_000_000;
+    const bin = encodePrebuiltAqiGrid({ values: gridValues, generatedAt, source: "cnemc", stationCount: 1580 });
+    assert.equal(bin.byteLength, 32 + AQI_GRID_SPEC.ROWS * AQI_GRID_SPEC.COLS * 2);
+
+    // Warm up JIT then verify decode latency < 0.3 ms
+    for (let i = 0; i < 20; i++) decodePrebuiltAqiGrid(bin.buffer);
+    const t0 = performance.now();
+    let decoded;
+    for (let i = 0; i < 100; i++) decoded = decodePrebuiltAqiGrid(bin.buffer);
+    const avgMs = (performance.now() - t0) / 100;
+    assert.ok(avgMs < 0.3, `decodePrebuiltAqiGrid must be < 0.3ms, got ${avgMs.toFixed(4)}ms`);
+    assert.ok(decoded.values instanceof Uint16Array);
+    assert.equal(decoded.values.buffer, bin.buffer, "little-endian decode must be zero-copy");
+    assert.equal(decoded.generatedAt, generatedAt);
+    assert.equal(decoded.source, "prebuilt:cnemc");
+    assert.equal(decoded.rawSource, "cnemc");
+    assert.equal(decoded.stationCount, 1580);
+    assert.ok(Math.abs(sampleGlobalAqiBicubic(decoded.values, 39.9, 116.4) - sampleGlobalAqiBicubic(gridValues, 39.9, 116.4)) < 0.15);
+
+    // Reject corrupted magic, version, flags, truncated size, or bad dimensions
+    const badMagic = bin.slice();
+    badMagic[0] = 0x00;
+    assert.equal(decodePrebuiltAqiGrid(badMagic), null);
+    const badVersion = bin.slice();
+    badVersion[4] = 2;
+    assert.equal(decodePrebuiltAqiGrid(badVersion), null);
+    const badFlags = bin.slice();
+    badFlags[6] = 1;
+    assert.equal(decodePrebuiltAqiGrid(badFlags), null);
+    assert.equal(decodePrebuiltAqiGrid(bin.subarray(0, 100)), null);
+    assert.equal(decodePrebuiltAqiGrid(null), null);
+});
+
+test("D1 prebuilt remote grid fetches in 1 subrequest, populates L1/L2, defaults in Workers, and falls back on 404/stale", async () => {
+    const origFetch = globalThis.fetch;
+    const origNavDesc = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+    const nowMs = Date.parse("2026-12-25T07:30:00+08:00");
+    const now = () => nowMs;
+    const gridValues = createSyntheticFineGrid();
+    const freshBin = encodePrebuiltAqiGrid({ values: gridValues, generatedAt: nowMs - 5 * 60_000, source: "cnemc", stationCount: 1620 });
+    const mockStations = buildMockWaqiStations(300);
+
+    let prebuiltCalls = 0;
+    let liveCalls = 0;
+    globalThis.fetch = async url => {
+        const href = String(url);
+        if (href === DEFAULT_PREBUILT_GRID_URL || href === "https://example.invalid/china-aqi-grid.bin") {
+            prebuiltCalls++;
+            return new Response(freshBin.slice(), { status: 200, headers: { "Content-Type": "application/octet-stream" } });
+        }
+        liveCalls++;
+        if (href.startsWith("https://air.cnemc.cn:18007/")) return new Response("503", { status: 503 });
+        if (href.startsWith("https://api.waqi.info/")) return new Response(JSON.stringify({ status: "ok", data: mockStations }), { status: 200 });
+        return new Response(JSON.stringify({ indexes: [{ code: "cn-mee", aqi: 58 }] }), { status: 200 });
+    };
+
+    try {
+        // 1. Explicit AQI_PREBUILT_GRID_URL fetches in 1 subrequest with 0 live CNEMC/WAQI/QW calls
+        const cache = createMockCache();
+        const res = await handleAirQualityTileRequest(
+            createMockHonoContext("https://w.example/api/v1/mapOverlay/airQuality?x=6745&y=3103&z=13&scale=2&country=CN&colorFormat=agr", {
+                env: { AQI_PREBUILT_GRID_URL: "https://example.invalid/china-aqi-grid.bin", WAQI_TOKEN: "tok" },
+            }),
+            { cache, now },
+        );
+        assert.equal(res.status, 200);
+        assert.equal(res.headers.get("X-AQI-Grid-Source"), "prebuilt:cnemc");
+        assert.equal(res.headers.get("X-AQI-Station-Count"), "1620");
+        assert.equal(prebuiltCalls, 1);
+        assert.equal(liveCalls, 0);
+
+        // 2. Workers runtime defaults to DEFAULT_PREBUILT_GRID_URL automatically
+        clearAqiGridCaches();
+        clearAqiTileL1Cache();
+        Object.defineProperty(globalThis, "navigator", { value: { userAgent: "Cloudflare-Workers" }, configurable: true });
+        const workersRes = await handleAirQualityTileRequest(
+            createMockHonoContext("https://w.example/api/v1/mapOverlay/airQuality?x=6745&y=3103&z=13&scale=2&country=CN&colorFormat=agr", {
+                env: { WAQI_TOKEN: "tok" },
+            }),
+            { cache: createMockCache(), now },
+        );
+        assert.equal(workersRes.status, 200);
+        assert.equal(workersRes.headers.get("X-AQI-Grid-Source"), "prebuilt:cnemc");
+        assert.equal(prebuiltCalls, 2);
+        assert.equal(liveCalls, 0);
+
+        // 3. Stale (>3h) or 404 prebuilt grid falls back seamlessly to live WAQI+QWeather build
+        clearAqiGridCaches();
+        clearAqiTileL1Cache();
+        const staleBin = encodePrebuiltAqiGrid({ values: gridValues, generatedAt: nowMs - 4 * 3600_000, source: "cnemc", stationCount: 1620 });
+        globalThis.fetch = async url => {
+            const href = String(url);
+            if (href === DEFAULT_PREBUILT_GRID_URL) {
+                prebuiltCalls++;
+                return new Response(staleBin.slice(), { status: 200 });
+            }
+            liveCalls++;
+            if (href.startsWith("https://air.cnemc.cn:18007/")) return new Response("503", { status: 503 });
+            if (href.startsWith("https://api.waqi.info/")) return new Response(JSON.stringify({ status: "ok", data: mockStations }), { status: 200 });
+            return new Response(JSON.stringify({ indexes: [{ code: "cn-mee", aqi: 58 }] }), { status: 200 });
+        };
+        const fallbackRes = await handleAirQualityTileRequest(
+            createMockHonoContext("https://w.example/api/v1/mapOverlay/airQuality?x=6745&y=3103&z=13&scale=2&country=CN&colorFormat=agr", {
+                env: { WAQI_TOKEN: "tok", QWEATHER_TOKEN: "qw", QWEATHER_HOST: "devapi.qweather.com" },
+            }),
+            { cache: createMockCache(), now },
+        );
+        assert.equal(fallbackRes.status, 200);
+        assert.equal(fallbackRes.headers.get("X-AQI-Grid-Source"), "waqi+qw");
+        assert.ok(liveCalls > 0, "stale prebuilt grid must fall back to live build");
+    } finally {
+        globalThis.fetch = origFetch;
+        if (origNavDesc) Object.defineProperty(globalThis, "navigator", origNavDesc);
+        else delete globalThis.navigator;
+    }
+});
+
+test("D6 non-CN device region (country=US) renders Mainland China tiles and passes through foreign tiles", async () => {
+    const origFetch = globalThis.fetch;
+    const nowMs = Date.parse("2026-12-29T02:00:00Z");
+    const now = () => nowMs;
+    const freshBin = encodePrebuiltAqiGrid({ values: createSyntheticFineGrid(), generatedAt: nowMs - 60_000, source: "cnemc", stationCount: 1500 });
+    let applePassthroughCalls = 0;
+
+    globalThis.fetch = async url => {
+        const href = String(url);
+        if (href === "https://example.invalid/china-aqi-grid.bin") {
+            return new Response(freshBin.slice(), { status: 200 });
+        }
+        if (href.startsWith("https://weather-map2.apple.com/")) {
+            applePassthroughCalls++;
+            return new Response(new Uint8Array([1, 2, 3, 4]), { status: 200, headers: { "Content-Type": "image/png" } });
+        }
+        return new Response("unexpected", { status: 500 });
+    };
+
+    try {
+        const cache = createMockCache();
+        const env = { AQI_PREBUILT_GRID_URL: "https://example.invalid/china-aqi-grid.bin" };
+        // country=US viewing Beijing Mainland China tile -> rendered locally (not passthrough!)
+        const usMainlandRes = await handleAirQualityTileRequest(
+            createMockHonoContext("https://w.example/api/v1/mapOverlay/airQuality?x=6745&y=3103&z=13&scale=2&country=US&colorFormat=agr", { env }),
+            { cache, now },
+        );
+        assert.equal(usMainlandRes.status, 200);
+        assert.equal(usMainlandRes.headers.get("X-AQI-Tile-Cache"), "MISS");
+        assert.equal(usMainlandRes.headers.get("X-AQI-Grid-Source"), "prebuilt:cnemc");
+        assert.equal(applePassthroughCalls, 0);
+
+        // country=CN viewing exact same Beijing tile shares L1 cache!
+        const cnHit = await handleAirQualityTileRequest(
+            createMockHonoContext("https://w.example/api/v1/mapOverlay/airQuality?x=6745&y=3103&z=13&scale=2&country=CN&colorFormat=agr", { env }),
+            { cache, now },
+        );
+        assert.equal(cnHit.headers.get("X-AQI-Tile-Cache"), "HIT-L1");
+
+        // country=US viewing San Francisco (non-Mainland) -> O(1) quick classify passthrough
+        const usForeignRes = await handleAirQualityTileRequest(
+            createMockHonoContext("https://w.example/api/v1/mapOverlay/airQuality?x=40&y=98&z=8&scale=2&country=US&colorFormat=agr", { env }),
+            { cache, now },
+        );
+        assert.equal(usForeignRes.status, 200);
+        assert.equal(usForeignRes.headers.get("X-AQI-Tile-Cache"), "PASSTHROUGH");
+        assert.equal(applePassthroughCalls, 1);
+    } finally {
+        globalThis.fetch = origFetch;
+    }
+});
+
+test("D4 SWR prewarm forces rebuild past soft TTL and handler SWR never nests waitUntil", async () => {
+    const origFetch = globalThis.fetch;
+    let nowMs = 1_798_500_000_000;
+    const now = () => nowMs;
+    const mockStations = buildMockWaqiStations(120);
+    let waqiCalls = 0;
+
+    globalThis.fetch = async url => {
+        const href = String(url);
+        if (href.includes("air.cnemc.cn")) return new Response("503", { status: 503 });
+        if (href.includes("api.waqi.info")) {
+            waqiCalls++;
+            const data = mockStations.map(st => ({ ...st, station: { ...st.station, time: new Date(nowMs - 600_000).toISOString() } }));
+            return new Response(JSON.stringify({ status: "ok", data }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ indexes: [{ code: "cn-mee", aqi: 66 }] }), { status: 200 });
+    };
+
+    try {
+        const cache = createMockCache();
+        const env = { WAQI_TOKEN: "tok", QWEATHER_HOST: "devapi.qweather.com", QWEATHER_TOKEN: "qw" };
+        // Seed initial grid at T0
+        const firstStatus = await prewarmChinaAqiGridInBackground({ env, cache, now });
+        assert.equal(firstStatus, "rebuilt");
+        const callsAfterFirst = waqiCalls;
+        assert.ok(callsAfterFirst > 0);
+
+        // Advance into SWR window (35 min: between 30m soft TTL and 60m hard TTL)
+        nowMs += 35 * 60_000;
+        const swrStatus = await prewarmChinaAqiGridInBackground({ env, cache, now });
+        assert.equal(swrStatus, "rebuilt");
+        assert.ok(waqiCalls > callsAfterFirst, "SWR prewarm must actually rebuild past soft TTL instead of returning stale L1/L2");
+        const l2Meta = await cache.match(new Request(GLOBAL_GRID_CACHE_KEY, { method: "GET" }));
+        assert.equal(Number(l2Meta.headers.get("X-Cached-At")), nowMs, "L2 grid epoch must advance to rebuilt timestamp");
+
+        // Trigger SWR inside handleAirQualityTileRequest -> exactly 1 waitUntil call, zero nested waitUntil
+        nowMs += 35 * 60_000;
+        const bg = [];
+        let waitUntilCalls = 0;
+        const ctx = createMockHonoContext("https://w.example/api/v1/mapOverlay/airQuality?x=6745&y=3103&z=13&scale=2&country=CN&colorFormat=agr", { env });
+        ctx.executionCtx = {
+            waitUntil(p) {
+                waitUntilCalls++;
+                bg.push(Promise.resolve(p));
+            },
+        };
+        const res = await handleAirQualityTileRequest(ctx, { cache, now });
+        assert.equal(res.status, 200);
+        const callsBeforeAwaitBg = waitUntilCalls;
+        await Promise.all(bg);
+        assert.equal(waitUntilCalls, callsBeforeAwaitBg, "SWR background refresh must NOT schedule nested waitUntil calls");
+    } finally {
+        globalThis.fetch = origFetch;
+    }
+});
+
+test("D8 border compositing sums complementary AA alphas to prevent 1px 50% seam and passthrough tags upstream errors", async () => {
+    const gridValues = createSyntheticFineGrid();
+    const size = 256;
+    const mask = rasterizeMainlandLandMask(4, 13, 6, size);
+    // Find a coastline AA pixel (0 < a < 255) and set complementary Apple alpha = 255 - a
+    let edgeIdx = -1;
+    for (let i = 0; i < mask.alpha.length; i++) {
+        if (mask.alpha[i] > 20 && mask.alpha[i] < 235) {
+            edgeIdx = i;
+            break;
+        }
+    }
+    assert.ok(edgeIdx >= 0, "border tile must have AA edge pixels");
+    const applePixels = new Uint8Array(size * size * 2);
+    applePixels[edgeIdx * 2] = 255 - mask.alpha[edgeIdx];
+    applePixels[edgeIdx * 2 + 1] = 25;
+
+    const rendered = await renderAqiTilePng({ z: 4, x: 13, y: 6, size, gridValues, landMask: mask, applePixels });
+    const decoded = await decodeRuntimeGrayscale16Png(rendered.png, size);
+    assert.equal(decoded[edgeIdx * 2], 255, "complementary AA border pixel must composite to full 255 opacity (zero 50% seam)");
+
+    // Upstream fetch failure in passthroughAppleTile must tag error.__upstream = true for Hono 502 mapping
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async () => {
+        throw new Error("apple map upstream unreachable");
+    };
+    try {
+        await assert.rejects(
+            () =>
+                handleAirQualityTileRequest(
+                    createMockHonoContext("https://w.example/api/v1/mapOverlay/airQuality?x=220&y=103&z=8&scale=2&country=JP&colorFormat=agr"),
+                    { cache: createMockCache() },
+                ),
+            err => err?.__upstream === true,
+        );
+    } finally {
+        globalThis.fetch = origFetch;
+    }
 });
