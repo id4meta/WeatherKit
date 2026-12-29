@@ -1,6 +1,6 @@
 # WeatherKit (Cloudflare Workers)
 
-基于 [NSRingo/WeatherKit](https://github.com/NSRingo/WeatherKit) 深度改造的 Cloudflare Workers 边缘服务端点（协议层依赖 `@nsringo/weatherkit@2.1.1`），面向 **Cloudflare Workers Free Plan（`< 10 ms` CPU / `50` 子请求）** 做了全链路重构与性能优化。
+基于 [NSRingo/WeatherKit](https://github.com/NSRingo/WeatherKit) 深度改造的 Cloudflare Workers 边缘服务端点（协议层依赖 `@nsringo/weatherkit@2.2.0`），面向 **Cloudflare Workers Free Plan（`< 10 ms` CPU / `50` 子请求）** 做了全链路重构与性能优化。
 
 - **中国大陆及管辖海域**：彩云天气 v2.6（实况 / 分钟降水 / 逐小时 / 逐日）+ 和风天气（实时与昨日 AQI、灾害预警，归属名显示 **`AeroMetric`**）+ iOS 27「重点」中文降水摘要（WK3 `slot#15`）+ **自研 V13 `0.05°` 中国大陆 AQI 地图瓦片管线**。
 - **港澳台与海外**：零注入、零解码，原生流式透传 Apple 上游响应（保留 JWT、`If-None-Match`、`304` 与原生 `gzip`）。
