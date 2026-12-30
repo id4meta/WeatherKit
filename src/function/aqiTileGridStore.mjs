@@ -129,6 +129,8 @@ export function setGridL1(entry) {
             source: entry.source,
             stationCount: entry.stationCount || 0,
             checkedAt: entry.cachedAt,
+            etag: typeof entry.etag === "string" ? entry.etag : "",
+            prebuiltUrl: typeof entry.prebuiltUrl === "string" ? entry.prebuiltUrl : "",
         };
     }
 }
@@ -406,53 +408,107 @@ export async function fetchPrebuiltChinaAqiGrid({
     timeoutMs = AQI_GRID_LIMITS.PREBUILT_TIMEOUT_MS,
 } = {}) {
     if (typeof url !== "string" || !/^https:\/\//i.test(url)) return null;
-    const controller = typeof AbortController === "function" ? new AbortController() : null;
-    const timeoutId = controller ? setTimeout(() => { try { controller.abort(); } catch {} }, timeoutMs) : undefined;
-    try {
-        const init = { method: "GET", headers: { Accept: "application/octet-stream" } };
-        if (controller) init.signal = controller.signal;
-        const response = await globalThis.fetch(url, init);
-        if (!response || response.status !== 200) {
-            try { response?.body?.cancel?.().catch?.(() => {}); } catch {}
-            return null;
+    const nowMs0 = now();
+    // 条件请求资格：同 URL、带 ETag、generatedAt 未超 3h 的现有网格（L1 优先，冷 isolate 查 L2 元信息）。
+    let existingEtag = "";
+    const l1 = gridL1;
+    if (
+        l1 && typeof l1.etag === "string" && l1.etag && l1.prebuiltUrl === url &&
+        Number.isFinite(l1.generatedAt) && nowMs0 - l1.generatedAt <= AQI_GRID_LIMITS.PREBUILT_MAX_AGE_MS
+    ) {
+        existingEtag = l1.etag;
+    } else if (cache && !l1) {
+        const meta = await peekGlobalGridMetaFromL2(cache, nowMs0);
+        if (
+            meta && meta.etag && meta.prebuiltUrl === url &&
+            Number.isFinite(meta.generatedAt) && nowMs0 - meta.generatedAt <= AQI_GRID_LIMITS.PREBUILT_MAX_AGE_MS
+        ) {
+            existingEtag = meta.etag;
         }
-        const buf = await response.arrayBuffer();
-        const decoded = decodePrebuiltAqiGrid(buf);
-        if (!decoded) return null;
-
-        const nowMs = now();
-        const ageMs = nowMs - decoded.generatedAt;
-        if (ageMs > AQI_GRID_LIMITS.PREBUILT_MAX_AGE_MS || decoded.generatedAt > nowMs + 10 * 60 * 1000) {
-            return null;
-        }
-
-        const softMs = isPrimaryQualitySource(decoded.source)
-            ? AQI_GRID_LIMITS.SOFT_TTL_MS
-            : AQI_GRID_LIMITS.DEGRADED_SOFT_TTL_MS;
-        let cachedAt = decoded.generatedAt;
-        if (ageMs >= softMs) {
-            // GitHub Actions cron 抖动导致产物在 30..180min 窗口时，按 5min 桶对齐纪元，
-            // 既保证跨 isolate 拼缝一致，又避免每次瓦片请求反复回源 GitHub Raw。
-            const recheckMs = Math.min(softMs, AQI_GRID_LIMITS.PREBUILT_STALE_RECHECK_MS);
-            const bucket = Math.floor(nowMs / recheckMs) * recheckMs;
-            cachedAt = bucket - softMs + recheckMs;
-        }
-
-        const entry = {
-            values: decoded.values,
-            cachedAt,
-            generatedAt: decoded.generatedAt,
-            source: decoded.source,
-            stationCount: decoded.stationCount,
-        };
-        setGridL1(entry);
-        await writeGlobalGridToL2(cache, entry, waitUntil);
-        return entry;
-    } catch {
-        return null;
-    } finally {
-        if (timeoutId !== undefined) clearTimeout(timeoutId);
     }
+    const attempt = async (etag) => {
+        const controller = typeof AbortController === "function" ? new AbortController() : null;
+        const timeoutId = controller ? setTimeout(() => { try { controller.abort(); } catch {} }, timeoutMs) : undefined;
+        try {
+            const headers = { Accept: "application/octet-stream" };
+            if (etag) headers["If-None-Match"] = etag;
+            const init = { method: "GET", headers };
+            if (controller) init.signal = controller.signal;
+            const response = await globalThis.fetch(url, init);
+            const nowMs = now();
+            if (response && response.status === 304 && etag) {
+                const responseEtag = response.headers?.get?.("ETag") || "";
+                try { response.body?.cancel?.().catch?.(() => {}); } catch {}
+                let existing = gridL1 && gridL1.prebuiltUrl === url ? gridL1 : null;
+                if (!existing && cache) existing = await readGlobalGridFromL2(cache, nowMs);
+                if (!existing) return attempt("");
+                if (!Number.isFinite(existing.generatedAt) || nowMs - existing.generatedAt > AQI_GRID_LIMITS.PREBUILT_MAX_AGE_MS) {
+                    return null;
+                }
+                const ageMs = nowMs - existing.generatedAt;
+                const softMs = isPrimaryQualitySource(existing.source)
+                    ? AQI_GRID_LIMITS.SOFT_TTL_MS
+                    : AQI_GRID_LIMITS.DEGRADED_SOFT_TTL_MS;
+                let cachedAt = existing.generatedAt;
+                if (ageMs >= softMs) {
+                    const recheckMs = Math.min(softMs, AQI_GRID_LIMITS.PREBUILT_STALE_RECHECK_MS);
+                    const bucket = Math.floor(nowMs / recheckMs) * recheckMs;
+                    cachedAt = bucket - softMs + recheckMs;
+                }
+                const entry = {
+                    values: existing.values,
+                    cachedAt,
+                    generatedAt: existing.generatedAt,
+                    source: existing.source,
+                    stationCount: existing.stationCount || 0,
+                    etag: responseEtag || etag,
+                    prebuiltUrl: url,
+                };
+                setGridL1(entry);
+                await writeGlobalGridToL2(cache, entry, waitUntil);
+                return entry;
+            }
+            if (!response || response.status !== 200) {
+                try { response?.body?.cancel?.().catch?.(() => {}); } catch {}
+                return null;
+            }
+            const buf = await response.arrayBuffer();
+            const decoded = decodePrebuiltAqiGrid(buf);
+            if (!decoded) return null;
+            const ageMs = nowMs - decoded.generatedAt;
+            if (ageMs > AQI_GRID_LIMITS.PREBUILT_MAX_AGE_MS || decoded.generatedAt > nowMs + 10 * 60 * 1000) {
+                return null;
+            }
+            const softMs = isPrimaryQualitySource(decoded.source)
+                ? AQI_GRID_LIMITS.SOFT_TTL_MS
+                : AQI_GRID_LIMITS.DEGRADED_SOFT_TTL_MS;
+            let cachedAt = decoded.generatedAt;
+            if (ageMs >= softMs) {
+                // GitHub Actions cron 抖动导致产物在 30..180min 窗口时，按 5min 桶对齐纪元，
+                // 既保证跨 isolate 拼缝一致，又避免每次瓦片请求反复回源 GitHub Raw。
+                const recheckMs = Math.min(softMs, AQI_GRID_LIMITS.PREBUILT_STALE_RECHECK_MS);
+                const bucket = Math.floor(nowMs / recheckMs) * recheckMs;
+                cachedAt = bucket - softMs + recheckMs;
+            }
+            const entry = {
+                values: decoded.values,
+                cachedAt,
+                generatedAt: decoded.generatedAt,
+                source: decoded.source,
+                stationCount: decoded.stationCount,
+                etag: response.headers?.get?.("ETag") || "",
+                prebuiltUrl: url,
+            };
+            setGridL1(entry);
+            await writeGlobalGridToL2(cache, entry, waitUntil);
+            return entry;
+        } catch {
+            return null;
+        } finally {
+            if (timeoutId !== undefined) clearTimeout(timeoutId);
+        }
+    };
+    return attempt(existingEtag);
 }
 
 /**
@@ -479,6 +535,8 @@ export async function peekGlobalGridMetaFromL2(cache, nowMs) {
             generatedAt,
             source,
             stationCount: Number(cached.headers?.get?.("X-Station-Count")) || 0,
+            etag: cached.headers?.get?.("X-Prebuilt-ETag") || "",
+            prebuiltUrl: cached.headers?.get?.("X-Prebuilt-Url") || "",
         };
     } catch {
         return null;
@@ -511,6 +569,8 @@ export async function readGlobalGridFromL2(cache, nowMs) {
             generatedAt,
             source,
             stationCount: Number(cached.headers?.get?.("X-Station-Count")) || 0,
+            etag: cached.headers?.get?.("X-Prebuilt-ETag") || "",
+            prebuiltUrl: cached.headers?.get?.("X-Prebuilt-Url") || "",
         };
     } catch {
         return null;
@@ -536,6 +596,8 @@ export async function writeGlobalGridToL2(cache, entry, waitUntil) {
                 "X-Grid-Generated-At": String(generatedAt),
                 "X-Grid-Source": entry.source,
                 "X-Station-Count": String(entry.stationCount || 0),
+                ...(entry.etag ? { "X-Prebuilt-ETag": String(entry.etag) } : {}),
+                ...(entry.prebuiltUrl ? { "X-Prebuilt-Url": String(entry.prebuiltUrl) } : {}),
             },
         }),
     );

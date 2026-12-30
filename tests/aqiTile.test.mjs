@@ -28,6 +28,8 @@ import {
     encodePrebuiltAqiGrid,
     GLOBAL_GRID_BUILD_LOCK_KEY,
     GLOBAL_GRID_CACHE_KEY,
+    clearGridStoreCaches,
+    fetchPrebuiltChinaAqiGrid,
     getGridMetaL1,
     isPrimaryQualitySource,
     setGridL1,
@@ -1856,4 +1858,61 @@ test("setGridL1 preserves generatedAt in gridMetaL1 instead of falling back to c
     assert.equal(getGridMetaL1().cachedAt, cachedAt);
     setGridL1({ values: null, cachedAt, source: "prebuilt:cnemc", stationCount: 1580 });
     assert.equal(getGridMetaL1().generatedAt, cachedAt);
+});
+
+test("prebuilt grid recheck uses If-None-Match and 304 preserves generatedAt while advancing cachedAt bucket", async () => {
+    const origFetch = globalThis.fetch;
+    const url = "https://example.invalid/china-aqi-grid.bin";
+    const t0 = 1_798_500_000_000;
+    const generatedAt = t0 - 40 * 60_000;
+    const bin = encodePrebuiltAqiGrid({ values: createSyntheticFineGrid(), generatedAt, source: "cnemc", stationCount: 1600 });
+    let nowMs = t0;
+    const seenHeaders = [];
+    globalThis.fetch = async (_url, init) => {
+        seenHeaders.push({ ...(init?.headers || {}) });
+        if (init?.headers?.["If-None-Match"] === '"v1"') return new Response(null, { status: 304 });
+        return new Response(bin.slice(), { status: 200, headers: { ETag: '"v1"' } });
+    };
+    try {
+        clearGridStoreCaches();
+        const cache = createMockCache();
+        const first = await fetchPrebuiltChinaAqiGrid({ url, cache, now: () => nowMs });
+        assert.equal(seenHeaders[0]["If-None-Match"], undefined, "cold start must not send If-None-Match");
+        assert.equal(first.generatedAt, generatedAt);
+        assert.equal(first.cachedAt, t0 - 25 * 60_000);
+        assert.equal(first.etag, '"v1"');
+        assert.equal(getGridMetaL1().etag, '"v1"');
+        assert.equal(getGridMetaL1().prebuiltUrl, url);
+
+        nowMs = t0 + 5 * 60_000;
+        const second = await fetchPrebuiltChinaAqiGrid({ url, cache, now: () => nowMs });
+        assert.equal(seenHeaders[1]["If-None-Match"], '"v1"', "recheck must send stored ETag");
+        assert.equal(second.generatedAt, generatedAt, "304 must preserve generatedAt");
+        assert.equal(second.cachedAt, t0 - 20 * 60_000, "304 must advance cachedAt by 5min bucket");
+        assert.equal(second.values, first.values, "304 must reuse existing grid without re-decoding");
+
+        // Cold isolate: no L1, ETag recovered from L2 meta, grid read back from L2 on 304.
+        clearGridStoreCaches();
+        nowMs = t0 + 10 * 60_000;
+        const third = await fetchPrebuiltChinaAqiGrid({ url, cache, now: () => nowMs });
+        assert.equal(seenHeaders[2]["If-None-Match"], '"v1"');
+        assert.equal(third.generatedAt, generatedAt);
+        assert.equal(third.cachedAt, t0 - 15 * 60_000);
+
+        // Cold start with empty L2: no If-None-Match.
+        clearGridStoreCaches();
+        const fourth = await fetchPrebuiltChinaAqiGrid({ url, cache: createMockCache(), now: () => nowMs });
+        assert.equal(seenHeaders[3]["If-None-Match"], undefined);
+        assert.equal(fourth.generatedAt, generatedAt);
+
+        // Existing grid older than PREBUILT_MAX_AGE_MS: no If-None-Match.
+        clearGridStoreCaches();
+        setGridL1({ values: first.values, generatedAt: nowMs - 4 * 3600_000, cachedAt: nowMs, source: "prebuilt:cnemc", stationCount: 1600, etag: '"v1"', prebuiltUrl: url });
+        const fifth = await fetchPrebuiltChinaAqiGrid({ url, cache: createMockCache(), now: () => nowMs });
+        assert.equal(seenHeaders[4]["If-None-Match"], undefined, "expired grid must not send If-None-Match");
+        assert.equal(fifth.generatedAt, generatedAt);
+    } finally {
+        globalThis.fetch = origFetch;
+        clearGridStoreCaches();
+    }
 });
