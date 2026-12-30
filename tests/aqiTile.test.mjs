@@ -28,7 +28,9 @@ import {
     encodePrebuiltAqiGrid,
     GLOBAL_GRID_BUILD_LOCK_KEY,
     GLOBAL_GRID_CACHE_KEY,
+    getGridMetaL1,
     isPrimaryQualitySource,
+    setGridL1,
 } from "../src/function/aqiTileGridStore.mjs";
 import { clearAqiTileL1Cache, handleAirQualityTileRequest, parseAirQualityTileParams, prewarmChinaAqiGridInBackground } from "../src/function/aqiTileHandler.mjs";
 import { checkAccess } from "../src/runtime/authMiddleware.mjs";
@@ -1844,4 +1846,14 @@ test("V13 0.05-deg WKAQ zero-copy encode/decode, z=3 1:1 direct-pixel Apple comp
     const suihuaFar = sampleGlobalAqiBicubic(grid05, 46.2, 126.4);
     assert.ok(suihuaAtCity > 135, `Suihua station core must remain accurate (> 135), got ${suihuaAtCity.toFixed(1)}`);
     assert.ok(suihuaFar < 70, `Isolated Suihua spike must taper tightly 55km away (< 70), got ${suihuaFar.toFixed(1)}`);
+});
+
+test("setGridL1 preserves generatedAt in gridMetaL1 instead of falling back to cachedAt", () => {
+    const generatedAt = 1_798_500_000_000;
+    const cachedAt = generatedAt + 10 * 60_000;
+    setGridL1({ values: null, generatedAt, cachedAt, source: "prebuilt:cnemc", stationCount: 1580 });
+    assert.equal(getGridMetaL1().generatedAt, generatedAt);
+    assert.equal(getGridMetaL1().cachedAt, cachedAt);
+    setGridL1({ values: null, cachedAt, source: "prebuilt:cnemc", stationCount: 1580 });
+    assert.equal(getGridMetaL1().generatedAt, cachedAt);
 });

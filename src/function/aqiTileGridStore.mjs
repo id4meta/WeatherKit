@@ -124,6 +124,7 @@ export function setGridL1(entry) {
     gridL1 = entry;
     if (entry) {
         gridMetaL1 = {
+            generatedAt: Number.isFinite(entry.generatedAt) && entry.generatedAt > 0 ? entry.generatedAt : entry.cachedAt,
             cachedAt: entry.cachedAt,
             source: entry.source,
             stationCount: entry.stationCount || 0,
