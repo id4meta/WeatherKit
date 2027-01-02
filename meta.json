@@ -1,0 +1,27 @@
+{
+  "version": 1,
+  "format": "WKAQ",
+  "generatedAt": 1798904579828,
+  "generatedAtIso": "2027-01-02T15:42:59.828Z",
+  "source": "cnemc+cams",
+  "stationCount": 1583,
+  "camsFilled": 1131,
+  "camsTotal": 1131,
+  "rows": 751,
+  "cols": 1281,
+  "step": 0.05,
+  "bounds": {
+    "latMin": 17.5,
+    "latMax": 55,
+    "lonMin": 72.5,
+    "lonMax": 136.5
+  },
+  "byteLength": 1924094,
+  "minAqi": 15.7,
+  "maxAqi": 308,
+  "meanAqi": 60.52,
+  "sha256": "e0e773fbf64f5330252b5f9b7a67e8d9464ddccb695e8f1c7bf801d03c31ed39",
+  "buildMs": 133083,
+  "hasWaqiToken": false,
+  "hasQWeatherToken": false
+}
